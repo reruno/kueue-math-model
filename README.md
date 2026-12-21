@@ -189,8 +189,8 @@ details.
 ## What the models represent
 
 - **Kueue ref:** `kubernetes-sigs/kueue` at
-  [`228b26ad08dacbf52323bf1e0847acd7a78bf6e7`](https://github.com/kubernetes-sigs/kueue/tree/228b26ad08dacbf52323bf1e0847acd7a78bf6e7)
-  (`main`, 2026-12-20).
+  [`1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe`](https://github.com/kubernetes-sigs/kueue/tree/1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe)
+  (`main`, 2026-12-21).
 - **Feature gates:** the defaults of that ref. `ElasticJobsViaWorkloadSlices`
   is Beta and on. All other `ElasticJobsViaWorkloadSlices*` gates are off.
 - **Configuration:** one ClusterQueue, one ResourceFlavor, one resource, no

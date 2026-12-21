@@ -183,7 +183,7 @@
 (* PodSet, batch/v1 Jobs).                                                 *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
-(*   228b26ad08dacbf52323bf1e0847acd7a78bf6e7 (main, 2026-12-20).          *)
+(*   1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe (main, 2026-12-21).          *)
 (* Kubernetes: k8s.io/kubernetes v1.37.4 (the version in go.mod).          *)
 (* Feature gates: the defaults of that ref.                                *)
 (* Wiki (background; the code is the truth):                               *)
@@ -822,7 +822,7 @@ RejectNoFit(w) ==
 \* pending queue copy of the scheduler, and it writes all admission
 \* conditions and check states of that copy. Kueue sets Admitted=True in
 \* the copy only if all checks of the copy are Ready (HasAllRequiredChecks,
-\* scheduler.go:1426). The model does not track the check states (model
+\* scheduler.go:1439). The model does not track the check states (model
 \* limit 8): with AdmissionChecks, the checks of a pending copy are not all
 \* Ready, so the write sets Admitted to False or removes the condition.
 \* This also applies when the Workload in the API server has Admitted=True
@@ -1406,7 +1406,7 @@ SnapshotQuotaSafety == CacheUsage <= Quota
 \* the scheduler cannot overcommit, although it does not read the API
 \* server.
 \* Origin: upstream intent (the scheduler assumes the Workload in the cache
-\* before it sends the patch, scheduler.go:1300).
+\* before it sends the patch, scheduler.go:1313).
 CacheCoversReservations ==
     \A w \in Workloads : Charged(w) => cache[w] # "none"
 
@@ -1445,7 +1445,7 @@ DeactivationTargetKept ==
 \* is 0, and status.active does not count terminating Pods. KEP-10076
 \* (Quota Release Strategy) proposes to make this configurable. At the ref,
 \* it is provisional and not implemented:
-\* https://github.com/kubernetes-sigs/kueue/tree/228b26ad08dacbf52323bf1e0847acd7a78bf6e7/keps/10076-quota-release-strategy
+\* https://github.com/kubernetes-sigs/kueue/tree/1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe/keps/10076-quota-release-strategy
 PodCapacitySafety == RunningPods + TerminatingPodsTotal <= Quota
 
 -----------------------------------------------------------------------------

@@ -161,27 +161,29 @@ a model requirement. The correct configurations turn each case off, with a
 contract override in `MCControllers.tla` or with a constant set to
 `FALSE`. Each case has a finding configuration that keeps the code
 behavior of that case only, and must fail. The reports are drafts in
-`findings/` (gitignored).
+`findings/` (gitignored). On 2026-12-21, a review confirmed all ten cases
+against the code at `228b26ad`, the pin before the current one. The index
+of the evidence is `findings/evidence/INDEX.md`.
 
 | # | Finding | Code | Turned off by | Finding configuration | Rule that fails |
 |---|---|---|---|---|---|
 | 1 | The event handler removes an inactive Workload with a reservation from the cache at once. The Job still runs. The scheduler admits another Workload into the freed quota. | `handleUpdate`, `pkg/controller/core/workload_controller.go:1711`; `addOrUpdateWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1001` | `DropFromCacheKeepReserved` | `finding-deactivation-frees-cache` | `QuotaSafety` |
-| 2 | The scheduler pops a Workload. The user deactivates it. The first-pass admission patch is an SSA without a resourceVersion, so it reserves quota for the inactive Workload, and removes its `Evicted` condition. | `patchWorkloadAdmission`, `pkg/scheduler/scheduler.go:1369`; `patchStatus`, `pkg/workload/patching/patching.go:284` | `PatchAppliesIfActive` | `finding-patch-reserves-inactive` | `InactiveNeverReserved` |
-| 3 | The API server commits the admission patch, but the scheduler gets an error. The scheduler removes the assumed Workload from the cache, and admits another Workload before the event arrives. Second outcome: a pop of the old pending copy that does not fit removes the committed reservation without an eviction, also while the Job runs. | `Scheduler.admit`, `pkg/scheduler/scheduler.go:1338`; `requeueAndUpdate`, `scheduler.go:1553` | `AmbiguousErrors = FALSE` | `finding-ambiguous-patch-error`, `finding-ambiguous-patch-nofit` | `QuotaSafety`; `RunOnlyWithinAdmission` |
+| 2 | The scheduler pops a Workload. The user deactivates it. The first-pass admission patch is an SSA without a resourceVersion, so it reserves quota for the inactive Workload, and removes its `Evicted` condition. | `patchWorkloadAdmission`, `pkg/scheduler/scheduler.go:1382`; `patchStatus`, `pkg/workload/patching/patching.go:284` | `PatchAppliesIfActive` | `finding-patch-reserves-inactive` | `InactiveNeverReserved` |
+| 3 | The API server commits the admission patch, but the scheduler gets an error. The scheduler removes the assumed Workload from the cache, and admits another Workload before the event arrives. Second outcome: a pop of the old pending copy that does not fit removes the committed reservation without an eviction, also while the Job runs. | `Scheduler.admit`, `pkg/scheduler/scheduler.go:1351`; `requeueAndUpdate`, `scheduler.go:1566` | `AmbiguousErrors = FALSE` | `finding-ambiguous-patch-error`, `finding-ambiguous-patch-nofit` | `QuotaSafety`; `RunOnlyWithinAdmission` |
 | 4 | The Job controller creates a Pod, but `status.active` is still 0. Kueue evicts the Workload and releases the quota while the Pod runs. | `reconcileEvicted`, `pkg/controller/jobframework/reconciler.go:801`; `Job.IsActive`, `pkg/controller/jobs/job/job_controller.go:168` | `JobStatusLag = FALSE` | `finding-job-status-lag` | `RunOnlyWithinAdmission` |
-| 5 | The preemptor evicts an assumed Workload from its cache copy. The eviction write also writes the reservation. Kueue releases it, and the late admission patch reserves the quota again without a quota check. Upstream issue #11480, scenario 2. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:517` | `EvictInFlight = FALSE` | `finding-evict-in-flight` | `QuotaSafety` |
+| 5 | The preemptor evicts an assumed Workload from its cache copy. The eviction write also writes the reservation. Kueue releases it, and the late admission patch reserves the quota again without a quota check. Upstream issue #11480, scenario 2. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:533` | `EvictInFlight = FALSE` | `finding-evict-in-flight` | `QuotaSafety` |
 | 6 | A Workload becomes inactive while its admission patch is in flight. The event handler deletes its assumed entry. The user reactivates it, the patch commits, and the cache does not charge it. | `handleFinishedOrInactiveWorkload`, `pkg/controller/core/workload_controller.go:1785`; `deleteWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1079` | `DropFromCacheKeepAssumed` with `RequeueOnPatchFailAlways` | `finding-reactivation-during-patch` | `QuotaSafety` |
 | 7 | `status.active` does not count terminating Pods. Kueue releases the quota while the Pods of an evicted Job terminate. | `Job.IsActive`, `pkg/controller/jobs/job/job_controller.go:168` | `TerminatingPods = FALSE` | `finding-terminating-pods` | `PodCapacitySafety` (model requirement) |
 | 8 | A user deletes a Workload. The job reconciler suspends the Job and removes the finalizer in the same reconcile, without a wait for the Pods. The delete event frees the quota in the cache, and the scheduler admits another Workload while the Pods run. The same shape: `ensureMatchingWorkload` for a Job that no Workload matches. | `reconcileDeletedWorkload`, `pkg/controller/jobframework/reconciler.go:695`; `ensureMatchingWorkload`, `reconciler.go:1507` and `:1513` | `FinalizerRemovableIfDrained` (with `WorkloadDeletion`) | `finding-workload-deletion` | `CapacitySafety` |
-| 9 | The scheduler pops a Workload from the active ClusterQueue. The ClusterQueue reconciler sees an empty cache and removes the finalizer of the deleted ClusterQueue. The cache accepts the assumed Workload into the terminating ClusterQueue, and the admission patch commits a reservation in a ClusterQueue that is gone. | `assumeWorkload`, `pkg/scheduler/scheduler.go:1432`; `addOrUpdateWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1001`; `Reconcile`, `pkg/controller/core/clusterqueue_controller.go:164` | `CQAcceptsAssumeIfActive` (with `CQDeletion`) | `finding-cq-deletion` | `NoReservationInDeletedCQ` (model rule) |
-| 10 | A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts the Workload from its older cache copy with a loose SSA of the same field manager, and the apply removes `DeactivationTarget`. The Workload stays active, and Kueue admits it again. The same apply also removes `requeueState` (the PodsReady backoff); the model does not track it. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:568`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:109`; `triggerDeactivation`, `pkg/controller/core/workload_controller.go:1619` | `PreemptKeepsDT` (with `WaitForPodsReady`) | `finding-stale-preemption` | `DeactivationTargetKept` (model rule) |
+| 9 | The scheduler pops a Workload from the active ClusterQueue. The ClusterQueue reconciler sees an empty cache and removes the finalizer of the deleted ClusterQueue. The cache accepts the assumed Workload into the terminating ClusterQueue, and the admission patch commits a reservation in a ClusterQueue that is gone. | `assumeWorkload`, `pkg/scheduler/scheduler.go:1445`; `addOrUpdateWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1001`; `Reconcile`, `pkg/controller/core/clusterqueue_controller.go:164` | `CQAcceptsAssumeIfActive` (with `CQDeletion`) | `finding-cq-deletion` | `NoReservationInDeletedCQ` (model rule) |
+| 10 | A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts the Workload from its older cache copy with a loose SSA of the same field manager, and the apply removes `DeactivationTarget`. The Workload stays active, and Kueue admits it again. The same apply also removes `requeueState` (the PodsReady backoff); the model does not track it. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:584`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:109`; `triggerDeactivation`, `pkg/controller/core/workload_controller.go:1619` | `PreemptKeepsDT` (with `WaitForPodsReady`) | `finding-stale-preemption` | `DeactivationTargetKept` (model rule) |
 
 The override of finding 6 has two parts. A fix that keeps the assumed
 entry of an inactive Workload until the patch result must also requeue the
 inadmissible Workloads when a failed patch removes the entry. Today, the
 event handler of the deactivation removes the entry and requeues them in
 the same step. A failed patch requeues nothing
-(`Scheduler.admit`, `pkg/scheduler/scheduler.go:1341`: only
+(`Scheduler.admit`, `pkg/scheduler/scheduler.go:1354`: only
 `NotifyWorkloadUpdateWatchers`, which starts status reconciles; no timer
 requeues them either). Without the second part, a Workload waits in the
 inadmissible list for good while the quota is free:
@@ -191,7 +193,7 @@ Finding 7 breaks no contract rule: the contract does not count
 terminating Pods. `PodCapacitySafety` counts them. Its origin is a model
 requirement, not upstream intent. KEP-10076 (provisional at the ref, not
 implemented,
-<https://github.com/kubernetes-sigs/kueue/tree/228b26ad08dacbf52323bf1e0847acd7a78bf6e7/keps/10076-quota-release-strategy>)
+<https://github.com/kubernetes-sigs/kueue/tree/1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe/keps/10076-quota-release-strategy>)
 proposes to make the release point configurable.
 
 Findings 8, 9 and 10 have envtest traces on a real kube-apiserver in a
@@ -337,7 +339,7 @@ property needs one later.
 
 1. Level 2 models the scheduler cache (assume, then async patch). Elastic
    slices need it, because a failed patch or a stale cache can change the
-   result. See `pkg/scheduler/scheduler.go:1300`.
+   result. See `pkg/scheduler/scheduler.go:1313`.
 2. Model the window between the admission of the new slice and the finish of
    the old slice? Two slices are admitted in that window.
    `pkg/cache/scheduler/workload_slice_tracker.go` charges only one of them.
@@ -364,7 +366,7 @@ add a `@code` field for the function to that step in
 | `pkg/controller/jobframework/reconciler.go:2432` (`prepareWorkloadSlice`) | Sets the slice-name and `workload-slice-replacement-for` annotations on a new slice. |
 | `pkg/workloadslicing/workloadslicing.go:359` (`normalizeActiveSlices`) | Keeps one admitted slice and at most one pending replacement. Finishes the others. |
 | `pkg/workloadslicing/workloadslicing.go:474` (`ReplacedWorkloadSlice`) | The scheduler finds the replaced slice in the snapshot and gives its quota as credit. |
-| `pkg/scheduler/scheduler.go:1331` | After the admission patch succeeds, the scheduler finishes the old slice (`replaceWorkloadSlice`, `pkg/scheduler/scheduler.go:1687`). This is a separate write. If it fails, the job reconciler recovers. |
+| `pkg/scheduler/scheduler.go:1344` | After the admission patch succeeds, the scheduler finishes the old slice (`replaceWorkloadSlice`, `pkg/scheduler/scheduler.go:1700`). This is a separate write. If it fails, the job reconciler recovers. |
 | `pkg/cache/scheduler/workload_slice_tracker.go` | The cache charges only the covering slice of a chain (non-TAS). |
 | `pkg/controller/elasticjobs/elastic_job_ungater.go:126` | Removes the `kueue.x-k8s.io/elastic-job` scheduling gate when the active slice is admitted. |
 | `pkg/features/kube_features.go:1250` | `ElasticJobsViaWorkloadSlices`: Beta, on since v0.18. |
