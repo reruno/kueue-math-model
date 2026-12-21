@@ -24,7 +24,7 @@ the Kueue code and to the
 | Level | Spec | State |
 |---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
-| 2. Controllers | `tla-plus/Controllers/`: the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 10 open findings, 12 model limits (see `docs/roadmap.md`). |
+| 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/` first. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | Not started. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Planned. |
 | Later | Gobra proofs for selected Go code. | Not started. |
@@ -104,12 +104,14 @@ only in the progress configurations. In `Spec` and `FairSpec`, a user can
 always deactivate or reactivate a Workload, so every state has a
 successor. The liveness properties check that nothing waits for good.
 
-Results at the current commit. `make check` runs 68 configurations. The
-sum of the single runs was about 46 minutes, with 8 workers and a 3 GB heap
-(2026-12-21). The longest runs are the broken and correct inductive checks
-of `Controllers` (4 to 9 minutes each), `MCControllers.terminating.cfg`,
-`MCControllers.three.cfg` and the liveness configurations of the
-extensions (about 2.5 minutes each).
+Results at the current commit. `make check` runs 72 configurations. The
+full run took about 39 minutes (2,350 s), with 8 workers and a 3 GB heap
+(2026-12-21). The longest runs are `MCControllers.three.cfg` (about 8
+minutes), `MCControllers.cfg` and `MCControllers.checks.cfg` (about 5
+minutes each, mostly the liveness check), and
+`MCControllers.deletion-liveness.cfg` (about 4 minutes).
+`docs/informer-copy.md` has the numbers before and after the informer
+copy.
 
 `Lifecycle`:
 
@@ -129,35 +131,39 @@ extensions (about 2.5 minutes each).
 
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
-| `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures | 32,376 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties, 5 liveness properties of the contract and of the controllers. |
-| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 31,549 | No error. |
-| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 134,496 | No error: all properties except `PodCapacitySafety` (open finding 7). |
-| `MCControllers.three.cfg` | 3 Workloads, quota 3, no AdmissionChecks | 6,826,996 | No error: the safety properties and `ContractSpec`. |
-| `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 540 | No error: `Progress` of the contract. |
-| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 334,714 start states | No error: `IndInv` is inductive. |
-| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 334,714 start states | No error. |
-| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 134,221 | No error: the safety properties, `IndInv` and `ContractSpec`. |
-| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 25,848 | No error: the liveness properties and `ContractDeletionFreesQuota`. |
-| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 116,396 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
-| `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 22,156 | No error: the liveness properties. |
-| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 128,501 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
-| `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 23,633 | No error: the liveness properties. |
-| 11 broken configurations | 2 Workloads, quota 2 | small to 45,425 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
-| 7 witness configurations | 2 Workloads, quota 2 | small | Each scenario is reachable, as expected. |
-| 11 finding configurations | 1 or 2 Workloads, quota 2 | small to 60,568 | Each open finding breaks its rule, as expected. |
+| `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures, informer lag | 145,876 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties, 5 liveness properties of the contract and of the controllers. |
+| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 127,732 | No error. |
+| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 529,600 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
+| `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 43,322 | No error: the liveness properties. |
+| `MCControllers.three.cfg` | 3 Workloads, quota 3, no AdmissionChecks, no informer lag | 11,504,048 | No error: the safety properties and `ContractSpec`. |
+| `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 488 | No error: `Progress` of the contract. |
+| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 483,315 start states | No error: `IndInv` is inductive. |
+| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 586,075 start states | No error. |
+| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 958,148 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, no informer lag, Workload deletion | 38,588 | No error: the liveness properties and `ContractDeletionFreesQuota`. |
+| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 454,500 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
+| `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, no informer lag, ClusterQueue deletion | 23,717 | No error: the liveness properties. |
+| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 620,776 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
+| `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, no informer lag, WaitForPodsReady | 27,900 | No error: the liveness properties. |
+| 11 broken configurations | 2 Workloads, quota 2 | small to about 51,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
+| 7 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
+| 14 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
 inductive checks use the default constants. With an extension on, the
 liveness check at quota 2 takes more than 10 minutes, so the liveness
-configurations of the extensions use quota 1 and count 1.
+configurations of the extensions use quota 1 and count 1. With the
+informer lag (`InformerLag`), their liveness check still takes more than
+13 minutes, so they and `MCControllers.three.cfg` set `InformerLag` to
+`FALSE`. All other configurations use the lag.
 
 A pass covers only the model within these bounds. A claim about the Kueue
 code needs separate evidence, for example a Go integration test.
 
 ### Open findings
 
-`Controllers` models the code. In ten cases, the code breaks the
+`Controllers` models the code. In 13 cases, the code breaks the
 contract or a model requirement. `docs/roadmap.md` explains each case. The
 reports are local drafts in `findings/`. Each trace below is the one that
 TLC reports (quota 2).
@@ -175,6 +181,9 @@ TLC reports (quota 2).
 | 8 | `finding-workload-deletion` | w1 runs 2 Pods. A user deletes w1. The job reconciler suspends the Job and removes the finalizer in the same reconcile, while the 2 Pods still run. The cache forgets w1, and the scheduler admits w2. A Pod of w2 starts. | `CapacitySafety` |
 | 9 | `finding-cq-deletion` | The scheduler pops w1. A user deletes the ClusterQueue, and the reconciler removes the finalizer because the cache is empty. The cache accepts the assumed w1 into the terminating ClusterQueue, and the patch commits. | `NoReservationInDeletedCQ` (model rule) |
 | 10 | `finding-stale-preemption` | w1 is admitted. A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts w1 from its older copy, and the apply removes `DeactivationTarget` while w1 is active. | `DeactivationTargetKept` (model rule) |
+| 11 | `finding-job-reads-stale-copy` | w1 is admitted. The preemptor evicts w1. Before the informer delivers the eviction, the job reconciler reads the older copy of w1 (admitted, not evicted) and starts the Job. | `ContractSpec` |
+| 12 | `finding-preempt-finished` | w1 is admitted. Its Job cannot start, and Kueue finishes w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply removes `Finished`. | `ContractSpec` |
+| 13 | `finding-preempt-drops-admitted` | w1 is reserved, and its AdmissionChecks become Ready. Kueue admits w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply removes `Admitted`. | `ContractSpec` |
 
 The override of finding 6 has two parts: `DropFromCacheKeepAssumed` and
 `RequeueOnPatchFailAlways`. A fix that keeps the assumed entry must also

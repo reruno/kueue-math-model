@@ -12,7 +12,7 @@ the level below it.
 | Level | Spec | Question | State |
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
-| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 10 open findings, 12 model limits. |
+| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 13 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | After level 2. |
 
 ### Level 1: the contract (done)
@@ -79,15 +79,19 @@ component sees and writes:
 
 - The API server holds the Workload and the Job. These variables have the
   same names as in `Lifecycle`.
-- The scheduler cache and the queue are in memory. The Workload event
-  handler (`WorkloadReconciler.handleUpdate`) updates them after each write
-  to the Workload.
-- The scheduler assumes a Workload in the cache. A goroutine then sends the
-  admission patch. The patch can fail before or after the API server
-  commits it.
+- The informer holds one copy of each Workload (`seen`), and every
+  controller reads it. The informer delivers the writes later
+  (`HandleEvent`). Then the Workload event handler
+  (`WorkloadReconciler.handleUpdate`) updates the scheduler cache and the
+  queue. Writes can stack before the informer delivers them. The design
+  is in `docs/informer-copy.md`.
+- The scheduler pops a Workload and checks the quota in its snapshot
+  (`Pop`). It assumes the Workload in the cache (`Assume`). A goroutine
+  then sends the admission patch. The patch can fail before or after the
+  API server commits it.
 - A Workload that does not fit goes to the inadmissible list of the
   ClusterQueue (`RejectNoFit`). The scheduler then writes
-  `QuotaReserved=False` from its queue copy. The event handler moves the
+  `QuotaReserved=False` from its copy. The event handler moves the
   inadmissible Workloads back to the heap when another Workload finishes,
   becomes inactive, or goes back to pending.
 - The job reconciler releases the quota when `status.active` of the Job is
@@ -95,11 +99,15 @@ component sees and writes:
   change. Deleted Pods can terminate for some time.
 
 With the default gates, every status write of Kueue to a Workload is a
-Server-Side Apply with the field manager `kueue-admission`. The scheduler
-writes without a resourceVersion, from its own copy. So its writes apply
-also when the Workload changed after the copy, and they set all admission
-conditions to the values of the copy. Findings 2, 3 (second outcome), 5,
-6 and 10 come from this.
+Server-Side Apply with the field manager `kueue-admission`. A strict write
+has the resourceVersion of the copy, so the API server rejects it if the
+Workload changed after the copy. The Workload reconciler and the job
+reconciler write this way. A loose write has no resourceVersion: the
+admission patch, the NoFit write and the eviction of the preemptor. A
+loose write applies also when the Workload changed after the copy, and it
+sets all admission conditions to the values of the copy. Findings 2, 3
+(second outcome), 5, 6, 10, 12 and 13 come from this. Finding 11 comes
+from a read of the copy before a write to another object (the Job).
 
 The refinement check (`PROPERTY ContractSpec`, with
 `Contract == INSTANCE Lifecycle`) shows that each step of the controllers is
@@ -117,14 +125,17 @@ InadmissibleRetried`) under `FairSpec`.
 
 The deadlock check is vacuous under `Spec` and `FairSpec`, in both specs.
 In `Lifecycle`, `Deactivate(w)` or `Reactivate(w)` is enabled in every
-state. In `Controllers`, `HandleEvent(w)` is enabled if `stale[w]`, else
-`Deactivate(w)` or `Reactivate(w)`. Only the progress configurations get a
+state. In `Controllers`, `HandleEvent(w)` is enabled if `stale[w]`, and
+`Deactivate(w)` or `Reactivate(w)` is enabled if `InformerLag` or
+`~stale[w]`. Only the progress configurations get a
 useful deadlock check. The liveness properties check the waits.
 
-`MCControllers.terminating.cfg` checks the refinement, the contract and the
-liveness properties with `TerminatingPods = TRUE`. Its constraint
-`TerminatingBound` cuts the runs where a Job runs and stops again while
-more than `MaxCount` Pods of the Job terminate.
+`MCControllers.terminating.cfg` checks the refinement and the safety
+properties with `TerminatingPods = TRUE`.
+`MCControllers.terminating-liveness.cfg` checks the liveness properties
+with smaller bounds (quota 1, count 1, no patch failures). Their
+constraint `TerminatingBound` cuts the runs where a Job runs and stops
+again while more than `MaxCount` Pods of the Job terminate.
 
 Three extensions have their own constant. All other configurations set
 them to `FALSE`, so their results do not change. The fairness of each
@@ -136,8 +147,7 @@ the liveness check slower.
   the finalizer, and the delete event removes the Workload from the cache
   and from the queue (`gone`). `MCControllers.deletion.cfg` checks all
   properties and `ContractDeletionFreesQuota`.
-- `CQDeletion`: a user deletes the ClusterQueue. The scheduler pops a
-  Workload (`Pop`) and assumes it (`Assume`) in two steps. The ClusterQueue
+- `CQDeletion`: a user deletes the ClusterQueue. The ClusterQueue
   reconciler marks the ClusterQueue as terminating and removes the
   finalizer when the cache has no Workload of it. The delete event removes
   the ClusterQueue from the cache and from the queue manager.
@@ -146,7 +156,8 @@ the liveness check slower.
 - `WaitForPodsReady`: with `backoffLimitCount = 0`, a PodsReady timeout
   sets `DeactivationTarget` (`TriggerDeactivation`), and the Workload
   reconciler deactivates the Workload (`DeactivateByTarget`). The
-  preemptor can evict from a stale copy (`PreemptStale`).
+  preemptor can evict from an older copy without `DeactivationTarget`
+  (`Preempt`, finding 10).
   `MCControllers.podsready.cfg` checks all properties and
   `DeactivationTargetKept`.
 
@@ -156,14 +167,16 @@ invariant of the reachable states.
 
 #### Open findings
 
-The spec models the code. In ten cases the code breaks the contract or
+The spec models the code. In 13 cases the code breaks the contract or
 a model requirement. The correct configurations turn each case off, with a
 contract override in `MCControllers.tla` or with a constant set to
 `FALSE`. Each case has a finding configuration that keeps the code
 behavior of that case only, and must fail. The reports are drafts in
-`findings/` (gitignored). On 2026-12-21, a review confirmed all ten cases
+`findings/` (gitignored). On 2026-12-21, a review confirmed cases 1 to 10
 against the code at `228b26ad`, the pin before the current one. The index
-of the evidence is `findings/evidence/INDEX.md`.
+of the evidence is `findings/evidence/INDEX.md`. Cases 11 to 13 came from
+the informer copy (`docs/informer-copy.md`). They have TLC traces and a
+check against the code at the pin, but no envtest trace yet.
 
 | # | Finding | Code | Turned off by | Finding configuration | Rule that fails |
 |---|---|---|---|---|---|
@@ -177,6 +190,9 @@ of the evidence is `findings/evidence/INDEX.md`.
 | 8 | A user deletes a Workload. The job reconciler suspends the Job and removes the finalizer in the same reconcile, without a wait for the Pods. The delete event frees the quota in the cache, and the scheduler admits another Workload while the Pods run. The same shape: `ensureMatchingWorkload` for a Job that no Workload matches. | `reconcileDeletedWorkload`, `pkg/controller/jobframework/reconciler.go:695`; `ensureMatchingWorkload`, `reconciler.go:1507` and `:1513` | `FinalizerRemovableIfDrained` (with `WorkloadDeletion`) | `finding-workload-deletion` | `CapacitySafety` |
 | 9 | The scheduler pops a Workload from the active ClusterQueue. The ClusterQueue reconciler sees an empty cache and removes the finalizer of the deleted ClusterQueue. The cache accepts the assumed Workload into the terminating ClusterQueue, and the admission patch commits a reservation in a ClusterQueue that is gone. | `assumeWorkload`, `pkg/scheduler/scheduler.go:1445`; `addOrUpdateWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1001`; `Reconcile`, `pkg/controller/core/clusterqueue_controller.go:164` | `CQAcceptsAssumeIfActive` (with `CQDeletion`) | `finding-cq-deletion` | `NoReservationInDeletedCQ` (model rule) |
 | 10 | A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts the Workload from its older cache copy with a loose SSA of the same field manager, and the apply removes `DeactivationTarget`. The Workload stays active, and Kueue admits it again. The same apply also removes `requeueState` (the PodsReady backoff); the model does not track it. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:584`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:109`; `triggerDeactivation`, `pkg/controller/core/workload_controller.go:1619` | `PreemptKeepsDT` (with `WaitForPodsReady`) | `finding-stale-preemption` | `DeactivationTargetKept` (model rule) |
+| 11 | The preemptor evicts an admitted Workload. Before the informer delivers the eviction, the job reconciler reads the older copy (admitted, not evicted) and starts the Job. The Job write is strict on the Job only, so the API server accepts it. The next event stops the Job again. | `reconcileSuspendedJob`, `pkg/controller/jobframework/reconciler.go:820`; `startJob`, `reconciler.go:822` | `JobReadsCurrent` | `finding-job-reads-stale-copy` | `ContractSpec` (`CanStart`) |
+| 12 | The job reconciler finishes a Workload (after a permanent start error, or after the Job completes). Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy. The loose SSA of the same field manager removes `Finished` and sets `Evicted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `Finish`, `pkg/workload/finish.go:46` | `PreemptAppliesIfNotFinished` | `finding-preempt-finished` | `ContractSpec` (`Finished` is final) |
+| 13 | With AdmissionChecks, the Workload reconciler admits a Workload after its checks are Ready. Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy (not admitted). The loose SSA of the same field manager removes `Admitted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `syncAdmittedCondition`, `pkg/controller/core/workload_controller.go:837` | `PreemptKeepsAdmitted` | `finding-preempt-drops-admitted` | `ContractSpec` (`DoEvict` keeps `Admitted`) |
 
 The override of finding 6 has two parts. A fix that keeps the assumed
 entry of an inactive Workload until the patch result must also requeue the
@@ -212,35 +228,18 @@ The model does not create the ClusterQueue again.
 Each limit removes behaviors, so TLC can miss an issue. Remove them one at
 a time, from the top:
 
-1. The event handler handles each write to a Workload before the next
-   write to the same Workload. In Kueue, the informer can deliver two
-   updates before the handler runs. Exception: `RejectNoFit` writes from a
-   stale copy also when an event is not handled yet; then the handler
-   handles the composition of the two writes. After
-   `PatchCommitsWithError` (finding 3), `RejectNoFit` can remove a
-   committed reservation. Kueue then gets two events and requeues the
-   inadmissible Workloads; the model sees one event from pending to
-   pending and does not requeue them. This changes no result: the correct
-   configurations do not reach the state, and the finding configurations
-   of finding 3 already fail. To remove the limit, the handler must apply
-   the composition of the missed updates.
-2. The job reconciler and the Workload reconciler read the current state.
-   In Kueue, they read an informer cache. For example, the job reconciler
-   can start a Job from a stale "admitted" copy after an eviction. The
-   queue manager also reads the informer when it requeues a Workload: while
-   an event is not handled, the model allows the result of the old and of
-   the new object, but it does not keep the old object.
-3. One admission patch per Workload is in flight at a time. In Kueue,
+1. One admission patch per Workload is in flight at a time. In Kueue,
    after a deactivation and a reactivation, the queue can give the Workload
-   to the scheduler again while its first patch is in flight.
-4. The scheduler snapshot is the current cache. In Kueue, the scheduler
-   takes one snapshot for each cycle. Exception: with `CQDeletion`, `Pop`
-   (the heads, the snapshot and the quota check) and `Assume` are two
-   steps.
-5. The liveness properties use two Workloads only. The safety properties
-   and the refinement also use three Workloads
-   (`MCControllers.three.cfg`, quota 3).
-6. The queue models BestEffortFIFO only. Only the Workload event handler
+   to the scheduler again while its first patch is in flight. To remove
+   the limit, `inflight` must become a count of patches, and each patch
+   needs its own copy.
+2. The liveness properties use two Workloads only, and smaller bounds
+   with an extension (`WorkloadDeletion`, `CQDeletion`,
+   `WaitForPodsReady`, `TerminatingPods`). The safety properties and the
+   refinement also use three Workloads (`MCControllers.three.cfg`, quota
+   3). That configuration sets `InformerLag = FALSE`: each write waits
+   until the informer delivered the last write to the same Workload.
+3. The queue models BestEffortFIFO only. Only the Workload event handler
    moves inadmissible Workloads back. In Kueue, a worker moves them some
    time after the request; the model moves them at once. Other triggers
    (changes of a ClusterQueue, a ResourceFlavor or an AdmissionCheck, the
@@ -250,37 +249,43 @@ a time, from the top:
    NoFit does not move the Workloads with the same scheduling hash to the
    inadmissible list. `MCControllers.broken-no-requeue-trigger.cfg` shows
    that `Progress` depends on the triggers.
-7. The writes from a stale copy (the admission patch, `RejectNoFit`,
-   `EvictAssumed`) do not change `Finished`. The SSA also applies the
-   `Finished` condition of the copy, so a write from a copy without
-   `Finished` can remove it from a finished Workload (medium confidence,
-   not tested). With limit 1, the model does not reach this state.
-8. The model does not track the AdmissionCheck states. Kueue writes
+4. The model does not track the AdmissionCheck states. Kueue writes
    `Admitted=True` in the reservation write when all checks of its pending
    copy are Ready. The model takes the checks of a pending copy as not all
    Ready: with AdmissionChecks, the reservation write sets `Admitted` to
    False, and only `AdmitAfterChecks` sets it.
-9. With `TerminatingPods`, the Pods that a suspended Job deletes in the
+5. With `TerminatingPods`, the Pods that a suspended Job deletes in the
    step `JobComplete` do not terminate first.
-10. Workload deletion: the job reconciler does not create a new Workload
-    for the Job (`handleJobWithNoWorkload`). `StopJob` succeeds at once.
-    If the kube-apiserver gate `MutableSchedulingDirectivesForSuspendedJobs`
-    is on, the restore write of `Job.Stop` for a `batch/v1` Job fails while
-    `status.active > 0`, so the finalizer stays until the Pods stop.
-11. ClusterQueue deletion: one ClusterQueue, and it is not created again.
-    The stop policy (`Hold`, `HoldAndDrain`) is out of scope. A scratch
-    copy of the model checked the stop policy with the same Pop and Assume
-    split. It found no violation (about 20 minutes of TLC). With a
-    held ClusterQueue, it found only a short race that breaks no rule: a
-    Workload that the scheduler popped before the hold can still get a
-    reservation. To add the stop policy, port that copy.
-12. WaitForPodsReady: `backoffLimitCount = 0` only, so a PodsReady timeout
-    sets `DeactivationTarget` and never evicts. The model does not track
-    `PodsReady` (a timeout can happen at any time for an admitted
-    Workload), `requeueState`, the backoff, or `Requeued`. `PreemptStale`
-    covers only a stale copy whose single unhandled write is the
-    `DeactivationTarget` write. To add the backoff, also make the override
-    `RequeueOnPatchFailAlways` respect the backoff gate.
+6. Workload deletion: the job reconciler does not create a new Workload
+   for the Job (`handleJobWithNoWorkload`). `StopJob` succeeds at once.
+   If the kube-apiserver gate `MutableSchedulingDirectivesForSuspendedJobs`
+   is on, the restore write of `Job.Stop` for a `batch/v1` Job fails while
+   `status.active > 0`, so the finalizer stays until the Pods stop.
+7. ClusterQueue deletion: one ClusterQueue, and it is not created again.
+   The stop policy (`Hold`, `HoldAndDrain`) is out of scope. A scratch
+   copy of the model checked the stop policy with the same Pop and Assume
+   split. It found no violation (about 20 minutes of TLC). With a
+   held ClusterQueue, it found only a short race that breaks no rule: a
+   Workload that the scheduler popped before the hold can still get a
+   reservation. To add the stop policy, port that copy.
+8. WaitForPodsReady: `backoffLimitCount = 0` only, so a PodsReady timeout
+   sets `DeactivationTarget` and never evicts. The model does not track
+   `PodsReady` (a timeout can happen at any time for an admitted
+   Workload), `requeueState`, the backoff, or `Requeued`. To add the
+   backoff, also make the override `RequeueOnPatchFailAlways` respect the
+   backoff gate.
+9. The informer delivers all stacked writes of a Workload as one update,
+   from `seen` to the current object (as after a relist). In a watch
+   without errors, it delivers one update for each write, so the handler
+   also runs for the objects between them. The informer store and the
+   handler change in one step: no controller reads a store that is newer
+   than the last handled event. To remove the limit, keep a short history
+   of objects for each Workload.
+
+The informer copy removed four earlier limits: the handler handled each
+write before the next write; the reconcilers read the current state; the
+snapshot was the current cache (except with `CQDeletion`); and the writes
+from a copy kept `Finished`. `docs/informer-copy.md` lists them.
 
 ### Level 3: the features
 
