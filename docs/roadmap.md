@@ -196,10 +196,11 @@ proposes to make the release point configurable.
 
 Findings 8, 9 and 10 have envtest traces on a real kube-apiserver in a
 local test (not upstream): the reports in `findings/` name the specs. For
-finding 8, the restore of the Pod template in `Job.Stop` fails on
-Kubernetes 1.36 and later while `status.active > 0` (the kube-apiserver
-gate `MutableSchedulingDirectivesForSuspendedJobs`). This blocks the
-finding by accident. For finding 9, a ClusterQueue that a user creates
+finding 8, the restore of the Pod template in `Job.Stop` fails
+while `status.active > 0` if the kube-apiserver gate
+`MutableSchedulingDirectivesForSuspendedJobs` is on (Beta, on by default
+from Kubernetes 1.36). This blocks the finding by accident, for
+`batch/v1` Jobs only. For finding 9, a ClusterQueue that a user creates
 again charges the Workload again (`AddClusterQueue`,
 `pkg/cache/scheduler/cache.go:546`), so a recreate does not overcommit.
 The model does not create the ClusterQueue again.
@@ -261,8 +262,9 @@ a time, from the top:
    step `JobComplete` do not terminate first.
 10. Workload deletion: the job reconciler does not create a new Workload
     for the Job (`handleJobWithNoWorkload`). `StopJob` succeeds at once.
-    On Kubernetes 1.36 and later, the restore write of `Job.Stop` fails
-    while `status.active > 0`, so the finalizer stays until the Pods stop.
+    If the kube-apiserver gate `MutableSchedulingDirectivesForSuspendedJobs`
+    is on, the restore write of `Job.Stop` for a `batch/v1` Job fails while
+    `status.active > 0`, so the finalizer stays until the Pods stop.
 11. ClusterQueue deletion: one ClusterQueue, and it is not created again.
     The stop policy (`Hold`, `HoldAndDrain`) is out of scope. A scratch
     copy of the model checked the stop policy with the same Pop and Assume
@@ -352,7 +354,7 @@ property needs one later.
 
 Read this code at the Kueue ref before you add the elastic actions. The wiki
 page is <https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/elastic-jobs.md>. When an action uses this code,
-move the reference into the `Code:` comment of that action in
+add a `@code` field for the function to that step in
 `tla-plus/<Spec>/<Spec>.tla`.
 
 | Code | Role |

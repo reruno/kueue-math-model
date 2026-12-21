@@ -26,7 +26,7 @@ the Kueue code and to the
 | 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
 | 2. Controllers | `tla-plus/Controllers/`: the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 10 open findings, 12 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/` first. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | Not started. |
-| Conformance | Checks that tie the model to the code: drift of the `Code:` references, trace validation, test generation (`docs/conformance.md`). | Planned. |
+| Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Planned. |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
 The plan, the properties and the open questions are in
@@ -198,9 +198,11 @@ details.
   can become Ready, cause an eviction, or cause a deactivation. One Pod uses
   one unit of quota. Each Workload has one PodSet and its own batch/v1 Job.
 
-Each action has a `Code:` comment with the Go function and its `path:line`
-at the pinned ref. Each property has an `Origin:` comment. If you move the
-ref, examine every `Code:` comment again.
+Each step of `Controllers` has `@code` or `@env` fields, and each group of
+variables has `@writes` fields (`docs/annotations.md`). `make lint` checks
+the fields against the pinned ref. Each property has an `Origin:` comment.
+Before you move the ref, run `make drift HEAD=<new ref>` and examine each
+step in the report.
 
 ## Layout
 
@@ -211,7 +213,7 @@ separate module for model checking.
 tla-plus/                       TLA+ models.
   KueueUtils.tla                Shared modules: generic operators for all specs.
   <Spec>/                       One folder for each spec, for example Lifecycle/.
-    <Spec>.tla                  The protocol and its properties, with Code: and Origin: comments.
+    <Spec>.tla                  The protocol and its properties, with @code and Origin: comments.
     MC<Spec>.tla                For TLC only: contract overrides, broken variants, witnesses, the inductive start.
     MC<Spec>.cfg                A correct configuration. More: MC<Spec>.<name>.cfg.
     MC<Spec>.inductive.cfg      The inductive check.
@@ -256,7 +258,7 @@ There are two kinds of report. Each one has an issue template in
 
 | Report | When | Template |
 |---|---|---|
-| Errata | The model is wrong about Kueue: an action, a guard, a step boundary, a `Code:` reference or an `Origin:`. | [errata.md](.github/ISSUE_TEMPLATE/errata.md) |
+| Errata | The model is wrong about Kueue: an action, a guard, a step boundary, a `@code`, `@env` or `@writes` field, or an `Origin:`. | [errata.md](.github/ISSUE_TEMPLATE/errata.md) |
 | Finding | TLC finds a counterexample, and the model is believed correct. The trace can show a logic issue in Kueue. | [finding.md](.github/ISSUE_TEMPLATE/finding.md) |
 
 Each report needs proof: the Kueue code at a fixed commit, a TLC trace with

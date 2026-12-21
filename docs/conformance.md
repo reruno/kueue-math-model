@@ -45,18 +45,18 @@ Each layer costs more than the layer before it. Build them in this order.
 
 ### Layer 1: drift of the code references (daily)
 
-Each action has a `Code:` comment with a Go function and `path:line` at the
-pinned ref.
+Status: done (`hack/tools/drift/`). Each step has `@code` fields that name
+Go functions (`docs/annotations.md`).
 
-1. A script reads all `Code:` comments in `tla-plus/`.
-2. At the pinned ref, it checks that the file exists, the function exists,
-   and the line is inside the function.
-3. It compares each referenced function between the pinned ref and
-   `upstream/main` (for example `git log -L :<func>:<path>`).
-4. It writes a report: the model actions whose code changed upstream.
+1. `make lint` reads all fields in `tla-plus/`. At the pinned ref, it checks
+   that each function exists.
+2. `make drift HEAD=<ref>` compares each function on a path from a `@code`
+   entry to a `@writes` sink between the pinned ref and `<ref>`.
+3. It writes a report: the model steps whose code changed, and the new
+   writers that no step covers.
 
-A ref bump follows a checklist: examine each action in the report, update
-the `Code:` lines, run `make check`, and change the ref in `README.md`.
+A ref bump follows a checklist: examine each step in the report, update
+the fields, run `make check`, and change the ref in `README.md`.
 
 The detailed design is in `docs/drift-detection.md`. It also follows the
 call paths from each function to the writes that the model tracks, and it

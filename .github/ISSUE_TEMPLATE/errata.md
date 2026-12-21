@@ -14,7 +14,7 @@ A wrong fact can be:
   Kueue can do;
 - a guard, an effect or a step boundary (one write in Kueue, two actions in
   the model, or the reverse);
-- a wrong "Code:" reference;
+- a wrong "@code", "@env", "@writes" or "@not-modeled" field;
 - a wrong "Origin:" of a property;
 - a scope or abstraction claim in a comment.
 -->
