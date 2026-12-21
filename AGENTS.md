@@ -15,6 +15,25 @@ apart:
 - A claim about Kueue needs a check against the pinned code and, when
   possible, a focused Go integration test.
 
+## The main rule: upstream main is the source of truth
+
+This is the most important rule. The model copies the code of upstream
+main of Kueue (`kubernetes-sigs/kueue`) at the pinned ref. The model does
+not decide what Kueue must do.
+
+1. Model the code as it is, also its bugs. Do not fix a Kueue bug in the
+   model.
+2. If TLC finds a bug in the code, keep it as an open finding (rule 16).
+   Fix the logic in a Kueue PR to upstream main. When the PR merges, bump
+   the pin, port the logic of the fix to the model, and remove the finding.
+3. If the model does not do what the code does, the model is wrong. Fix
+   the model, so that it matches the code (errata).
+4. If upstream says that a finding is the intended behavior, the contract
+   is wrong. Fix `Lifecycle` (errata), and remove the finding.
+5. Do not commit a behavior that is not in upstream main: not an open PR,
+   a KEP or a design idea. You can check a proposed fix in a scratch copy
+   of the model. Commit it only after the PR merges.
+
 ## Rules for the model
 
 1. Follow the layout in `README.md`. Put each spec in its own folder
@@ -93,8 +112,10 @@ apart:
       find a violation. If it passes, Kueue or the model changed. The first
       line of the configuration is `\* expect: <Prop>`, as in rule 11.
     - Write a finding report (see "Reports: errata and findings").
-    - When the finding is resolved (fixed in Kueue, or the contract changes),
-      remove the override and the finding configuration.
+    - When the fix merges in upstream main, bump the pin, port the fix to
+      the model, and remove the override and the finding configuration.
+      If upstream says that the behavior is intended, fix the contract
+      instead (see "The main rule").
 
 ## Before you encode Kueue behavior
 
