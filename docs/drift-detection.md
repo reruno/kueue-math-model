@@ -1,0 +1,395 @@
+# Drift detection: find the Kueue changes that the model must follow
+
+Status: a prototype. `hack/tools/drift/` has steps 1 to 9 of the
+algorithm. Since 2026-12-21, the tool reads all its input from the
+annotation fields of the model (`docs/annotations.md`): `@code`, `@env`,
+`@writes` and `@not-modeled` replace the `Code:` lines, `sinks.yaml` and
+`baseline.yaml`. The sections below keep the first design for its
+reasons; where they name those files, read the fields. Milestones 1 (the strict format), 4 (the validation) and 6 (the
+PR mode and CI) are not done. See "The prototype". This is the detailed
+design of layer 1 in `docs/conformance.md`.
+
+## The problem
+
+The model describes Kueue at one pinned ref (see `README.md`). Kueue changes
+every day. When a change touches code that the model describes, the model
+can become wrong, and a clean TLC run then says nothing about Kueue.
+
+A person or an agent cannot read all upstream PRs. The tool in this file
+finds the few changes that need attention. It is a deterministic program,
+not an AI agent: it gives the same report for the same input. An agent or a
+person reads the report and decides what each change means (see "Triage").
+
+## The idea in one paragraph
+
+Each model action has a `Code:` comment that names Go functions. These
+functions are the entries. The tool finds all Kueue functions on a call
+path from an entry to a write of the state that the model tracks (a sink).
+It compares these functions between two refs. If a function on such a path
+changed, the action needs attention. The tool also searches in the reverse
+direction: it finds code that writes the tracked state but is not on a
+path from any entry. That code is a new path that the model does not know.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Entry | A Go function that a `Code:` line names. |
+| Sink | A call that changes the state that the model tracks: an API write, a change of the scheduler cache, or a change of the queues. |
+| Path | A chain of calls from an entry to a sink. Calls through interfaces, closures and `go` statements count. |
+| Watched set | All Kueue functions on a path from one entry to a sink. |
+| Base ref | The ref that the model pins. |
+| Head ref | The ref to compare: `upstream/main`, or the head of a Kueue PR. |
+| Function key | The full name of a function: `sigs.k8s.io/kueue/pkg/scheduler.(*Scheduler).admit`. A move to another file or line keeps the key. |
+
+## Inputs
+
+1. The `@code` and `@env` fields in `tla-plus/`.
+2. The sinks: the `@writes` fields.
+3. The known writers and the packages out of scope: the `@not-modeled`
+   fields (see "Reverse search").
+4. Two Kueue source trees: the base ref and the head ref.
+
+### The format of `Code:` lines
+
+`docs/annotations.md` replaces this section: it defines the fields
+`@code`, `@env`, `@writes` and `@not-modeled`, and `make lint`
+checks them. The text below is the first proposal.
+
+The tool can read a `Code:` line only in a strict format. Today the lines
+mix function names, free text and notes in brackets. For example:
+
+- `tla-plus/Lifecycle/Lifecycle.tla:119`: free text instead of a function.
+- `tla-plus/Lifecycle/Lifecycle.tla:254`: a note in brackets after the
+  path.
+- `tla-plus/Controllers/Controllers.tla:551`: two line numbers in one line.
+
+The proposed format allows one reference in each line:
+
+```
+\* Code: Scheduler.admit, pkg/scheduler/scheduler.go:1300
+\* Code: workload.SetQuotaReservation, pkg/workload/workload.go:1068
+\* Code: see Lifecycle!CanAdmit
+\* Code: none
+\* Note: reconcileDeletedWorkload runs first.
+```
+
+- `<Name>, <path>:<line>`: `<Name>` is `<Receiver>.<Method>` or
+  `<package>.<Func>`. The tool finds the function in the file at `<path>`.
+  The function name is the anchor. The line only helps a person.
+- `see <Module>!<Operator>`: the action has the same code as another
+  action. The tool follows the link.
+- `none`: the step has no Kueue code (a step of the user or of the
+  environment, or a model helper).
+- Free text goes in a `Note:` line. The tool ignores it.
+
+This needs a change of rule 7 in `AGENTS.md` (see "Open decisions"). When
+the format is in force, `make check` fails on a `Code:` line that does not
+match it.
+
+### The list of sinks
+
+The first version of `hack/tools/drift/sinks.yaml` has these sinks. The
+names are from the pinned ref.
+
+```yaml
+# API writes. The tool matches the static callee of the call, also when the
+# call goes through the interface. So a call through any client counts.
+api:
+  - sigs.k8s.io/controller-runtime/pkg/client.Writer: [Create, Update, Patch, Delete, DeleteAllOf, Apply]
+  - sigs.k8s.io/controller-runtime/pkg/client.SubResourceWriter: [Create, Update, Patch, Apply]
+# The scheduler cache: the quota that the scheduler charges.
+cache:
+  - sigs.k8s.io/kueue/pkg/cache/scheduler.(*Cache): [AddOrUpdateWorkload, UpdateWorkloadIfUnchanged, DeleteWorkload, ForgetWorkload, DeleteWorkloadIfUnchanged]
+# The queues: the Workloads that the scheduler can pop.
+queue:
+  - sigs.k8s.io/kueue/pkg/cache/queue.(*Manager): [AddOrUpdateWorkload, AddOrUpdateWorkloadWithoutLock, RequeueWorkload, DeleteWorkload, DeleteAndForgetWorkload, UpdateUnadmittedWorkload, RemoveUnadmittedWorkload]
+```
+
+When the model gets a new variable, add the sinks that change it. When
+Kueue renames a sink, the tool reports the sink as missing at the head ref.
+
+## The algorithm
+
+The tool runs these steps for each run.
+
+1. **Read the entries.** Parse all `Code:` lines. Follow the `see` links.
+   Make a list of (model action, function key).
+2. **Check the entries at the base ref.** For each entry, the file exists,
+   the function exists in the file, and the line is inside the function.
+   An error here is an errata in the model. The tool reports it and stops.
+3. **Load the code.** Load the Kueue packages at the base ref and at the
+   head ref with `golang.org/x/tools/go/packages`. Load full syntax only for
+   the packages of `sigs.k8s.io/kueue`. Load only the types of the other
+   packages. Leave out the test files.
+4. **Build the call graph.** Build SSA for the Kueue packages with
+   `go/ssa`. Build the call graph with
+   `golang.org/x/tools/go/callgraph/vta`, so that calls through interfaces
+   (for example `GenericJob`) resolve to the Kueue types. A call into a
+   package outside Kueue is a leaf. A closure belongs to the function that
+   contains it.
+5. **Find the watched set.** For each entry, find all Kueue functions that
+   the entry reaches and that reach a sink. These functions are on a path.
+   Keep one shortest path for each function, for the report.
+6. **Make a hash of each function.** Take the AST of the function
+   declaration. Remove the comments. Print it with `go/printer`. Make a
+   SHA-256 of the result. A change of a comment or of the formatting does
+   not change the hash. The hash of a function includes its closures.
+7. **Compare.** For each function in the watched sets of both refs, compare
+   the hashes. Also compare the sets: a function can join or leave a
+   watched set, and a sink can join or leave a path.
+8. **Reverse search.** At the head ref, find all Kueue functions that call
+   a sink directly. Remove the functions in a watched set. Remove the
+   functions in the baseline. The rest are new writers that no model
+   action covers.
+9. **Write the report** (see the next section). The exit code is 1 if the
+   report has an item at the high level. Else it is 0.
+
+### Levels
+
+| Level | Condition | Action |
+|---|---|---|
+| Error | A `Code:` line is wrong at the base ref. | Fix the model first. |
+| High | An entry changed, is missing, or moved to another package. A new sink joined a path. A new writer appeared (reverse search). | Attention required. |
+| Medium | A function on a path changed, or joined or left a path. | Attention suggested. The report shows the path. |
+| Low | A function that an entry reaches but that does not reach a sink changed. | Log only. |
+
+### The report
+
+The tool writes Markdown. Each item names the model action, the level, the
+path, and the commits between the refs that changed the function
+(`git log --format=%h\ %s <base>..<head> -L :<func>:<file>`). An example:
+
+```
+## Reserve (tla-plus/Lifecycle/Lifecycle.tla:218)
+
+MEDIUM  workload.SetQuotaReservation changed
+  path: Scheduler.admit -> Scheduler.prepareWorkload
+        -> workload.SetQuotaReservation -> [api] SubResourceWriter.Apply
+  commits: abc1234 Use SSA for the admission patch
+
+## New writers
+
+HIGH  sigs.k8s.io/kueue/pkg/controller/foo.(*Reconciler).Reconcile
+  calls [api] SubResourceWriter.Patch
+  no model action covers it. Add a model action, or add it to the baseline.
+```
+
+## Modes
+
+| Mode | Base | Head | When | Use |
+|---|---|---|---|---|
+| Ref bump | The pinned ref | `upstream/main` | Weekly, or before a planned bump | Make the list of model changes for a bump. |
+| PR | The merge base of the PR | The head of the PR | When a Kueue PR opens or changes | Before a review: which model actions the PR touches. |
+| Nightly | The pinned ref | `upstream/main` | Each night in CI | Show how far the model is behind Kueue. |
+
+The PR mode uses the same program with other refs. For a PR, the report also
+gives the reviewer a list of the model rules that the PR can break.
+
+## Reverse search and the baseline
+
+On the first run, the reverse search finds many writers that the model does
+not cover, because the model covers only a part of Kueue (for example, no
+MultiKueue and no TAS). Put each such writer in
+`hack/tools/drift/baseline.yaml` with a reason:
+
+```yaml
+- func: sigs.k8s.io/kueue/pkg/controller/admissionchecks/multikueue.(*wlReconciler).Reconcile
+  reason: MultiKueue is outside the model (see docs/roadmap.md).
+```
+
+After that, the reverse search reports only new writers. When the model
+grows to cover a feature, remove its writers from the baseline.
+
+## Triage
+
+The tool says what changed. A person or an agent decides what the change
+means. For each item in the report:
+
+1. Read the diff of the function.
+2. Put the change in one class:
+   - **No change of behavior**, for example a refactor or a log line. Update
+     the `Code:` line if the function moved or got a new name.
+   - **A change of behavior inside the model.** Update the spec, its
+     comments and the `.cfg` files. Run `make check`. Write an errata
+     report or a finding if necessary.
+   - **Outside the model.** Add a writer to the baseline, or write a note
+     in the report.
+3. When all items are done, change the pinned ref in `README.md` and run
+   `make check`.
+
+Count the items of each class for each bump. If the class "a change of
+behavior" is often empty, the sinks are too wide. If an errata report later
+shows a change that the tool did not report, the sinks or the entries are
+too narrow.
+
+## Where the code lives
+
+The layout follows the convention of Kueue for helper programs. Kueue keeps
+them in `hack/tools/<name>/` (for example `hack/tools/metricsdoc/main.go`
+and `main_test.go`). They are in a separate Go module
+(`hack/tools/go.mod`), so that their dependencies stay out of the main
+module. A `make` target builds each program into `bin/`.
+
+- `hack/tools/go.mod`: the module
+  `github.com/reruno/kueue-math-model/hack/tools`. Its only large
+  dependency is `golang.org/x/tools`.
+- `hack/tools/drift/main.go`, `main_test.go`, `sinks.yaml`,
+  `baseline.yaml`: the program, its tests and its data. The program does
+  not import Kueue. It loads Kueue from a source tree with `go/packages`.
+- Do not use `tools/`: it is gitignored, because `make tools` downloads the
+  TLA+ jar there.
+- `make drift KUEUE=<kueue-repo> HEAD=<ref>`: the target extracts the
+  Kueue source at each ref with `git archive` into
+  `~/.cache/kueue-drift/trees/<sha>` (no Git worktrees, no change in the
+  Kueue repository). It keeps the trees for the next run. It runs the tool
+  and writes `drift-report.md` (gitignored). The base is the ref in
+  `README.md`.
+- The CI of `reruno/kueue-math-model` runs the nightly mode. It opens
+  nothing upstream.
+
+## The prototype
+
+Run it from the root of this repository:
+
+```sh
+make drift                      # the pinned ref against upstream/main
+make drift BASE=<sha> HEAD=<sha> # any two refs, for example past data
+make drift-test                 # the unit tests of the tool
+```
+
+The prototype differs from the design in these points:
+
+1. It reads the `Code:` blocks in the current format. It finds each
+   `<Name>, <path>[:<line>]` in a block, also on the continuation lines. A
+   short path (`scheduler.go:1432`) uses an earlier full path in the block,
+   or the only file in the tree with that name. If the name is not declared
+   in the file, but the line is inside a function, the tool watches that
+   function (status `callsite`). A block that starts with `none` can name
+   code outside Kueue (status `external`).
+2. A closure is a node of its own in the graph. The tool follows a call
+   into a closure only after it reaches the function that creates the
+   closure. Without this rule, a helper that runs closures (for example
+   `routine.Wrapper.Run`) connects all its callers, and each watched set
+   has about 540 functions.
+3. If Kueue gives a function to code outside Kueue (for example
+   `wait.UntilWithContext(ctx, s.schedule)`), the tool counts the function
+   as called.
+4. `sinks.yaml` also has the scope of the model: `outside` lists the
+   packages that the model does not cover, and `inside` lists the
+   exceptions.
+5. The hash ignores empty lines and indentation, because `go/printer`
+   prints a removed comment line as an empty line.
+6. An ERROR item does not stop the tool, and it does not change the exit
+   code.
+
+The first run on past data: base `e6bf1d141` (2026-12-06), head the
+pinned ref, 301 commits.
+
+| Level | Distinct functions |
+|---|---|
+| ERROR | 1: the reference `syncJob, job_controller.go:1199` in `Controllers!JobInactive` names the Kubernetes Job controller, but the block does not start with `none`. |
+| HIGH | 15 entries changed. New writers: 0. |
+| MEDIUM | 16 functions on a path changed or joined a path. |
+| LOW | 13 |
+
+Examples:
+
+- HIGH: `workload.IsAdmissible` changed in kubernetes-sigs/kueue#21023. The
+  model already follows this change (`Controllers.tla`, `Admissible`).
+- MEDIUM: the refactor kubernetes-sigs/kueue#20429 split
+  `JobReconciler.ensureOneWorkload` into smaller functions. The tool
+  reports each new function as "joined a path". This is the class "no
+  change of behavior" of the triage.
+
+Gaps that the first run shows:
+
+- The queue sinks are only the methods of `queue.Manager`. The entries
+  inside the queue (for example `ClusterQueue.PushOrUpdate`) have no path
+  to a sink, so the tool watches only the entry itself.
+- The reverse search found 15 writers that no action covers.
+  `hack/tools/drift/baseline.yaml` lists them with a draft reason. One of
+  them is `WorkloadReconciler.handleCreate`: the model starts with each
+  Workload in the queue and has no action for the creation.
+- The validation against `errata/` (milestone 4) is not done.
+
+## Memory and time
+
+The tool loads one ref at a time (`drift index`) and writes the hashes and
+the watched sets to a JSON file. `drift report` compares two files. The
+measurements on a laptop (2026-12-21, Kueue at the pinned ref):
+
+| Step | Time | Memory |
+|---|---|---|
+| `drift entries`, `drift index` without `-graph` | 0.2 s | 20 MB |
+| `drift index -graph`, first run for a ref | 35 to 95 s | 2.2 GB peak for the scope (`go list -export` compiles the dependencies) |
+| `drift index -graph`, the build cache is warm | 2 to 3 s | 600 MB |
+| `drift report` | under 1 s | small |
+
+To keep the cost low:
+
+- Load full syntax only for the Kueue packages (step 3). The dependencies
+  come from export data.
+- `make drift` runs each step with `GOMEMLIMIT=1800MiB`, `GOMAXPROCS=4`,
+  `go build -p=2`, and in a `systemd-run` scope with `MemoryMax=2500M` and
+  no swap. If the step needs more, the kernel stops only that step.
+- Set `GOTMPDIR` to a folder on disk. On a machine where `/tmp` is a tmpfs,
+  the temporary build files of `go list -export` (about 2 GB) use RAM.
+
+## Limits
+
+1. **The call graph is not exact.** VTA can add calls that cannot happen,
+   which adds noise. It misses calls through `reflect` and through
+   functions that Kueue keeps in maps, which leaves gaps.
+2. **Code outside Kueue is a leaf.** A change in `controller-runtime` or in
+   the API server (for example, a change of the cache or of the patch
+   semantics) is not seen.
+3. **A change of data is not seen.** A new default in the API, a changed
+   constant, or a new feature gate state can change the behavior without a
+   change in a watched function. Layer 3 (traces) catches these.
+4. **A changed hash does not mean a changed behavior.** A rename of a local
+   variable changes the hash. The triage removes this noise.
+5. **The tool does not say if the model is correct.** It only says which
+   part of the model to examine again.
+
+## Validation before use
+
+Measure the tool on past data before people depend on it.
+
+1. Build the watched sets once at the pinned ref.
+2. Take the upstream commits of the last 4 to 8 weeks.
+3. For each commit, count the actions at the high and the medium levels.
+4. Compare with the errata reports in `errata/`. Each errata report about
+   a change of Kueue must match a reported item.
+
+The tool is ready for use when:
+
+- the high and medium levels flag at most a few actions each week, and
+- no errata report shows a change that the tool did not flag.
+
+## Milestones
+
+1. Change rule 7 and all `Code:` lines to the strict format. Add the
+   format check to `make check`.
+2. Build steps 1, 2, 6 and 7 for the entries only (no call graph). This is
+   the simple version of layer 1. It already finds changed and missing
+   entries.
+3. Add the call graph, the sinks and the medium and low levels (steps 3 to
+   5).
+4. Run the validation on past data. Change the sinks until the noise is
+   low.
+5. Add the reverse search and the baseline (step 8).
+6. Add the PR mode and the nightly CI job.
+
+## Open decisions
+
+1. Accept the strict format of `Code:` lines, and change rule 7 of
+   `AGENTS.md`.
+2. The depth of the paths: no limit (recommended, because the sinks already
+   limit the set), or a fixed depth.
+3. The sinks for the Job side: the model tracks `suspended`, `running` and
+   `jobDone`. The Job writes go through the same client, so the API sinks
+   cover them. Decide if the tool must also look at the type of the
+   written object, to tell a Workload write from a Job write.
+4. The PR mode: run it only on PRs that the developer reviews, or on all
+   open Kueue PRs.

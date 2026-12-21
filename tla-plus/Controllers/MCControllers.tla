@@ -1,0 +1,259 @@
+---------------------------- MODULE MCControllers ----------------------------
+(***************************************************************************)
+(* Model checking for Controllers. This module holds only what TLC needs.  *)
+(*                                                                         *)
+(* - Contract overrides: they turn off an open finding, so that a correct  *)
+(*   configuration checks all other orders of events. Each one models what *)
+(*   the contract expects, not what the code does. Each one changes only   *)
+(*   the case of its finding.                                              *)
+(* - Broken variants, witnesses and IndInit: as in MCLifecycle.            *)
+(* - Finding configurations (MCControllers.finding-<name>.cfg) keep the    *)
+(*   code behavior of one open finding, and turn all other findings off.   *)
+(*   TLC must find a violation. When Kueue fixes the finding, the          *)
+(*   configuration passes, and make fails. Then update the spec and remove *)
+(*   the override.                                                         *)
+(* - Each broken, witness and finding configuration starts with a line     *)
+(*   "\* expect: <Property>": the property that must fail.                 *)
+(***************************************************************************)
+EXTENDS Controllers, TLC
+
+-----------------------------------------------------------------------------
+(* Contract overrides *)
+
+\* Open finding 1 off: the cache keeps an inactive Workload with a
+\* reservation until the job reconciler releases its quota. This differs
+\* from DropFromCache only for a reserved, inactive, not finished Workload.
+DropFromCacheKeepReserved(w) == finished[w] \/ (~active[w] /\ ~reserved[w])
+
+\* Open finding 6 off: the cache keeps the assumed entry of a pending
+\* Workload that becomes inactive, until the patch result. This differs
+\* from DropFromCache only for a pending, inactive Workload with an
+\* assumed entry.
+DropFromCacheKeepAssumed(w) ==
+    finished[w] \/ (~active[w] /\ (reserved[w] \/ cache[w] # "assumed"))
+
+\* Open finding 6 off, second part: the cache keeps the assumed entry until
+\* the patch result, so the scheduler must move the inadmissible Workloads
+\* back to the heap when a failed patch removes the entry. Else they wait
+\* for good while the quota is free (InadmissibleRetried). Each
+\* configuration that uses DropFromCacheKeepAssumed or
+\* DropFromCacheKeepBoth also uses this override.
+RequeueOnPatchFailAlways(w) == TRUE
+
+\* Open findings 1 and 6 off. The correct configurations use it.
+DropFromCacheKeepBoth(w) ==
+    DropFromCacheKeepReserved(w) /\ DropFromCacheKeepAssumed(w)
+
+\* Open finding 2 off: an SSA of the scheduler from its copy fails with a
+\* conflict if the Workload became inactive.
+PatchAppliesIfActive(w) == active[w]
+
+\* Open finding 8 off: the job reconciler removes the finalizer of a
+\* deleted Workload only when the Job is stopped (status.active = 0), as
+\* reconcileEvicted does.
+FinalizerRemovableIfDrained(w) == JobInactive(w) \/ jobDone[w]
+
+\* Open finding 9 off: the cache accepts an assumed Workload only into an
+\* active ClusterQueue.
+CQAcceptsAssumeIfActive == cqMem = "active"
+
+\* Open finding 10 off: the eviction of the preemptor keeps the
+\* DeactivationTarget of the API server (for example, a strict apply that
+\* fails with a conflict and retries from the new object).
+PreemptKeepsDT(w) == dt[w]
+
+-----------------------------------------------------------------------------
+(* Broken variants *)
+
+\* The scheduler skips the quota check.
+\* MCControllers.broken-snapshot-quota.cfg: SnapshotQuotaSafety must fail.
+FitsSnapshotIgnoreQuota(w) == TRUE
+
+\* The event handler removes an evicted Workload from the cache at once
+\* (the behavior before issue #510 was resolved).
+\* MCControllers.broken-cache-drops-evicted.cfg: CacheCoversReservations
+\* must fail.
+DropFromCacheIfEvicted(w) == finished[w] \/ evicted[w]
+
+\* The job reconciler releases the quota when the Job is suspended, before
+\* the Pods stop.
+\* MCControllers.broken-release-before-drain.cfg: ContractSpec must fail.
+\* This shows that the refinement check is not vacuous.
+JobInactiveWhenSuspended(w) == suspended[w]
+
+\* The event handler keeps the cache entry when the Workload goes back to
+\* pending, so the entry leaks.
+\* MCControllers.broken-cache-leak.cfg: CacheReleasesQuota must fail.
+CacheOnPendingKeeps(w) == cache[w]
+
+\* The scheduler does not requeue a Workload after a failed patch.
+\* MCControllers.broken-queue-loses-workload.cfg: QueueHoldsAdmissible
+\* must fail.
+RequeueAfterFailLoses(w) == {"none"}
+
+\* The Workload reconciler admits a Workload after its checks, also when
+\* the Workload is inactive.
+\* MCControllers.broken-admit-inactive.cfg: ContractInactiveNeverAdmitted
+\* must fail.
+AdmitsOnlyActiveEvenIfInactive(w) == TRUE
+
+\* The ClusterQueue reconciler removes the finalizer of a deleted
+\* ClusterQueue also when the cache has Workloads of the ClusterQueue.
+\* MCControllers.broken-cq-finalizer.cfg: NoReservationInDeletedCQ must
+\* fail.
+CQFinalizerFreeAlways == TRUE
+
+\* No variant for RequeueOnPatchFail: the code operator is the broken
+\* variant. MCControllers.broken-patch-fail-no-requeue.cfg uses
+\* DropFromCacheKeepBoth without RequeueOnPatchFailAlways:
+\* InadmissibleRetriedIfSchedulerFair must fail.
+
+\* No event moves the inadmissible Workloads back to the heap.
+\* MCControllers.broken-no-requeue-trigger.cfg: ContractProgress must
+\* fail. This shows that Progress depends on the requeue triggers.
+RequeuesInadmissibleNever(w) == FALSE
+
+\* IndInv without the lemma "charged => cache # none". It is true in every
+\* reachable state, but it is not inductive: from a state where the cache
+\* does not charge a reserved Workload, the scheduler admits another one.
+\* MCControllers.broken-inductive-lemma.cfg: the inductive check must fail.
+NoCacheLemma(r) == TRUE
+
+\* IndInv without the lemma "suspended /\ running > 0 => evicted". It is
+\* true in every reachable state, but it is not inductive: FailToStart can
+\* finish a Workload whose suspended Job still has running Pods.
+\* MCControllers.broken-inductive-stopping-lemma.cfg: the inductive check
+\* must fail.
+NoStoppingLemma(r) == TRUE
+
+-----------------------------------------------------------------------------
+(* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
+
+\* The cache still charges a Workload whose reservation is gone, because
+\* the event handler did not run yet. A finished Workload does not count,
+\* so that the trace shows a release (ReleaseAfterEviction) and then the
+\* "back to pending" branch of the event handler.
+NoStaleCacheEntry ==
+    ~\E w \in Workloads :
+        cache[w] # "none" /\ ~reserved[w] /\ ~finished[w] /\ ~inflight[w]
+
+\* A Workload becomes inactive while its admission patch is in flight.
+NoDeactivationDuringPatch ==
+    ~\E w \in Workloads : inflight[w] /\ ~active[w]
+
+\* A Workload that did not fit waits in the inadmissible list.
+NoInadmissibleWait == ~\E w \in Workloads : queue[w] = "inadm"
+
+\* All Workloads finish.
+NotAllFinished == ~Done
+
+\* A deleted Workload still has a reservation while the Pods of its
+\* suspended Job stop. With FinalizerRemovableIfDrained, the quota stays
+\* charged until the Pods are gone.
+NoDrainAfterDeletion ==
+    ~\E w \in Workloads :
+        deleting[w] /\ Charged(w) /\ suspended[w] /\ running[w] > 0
+
+\* A ClusterQueue is terminating while a Workload still has a reservation
+\* in it, so the finalizer stays.
+NoTerminatingCQWithReservation ==
+    ~(cqMem = "terminating" /\ \E w \in Workloads : Charged(w))
+
+\* DeactivationTarget makes the Workload reconciler deactivate a Workload.
+NoDeactivationByTarget == ~\E w \in Workloads : dt[w] /\ ~active[w]
+
+-----------------------------------------------------------------------------
+(* State constraints *)
+
+\* The terminating Pods of a Job are at most MaxCount. Without a bound, a
+\* Job can run and stop again and again while old Pods terminate, and the
+\* state space has no end. MCControllers.terminating.cfg uses it.
+TerminatingBound == \A w \in Workloads : terminating[w] <= MaxCount
+
+
+-----------------------------------------------------------------------------
+(* Inductive check *)
+
+\* A filter on the start states. The correct inductive check uses all
+\* states that satisfy IndInv.
+StartFilter(r) == TRUE
+
+\* The broken inductive check starts only from states that are not stale.
+\* Without this limit, TLC must build a very large set of start states.
+\* The limit does not weaken the result: one start state that satisfies
+\* the invariant and breaks it in one step is enough.
+StartNotStale(r) == ~r.stale
+
+\* All records of one Workload. terminating is 0 when TerminatingPods is
+\* FALSE (a lemma of LocalLemmas), so the type uses only 0 then. In the
+\* same way, the variables of an extension that is off are only FALSE.
+LocalType ==
+    [count: 1..MaxCount, active: BOOLEAN, reserved: BOOLEAN,
+     admission: 0..MaxCount, admitted: BOOLEAN, evicted: BOOLEAN,
+     finished: BOOLEAN,
+     deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
+     gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
+     dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
+     suspended: BOOLEAN, running: 0..MaxCount,
+     jobDone: BOOLEAN, statusActive: 0..MaxCount,
+     terminating: IF TerminatingPods THEN 0..MaxCount ELSE {0},
+     queue: IF CQDeletion THEN QueueStates ELSE QueueStates \ {"nom"},
+     cache: CacheStates, inflight: BOOLEAN,
+     dtCopy: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
+     stale: BOOLEAN]
+
+\* The records of one Workload that satisfy the lemmas. TLC filters the
+\* records of one Workload first. This is much smaller than all typed
+\* states of all Workloads.
+LocalStates == {r \in LocalType : LocalInv(r) /\ StartFilter(r)}
+
+\* Sets the variables from f, a function from Workloads to records.
+AssignLocal(f) ==
+    /\ count        = [w \in Workloads |-> f[w].count]
+    /\ active       = [w \in Workloads |-> f[w].active]
+    /\ reserved     = [w \in Workloads |-> f[w].reserved]
+    /\ admission    = [w \in Workloads |-> f[w].admission]
+    /\ admitted     = [w \in Workloads |-> f[w].admitted]
+    /\ evicted      = [w \in Workloads |-> f[w].evicted]
+    /\ finished     = [w \in Workloads |-> f[w].finished]
+    /\ deleting     = [w \in Workloads |-> f[w].deleting]
+    /\ gone         = [w \in Workloads |-> f[w].gone]
+    /\ dt           = [w \in Workloads |-> f[w].dt]
+    /\ suspended    = [w \in Workloads |-> f[w].suspended]
+    /\ running      = [w \in Workloads |-> f[w].running]
+    /\ jobDone      = [w \in Workloads |-> f[w].jobDone]
+    /\ statusActive = [w \in Workloads |-> f[w].statusActive]
+    /\ terminating  = [w \in Workloads |-> f[w].terminating]
+    /\ queue        = [w \in Workloads |-> f[w].queue]
+    /\ cache        = [w \in Workloads |-> f[w].cache]
+    /\ inflight     = [w \in Workloads |-> f[w].inflight]
+    /\ dtCopy       = [w \in Workloads |-> f[w].dtCopy]
+    /\ stale        = [w \in Workloads |-> f[w].stale]
+    \* Without CQDeletion, only one value is possible (IndInvGlobal). The
+    \* sets are small, so that TLC does not test the other values.
+    /\ cqObj        \in IF CQDeletion THEN CQObjStates ELSE {"live"}
+    /\ cqMem        \in IF CQDeletion THEN CQMemStates ELSE {"active"}
+    \* TypeOK and the local lemmas hold by the construction of f.
+    /\ IndInvGlobal
+
+\* Picks a record of LocalStates for each Workload in S, one at a time.
+\* This is the same as \E f \in [Workloads -> LocalStates], but TLC does
+\* not build the set of all functions, which has more than 1,000,000
+\* elements (the limit of TLC).
+RECURSIVE PickLocal(_, _)
+PickLocal(S, f) ==
+    IF S = {} THEN AssignLocal(f)
+    ELSE LET w == CHOOSE x \in S : TRUE
+         IN  \E r \in LocalStates : PickLocal(S \ {w}, f @@ (w :> r))
+
+\* All states that satisfy IndInv. With NoCacheLemma as CacheLemma (or
+\* NoStoppingLemma as StoppingLemma), also the states that break only that
+\* lemma.
+IndInit == PickLocal(Workloads, [x \in {} |-> 0])
+
+\* The Workloads are symmetric: each one has its own Job, and no step
+\* depends on the name of a Workload. Only the inductive checks use this
+\* symmetry (no liveness there).
+Symmetry == Permutations(Workloads)
+
+=============================================================================

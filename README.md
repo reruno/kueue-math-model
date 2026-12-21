@@ -1,0 +1,265 @@
+# Kueue math model
+
+Formal models of [Kueue](https://github.com/kubernetes-sigs/kueue), to
+verify the Kueue code with formal methods.
+
+**Why this project exists:** more and more code, also in Kueue, is written
+with AI. Code review and tests check the cases that a person thinks of. They
+do not check every order of events. This project states the rules that
+Kueue must keep as a formal model, and checks the model and its link to the
+code with tools, not with trust.
+
+The first models are in TLA+. The TLC model checker examines every order of
+events in a small, finite configuration. The models find logic issues in
+Kueue, especially when scheduling, scaling and controller updates come in
+different orders.
+
+This is an independent project. It is not an official Kubernetes or Kueue
+project. It does not need the other repositories of the developer: links to
+the Kueue code and to the
+[Kueue LLM wiki](https://github.com/reruno/kueue-llm-wiki) are GitHub URLs.
+
+## Status
+
+| Level | Spec | State |
+|---|---|---|
+| 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
+| 2. Controllers | `tla-plus/Controllers/`: the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 10 open findings, 12 model limits (see `docs/roadmap.md`). |
+| 3. Features | `tla-plus/ElasticJob/` first. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | Not started. |
+| Conformance | Checks that tie the model to the code: drift of the `Code:` references, trace validation, test generation (`docs/conformance.md`). | Planned. |
+| Later | Gobra proofs for selected Go code. | Not started. |
+
+The plan, the properties and the open questions are in
+[docs/roadmap.md](docs/roadmap.md).
+
+## Dependencies
+
+| Dependency | Version | Use |
+|---|---|---|
+| Java (JRE or JDK) | 11 or later. Tested with OpenJDK 25. | Runs TLC. |
+| GNU Make | any | Runs the checks. |
+| `curl` | any | Downloads the TLA+ tools on the first run. |
+| `sha256sum` (GNU coreutils) | any | Verifies the download. |
+| TLA+ tools (`tla2tools.jar`) | v1.8.0, pinned in `Makefile` | TLC, the model checker. `make` downloads it into `tools/`. Do not install it. |
+| Git | any | Optional. Reads the Kueue code at the pinned ref. |
+| VS Code TLA+ extension (`tlaplus.vscode-ide`) | any | Optional. Syntax colors, and TLC runs from the editor. |
+
+On macOS, install GNU coreutils for `sha256sum`, for example with
+`brew install coreutils`.
+
+## Run the checks
+
+```sh
+make check
+```
+
+The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
+
+| Target | Action |
+|---|---|
+| `make check` | Run all checks. |
+| `make tla` | Run all TLA+ checks. |
+| `make tla-correct` | Run each correct configuration. TLC must find no error. |
+| `make tla-broken` | Run each broken, witness and finding configuration. TLC must find a violation of the property in its first line. |
+| `make tlc CFG=tla-plus/<Spec>/<file>.cfg` | Run one configuration, and show the full TLC output and the trace. |
+| `make tools` | Download the pinned tools only. |
+| `make clean` | Delete the TLC output. |
+
+Two `Makefile` variables control the resources of TLC:
+
+- `TLC_HEAP`: the Java heap (default `3g`).
+- `TLC_WORKERS`: the TLC threads (default `8`).
+
+For example, `make check TLC_HEAP=6g TLC_WORKERS=16`. A lock file
+(`states.lock`) lets only one TLC run at a time.
+
+There are five kinds of configuration:
+
+- **Correct** (`MC<Spec>.cfg`, `MC<Spec>.<name>.cfg`): TLC checks the
+  invariants, the step properties and the liveness properties over all
+  reachable states. TLC must find no error.
+- **Inductive** (`MC<Spec>.inductive.cfg`, `MC<Spec>.inductive-nochecks.cfg`):
+  a correct configuration. TLC starts from every state that satisfies the
+  inductive invariant, and checks that each step keeps it.
+- **Broken** (`MC<Spec>.broken-<name>.cfg`): one operator is replaced with a
+  deliberately wrong variant (or an override is left out). TLC must find a
+  violation. This shows that the property can fail, so a pass is not
+  vacuous. A broken inductive configuration removes one lemma, and shows
+  that the lemma is necessary.
+- **Witness** (`MC<Spec>.witness-<name>.cfg`): an invariant says "this
+  scenario never happens". TLC must find a trace. This shows that the model
+  reaches the scenario.
+- **Finding** (`MC<Spec>.finding-<name>.cfg`): the code behavior of an open
+  finding breaks the contract or a model requirement. TLC must find a
+  violation. The correct configurations turn the finding off with a
+  contract override in `MC<Spec>.tla`, or with a constant set to `FALSE`.
+  If a finding configuration passes, Kueue or the model changed.
+
+The first line of each broken, witness and finding configuration is
+`\* expect: <Prop>`. `make tla-broken` fails if TLC reports a violation of
+a different property.
+
+The deadlock check is on in the correct configurations, but it is useful
+only in the progress configurations. In `Spec` and `FairSpec`, a user can
+always deactivate or reactivate a Workload, so every state has a
+successor. The liveness properties check that nothing waits for good.
+
+Results at the current commit. `make check` runs 68 configurations. The
+sum of the single runs was about 46 minutes, with 8 workers and a 3 GB heap
+(2026-12-21). The longest runs are the broken and correct inductive checks
+of `Controllers` (4 to 9 minutes each), `MCControllers.terminating.cfg`,
+`MCControllers.three.cfg` and the liveness configurations of the
+extensions (about 2.5 minutes each).
+
+`Lifecycle`:
+
+| Configuration | Bounds | Distinct states | Result |
+|---|---|---|---|
+| `MCLifecycle.cfg` | 3 Workloads, quota 3, counts 1..2, no AdmissionChecks | 204,992 | No error: 7 invariants, 4 step properties, 3 liveness properties. |
+| `MCLifecycle.checks.cfg` | the same, with AdmissionChecks | 266,112 | No error. |
+| `MCLifecycle.progress.cfg` | the same, with AdmissionChecks, no disruptions | 1,737 | No error: `Progress`. |
+| `MCLifecycle.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 22,400 start states | No error: `IndInv` is inductive. |
+| `MCLifecycle.inductive-nochecks.cfg` | the same, no AdmissionChecks | 22,400 start states | No error. |
+| `MCLifecycle.deletion.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, Workload deletion | 24,656 | No error: all invariants and properties, and `DeletionFreesQuota`. With 3 Workloads, the liveness check takes more than 10 minutes. |
+| `MCLifecycle.inductive-deletion.cfg` | 2 Workloads, quota 2, with AdmissionChecks, Workload deletion | 105,616 start states | No error. |
+| 11 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 3 of them remove one lemma of `IndInv`. |
+| 8 witness configurations | 2 Workloads, quota 2 | small | Each scenario is reachable, as expected. |
+
+`Controllers` (all open findings turned off in the correct configurations):
+
+| Configuration | Bounds | Distinct states | Result |
+|---|---|---|---|
+| `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures | 32,376 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties, 5 liveness properties of the contract and of the controllers. |
+| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 31,549 | No error. |
+| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 134,496 | No error: all properties except `PodCapacitySafety` (open finding 7). |
+| `MCControllers.three.cfg` | 3 Workloads, quota 3, no AdmissionChecks | 6,826,996 | No error: the safety properties and `ContractSpec`. |
+| `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 540 | No error: `Progress` of the contract. |
+| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 334,714 start states | No error: `IndInv` is inductive. |
+| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 334,714 start states | No error. |
+| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 134,221 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 25,848 | No error: the liveness properties and `ContractDeletionFreesQuota`. |
+| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 116,396 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
+| `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 22,156 | No error: the liveness properties. |
+| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 128,501 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
+| `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 23,633 | No error: the liveness properties. |
+| 11 broken configurations | 2 Workloads, quota 2 | small to 45,425 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
+| 7 witness configurations | 2 Workloads, quota 2 | small | Each scenario is reachable, as expected. |
+| 11 finding configurations | 1 or 2 Workloads, quota 2 | small to 60,568 | Each open finding breaks its rule, as expected. |
+
+The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
+are off in all other configurations, so their results do not change. The
+inductive checks use the default constants. With an extension on, the
+liveness check at quota 2 takes more than 10 minutes, so the liveness
+configurations of the extensions use quota 1 and count 1.
+
+A pass covers only the model within these bounds. A claim about the Kueue
+code needs separate evidence, for example a Go integration test.
+
+### Open findings
+
+`Controllers` models the code. In ten cases, the code breaks the
+contract or a model requirement. `docs/roadmap.md` explains each case. The
+reports are local drafts in `findings/`. Each trace below is the one that
+TLC reports (quota 2).
+
+| # | Finding configuration | Trace (sequence of events) | Rule that fails |
+|---|---|---|---|
+| 1 | `finding-deactivation-frees-cache` | w1 gets a reservation. The user deactivates w1, and the event handler removes w1 from the cache while w1 keeps its reservation. The scheduler admits w2. | `QuotaSafety` |
+| 2 | `finding-patch-reserves-inactive` | The scheduler assumes w1. The user deactivates w1, and the event handler handles it. The admission patch then reserves quota for the inactive w1. | `InactiveNeverReserved` |
+| 3 | `finding-ambiguous-patch-error` | The admission patch of w1 commits, but the scheduler gets an error and removes w1 from the cache. The scheduler admits w2. | `QuotaSafety` |
+| 3 | `finding-ambiguous-patch-nofit` | The same start. The Job of w1 starts. The scheduler pops the old pending copy of w1, it does not fit, and the NoFit write removes the reservation of w1. A Pod of w1 starts. | `RunOnlyWithinAdmission` |
+| 4 | `finding-job-status-lag` | The Job of w1 runs. Kueue evicts w1. A Pod starts, but `status.active` is still 0. The job reconciler stops the Job and releases the quota while the Pod runs. | `RunOnlyWithinAdmission` |
+| 5 | `finding-evict-in-flight` | The preemptor evicts the assumed w1 from its cache copy. The job reconciler releases the quota. The scheduler admits w2. The late admission patch of w1 reserves the quota again. | `QuotaSafety` |
+| 6 | `finding-reactivation-during-patch` | The scheduler assumes w1. The user deactivates w1, and the event handler removes the assumed entry. The user reactivates w1. The patch of w1 commits, and the scheduler admits w2. | `QuotaSafety` |
+| 7 | `finding-terminating-pods` | Kueue evicts w1 and stops its Job. A Pod terminates, and `status.active` is 0. Kueue releases the quota, admits w1 again, and two new Pods start while the old Pod terminates. | `PodCapacitySafety` (model requirement) |
+| 8 | `finding-workload-deletion` | w1 runs 2 Pods. A user deletes w1. The job reconciler suspends the Job and removes the finalizer in the same reconcile, while the 2 Pods still run. The cache forgets w1, and the scheduler admits w2. A Pod of w2 starts. | `CapacitySafety` |
+| 9 | `finding-cq-deletion` | The scheduler pops w1. A user deletes the ClusterQueue, and the reconciler removes the finalizer because the cache is empty. The cache accepts the assumed w1 into the terminating ClusterQueue, and the patch commits. | `NoReservationInDeletedCQ` (model rule) |
+| 10 | `finding-stale-preemption` | w1 is admitted. A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts w1 from its older copy, and the apply removes `DeactivationTarget` while w1 is active. | `DeactivationTargetKept` (model rule) |
+
+The override of finding 6 has two parts: `DropFromCacheKeepAssumed` and
+`RequeueOnPatchFailAlways`. A fix that keeps the assumed entry must also
+requeue the inadmissible Workloads when a failed patch removes the entry.
+`MCControllers.broken-patch-fail-no-requeue.cfg` shows the wait without
+the second part.
+
+Findings 8, 9 and 10 also have envtest traces on a real kube-apiserver, in
+a local test that is not upstream. The reports in `findings/` give the
+details.
+
+## What the models represent
+
+- **Kueue ref:** `kubernetes-sigs/kueue` at
+  [`228b26ad08dacbf52323bf1e0847acd7a78bf6e7`](https://github.com/kubernetes-sigs/kueue/tree/228b26ad08dacbf52323bf1e0847acd7a78bf6e7)
+  (`main`, 2026-12-20).
+- **Feature gates:** the defaults of that ref. `ElasticJobsViaWorkloadSlices`
+  is Beta and on. All other `ElasticJobsViaWorkloadSlices*` gates are off.
+- **Configuration:** one ClusterQueue, one ResourceFlavor, one resource, no
+  Cohort, no TAS, no MultiKueue. The AdmissionChecks are abstract: a check
+  can become Ready, cause an eviction, or cause a deactivation. One Pod uses
+  one unit of quota. Each Workload has one PodSet and its own batch/v1 Job.
+
+Each action has a `Code:` comment with the Go function and its `path:line`
+at the pinned ref. Each property has an `Origin:` comment. If you move the
+ref, examine every `Code:` comment again.
+
+## Layout
+
+The layout follows the MongoDB TLA+ specs: one folder for each spec, and a
+separate module for model checking.
+
+```text
+tla-plus/                       TLA+ models.
+  KueueUtils.tla                Shared modules: generic operators for all specs.
+  <Spec>/                       One folder for each spec, for example Lifecycle/.
+    <Spec>.tla                  The protocol and its properties, with Code: and Origin: comments.
+    MC<Spec>.tla                For TLC only: contract overrides, broken variants, witnesses, the inductive start.
+    MC<Spec>.cfg                A correct configuration. More: MC<Spec>.<name>.cfg.
+    MC<Spec>.inductive.cfg      The inductive check.
+    MC<Spec>.broken-<name>.cfg  A broken configuration: TLC must find a violation.
+    MC<Spec>.witness-<name>.cfg A witness: TLC must find a trace to the scenario.
+    MC<Spec>.finding-<name>.cfg An open finding: the code behavior breaks the contract.
+gobra/                          Later: Gobra proofs of selected Go code.
+docs/roadmap.md                 Levels, properties, scenarios and open questions.
+docs/stack-decision.md          Why TLA+ and TLC.
+docs/conformance.md             The plan to keep the model in sync with the Kueue code.
+.github/ISSUE_TEMPLATE/         Report templates: errata.md and finding.md.
+errata/, findings/              Gitignored: local drafts of reports.
+Makefile                        make check, pinned tool version.
+```
+
+A spec folder can use a shared module from `tla-plus/` with `EXTENDS`, and
+the module of another spec with `INSTANCE` (for example, `Controllers`
+instantiates `Lifecycle`). The `Makefile` runs TLC in the spec folder. It
+adds `tla-plus/` and every spec folder to the module search path
+(`-DTLA-Library`, a list separated by `:`). To run TLC by hand, do the same:
+
+```sh
+cd tla-plus/Controllers
+java -XX:+UseParallelGC -DTLA-Library="$PWD/..:$PWD/../Lifecycle" \
+  -cp ../../tools/tla2tools-v1.8.0.jar \
+  tlc2.TLC -difftrace -config MCControllers.cfg MCControllers.tla
+```
+
+`-difftrace` shows only the variables that change in each step of a trace.
+
+## Read a counterexample
+
+TLC prints a numbered list of states. State 1 is the initial state. Each
+next state names the action that made it, for example `<Reserve(w2) ...>`.
+Read the list as a sequence of events in Kueue. The last state breaks the
+rule that TLC names in `Error: Invariant <name> is violated`.
+
+## Report a problem
+
+There are two kinds of report. Each one has an issue template in
+`.github/ISSUE_TEMPLATE/`:
+
+| Report | When | Template |
+|---|---|---|
+| Errata | The model is wrong about Kueue: an action, a guard, a step boundary, a `Code:` reference or an `Origin:`. | [errata.md](.github/ISSUE_TEMPLATE/errata.md) |
+| Finding | TLC finds a counterexample, and the model is believed correct. The trace can show a logic issue in Kueue. | [finding.md](.github/ISSUE_TEMPLATE/finding.md) |
+
+Each report needs proof: the Kueue code at a fixed commit, a TLC trace with
+the command to reproduce it, or a test. To report, open an issue from the
+template. The maintainer and the agents keep local drafts in `errata/` and
+`findings/` (see `AGENTS.md`).

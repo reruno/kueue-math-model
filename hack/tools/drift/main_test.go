@@ -1,0 +1,95 @@
+package main
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+)
+
+func TestHashIgnoresComments(t *testing.T) {
+	hash := func(src string) string {
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "x.go", src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hashFunc(fset, f.Decls[0].(*ast.FuncDecl))
+	}
+	a := hash("package p\n\n// Doc.\nfunc F() int {\n\treturn 1 // one\n}\n")
+	b := hash("package p\n\n\n\n// Other doc.\nfunc F() int {\n\t// A new comment.\n\treturn 1\n}\n")
+	c := hash("package p\n\nfunc F() int {\n\treturn 2\n}\n")
+	if a != b {
+		t.Errorf("a change of comments changed the hash: %s != %s", a, b)
+	}
+	if a == c {
+		t.Errorf("a change of the code did not change the hash")
+	}
+}
+
+func TestResolve(t *testing.T) {
+	funcs := map[string]*Func{
+		"(*k/pkg/scheduler.Scheduler).admit": {File: "pkg/scheduler/scheduler.go", Line: 1290, End: 1350, pkg: "scheduler", recv: "Scheduler", name: "admit"},
+		"k/pkg/workload.Evict":               {File: "pkg/workload/evict.go", Line: 150, End: 170, pkg: "workload", name: "Evict"},
+	}
+	actions := []Action{
+		{ID: "C!Assume", Refs: []Ref{{Pkg: "pkg/scheduler", Name: "Scheduler.admit"}, {Pkg: "pkg/scheduler", Name: "Scheduler.nope"}}},
+		{ID: "C!Evict", Refs: []Ref{{Pkg: "pkg/workload", Name: "Evict"}}},
+		{ID: "C!Pod", None: true},
+	}
+	var got []string
+	for _, e := range Resolve(actions, funcs) {
+		got = append(got, e.Action+" "+e.Key+" "+e.Status)
+	}
+	want := []string{
+		"C!Assume (*k/pkg/scheduler.Scheduler).admit ok",
+		"C!Assume  not-found",
+		"C!Evict k/pkg/workload.Evict ok",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Resolve (-want +got):\n%s", diff)
+	}
+}
+
+func TestSymbolOf(t *testing.T) {
+	for key, want := range map[string]string{
+		"(*sigs.k8s.io/kueue/pkg/scheduler.Scheduler).admit":               "pkg/scheduler.Scheduler.admit",
+		"(sigs.k8s.io/kueue/pkg/controller/jobs/job.Job).IsActive":         "pkg/controller/jobs/job.Job.IsActive",
+		"sigs.k8s.io/kueue/pkg/controller/jobframework.evictPodForReclaim": "pkg/controller/jobframework.evictPodForReclaim",
+	} {
+		if got := symbolOf(key); got != want {
+			t.Errorf("symbolOf(%q) = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestOutside(t *testing.T) {
+	c := &Config{
+		Outside: []string{"k/pkg/controller/jobs", "k/pkg/controller/core/dqo"},
+		Inside:  []string{"k/pkg/controller/jobs/job", "k/pkg/controller/core"},
+	}
+	for key, want := range map[string]bool{
+		"(*k/pkg/controller/jobs/jobset.JobSet).Stop":     true,
+		"(*k/pkg/controller/jobs/job.Job).Stop":           false,
+		"k/pkg/controller/core/dqo.F":                     true, // an inside package does not cover its subpackages
+		"(*k/pkg/controller/core.WorkloadReconciler).Rec": false,
+		"k/pkg/controller/jobsextra.F":                    false,
+	} {
+		if got := c.outside(key); got != want {
+			t.Errorf("outside(%q) = %v, want %v", key, got, want)
+		}
+	}
+}
+
+func TestDisplay(t *testing.T) {
+	for key, want := range map[string]string{
+		"(*sigs.k8s.io/kueue/pkg/scheduler.Scheduler).admit": "Scheduler.admit",
+		"sigs.k8s.io/kueue/pkg/workload.Evict":               "workload.Evict",
+	} {
+		if got := display(key); got != want {
+			t.Errorf("display(%q) = %q, want %q", key, got, want)
+		}
+	}
+}

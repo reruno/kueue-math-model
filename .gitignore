@@ -1,0 +1,16 @@
+# Downloaded TLA+ tools (see Makefile)
+/tools/
+# TLC state and output
+states/
+states.lock
+# TLC trace-explorer specs, written on a violation
+*_TTrace_*.tla
+*_TTrace_*.bin
+# Local report drafts (see AGENTS.md, "Reports: errata and findings")
+/errata/
+/findings/
+
+# Binaries of the helper programs in hack/tools.
+/bin/
+drift-report.md
+drift-coverage.md
