@@ -62,6 +62,18 @@ CQAcceptsAssumeIfActive == cqMem = "active"
 \* fails with a conflict and retries from the new object).
 PreemptKeepsDT(w) == dt[w]
 
+\* Open finding 11 off: the job reconciler reads the current Workload.
+JobReadsCurrent(w) == Obj(w)
+
+\* Open finding 12 off: the eviction of the preemptor does not apply to a
+\* finished Workload (for example, a strict apply that fails with a
+\* conflict, and a retry that reads the finished Workload).
+PreemptAppliesIfNotFinished(w) == ~finished[w]
+
+\* Open finding 13 off: the eviction of the preemptor keeps the Admitted
+\* condition of the API server.
+PreemptKeepsAdmitted(w) == admitted[w]
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -89,7 +101,7 @@ CacheOnPendingKeeps(w) == cache[w]
 \* The scheduler does not requeue a Workload after a failed patch.
 \* MCControllers.broken-queue-loses-workload.cfg: QueueHoldsAdmissible
 \* must fail.
-RequeueAfterFailLoses(w) == {"none"}
+RequeueAfterFailLoses(w) == "none"
 
 \* The Workload reconciler admits a Workload after its checks, also when
 \* the Workload is inactive.
@@ -113,9 +125,10 @@ CQFinalizerFreeAlways == TRUE
 \* fail. This shows that Progress depends on the requeue triggers.
 RequeuesInadmissibleNever(w) == FALSE
 
-\* IndInv without the lemma "charged => cache # none". It is true in every
-\* reachable state, but it is not inductive: from a state where the cache
-\* does not charge a reserved Workload, the scheduler admits another one.
+\* IndInv without CacheLemma ("the copy has a reservation => the cache
+\* charges w"). It is true in every reachable state, but it is not
+\* inductive: from a state where the cache does not charge a reserved
+\* Workload, the scheduler admits another one.
 \* MCControllers.broken-inductive-lemma.cfg: the inductive check must fail.
 NoCacheLemma(r) == TRUE
 
@@ -184,10 +197,11 @@ StartFilter(r) == TRUE
 \* the invariant and breaks it in one step is enough.
 StartNotStale(r) == ~r.stale
 
-\* All records of one Workload. terminating is 0 when TerminatingPods is
+\* All records of the object, the Job and the scheduler of one Workload,
+\* without the informer copy. terminating is 0 when TerminatingPods is
 \* FALSE (a lemma of LocalLemmas), so the type uses only 0 then. In the
 \* same way, the variables of an extension that is off are only FALSE.
-LocalType ==
+ObjType ==
     [count: 1..MaxCount, active: BOOLEAN, reserved: BOOLEAN,
      admission: 0..MaxCount, admitted: BOOLEAN, evicted: BOOLEAN,
      finished: BOOLEAN,
@@ -197,15 +211,21 @@ LocalType ==
      suspended: BOOLEAN, running: 0..MaxCount,
      jobDone: BOOLEAN, statusActive: 0..MaxCount,
      terminating: IF TerminatingPods THEN 0..MaxCount ELSE {0},
-     queue: IF CQDeletion THEN QueueStates ELSE QueueStates \ {"nom"},
+     queue: QueueStates,
      cache: CacheStates, inflight: BOOLEAN,
-     dtCopy: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
-     stale: BOOLEAN]
+     copyDT: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
 
 \* The records of one Workload that satisfy the lemmas. TLC filters the
-\* records of one Workload first. This is much smaller than all typed
-\* states of all Workloads.
-LocalStates == {r \in LocalType : LocalInv(r) /\ StartFilter(r)}
+\* records without the informer copy first (ObjInv), then adds each copy
+\* and filters again. A copy that is not stale is the object (a lemma of
+\* CopyLemmas). This is much smaller than all typed states of all
+\* Workloads. TLC computes this set once, at the start of each run.
+LocalStates ==
+    {r \in {o @@ [seen |-> c, stale |-> s] :
+               o \in {x \in ObjType : ObjInv(x)},
+               c \in CopyType,
+               s \in BOOLEAN} :
+        CopyLemmas(r) /\ CacheLemma(r) /\ StartFilter(r)}
 
 \* Sets the variables from f, a function from Workloads to records.
 AssignLocal(f) ==
@@ -227,7 +247,8 @@ AssignLocal(f) ==
     /\ queue        = [w \in Workloads |-> f[w].queue]
     /\ cache        = [w \in Workloads |-> f[w].cache]
     /\ inflight     = [w \in Workloads |-> f[w].inflight]
-    /\ dtCopy       = [w \in Workloads |-> f[w].dtCopy]
+    /\ copyDT       = [w \in Workloads |-> f[w].copyDT]
+    /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]
     \* Without CQDeletion, only one value is possible (IndInvGlobal). The
     \* sets are small, so that TLC does not test the other values.
