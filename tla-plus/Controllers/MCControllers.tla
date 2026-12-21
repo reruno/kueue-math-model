@@ -213,7 +213,8 @@ ObjType ==
      terminating: IF TerminatingPods THEN 0..MaxCount ELSE {0},
      queue: QueueStates,
      cache: CacheStates, inflight: BOOLEAN,
-     copyDT: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+     copyDT: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
+     preemptExpected: BOOLEAN]
 
 \* The records of one Workload that satisfy the lemmas. TLC filters the
 \* records without the informer copy first (ObjInv), then adds each copy
@@ -248,6 +249,7 @@ AssignLocal(f) ==
     /\ cache        = [w \in Workloads |-> f[w].cache]
     /\ inflight     = [w \in Workloads |-> f[w].inflight]
     /\ copyDT       = [w \in Workloads |-> f[w].copyDT]
+    /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
     /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]
     \* Without CQDeletion, only one value is possible (IndInvGlobal). The

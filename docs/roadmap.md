@@ -94,6 +94,12 @@ component sees and writes:
   `QuotaReserved=False` from its copy. The event handler moves the
   inadmissible Workloads back to the heap when another Workload finishes,
   becomes inactive, or goes back to pending.
+- The preemptor evicts a Workload from its cache copy (`Preempt`). It
+  does not evict the same Workload again until it observes the eviction
+  (`preemptExpected`, the store `preemptionExpectations`): the preemptor
+  sees the evicted copy (`ObservePreemption`), the event handler adds the
+  Workload to the queue or deletes it, or the admission patch of the
+  Workload succeeds.
 - The job reconciler releases the quota when `status.active` of the Job is
   0. The Job controller can write `status.active` later than the Pods
   change. Deleted Pods can terminate for some time.

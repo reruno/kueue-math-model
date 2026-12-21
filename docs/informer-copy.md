@@ -75,6 +75,7 @@ derive the old status from the cache entry, as the model did before.
 | The scheduler, at Pop | the queue copy (`seen[w]`), and the cache snapshot | `Scheduler.schedule`, `Manager.heads` |
 | The admission patch | the popped copy (`copyDT[w]`) | `Scheduler.admit`, `prepareWorkload` |
 | The preemptor | the cache copy: `seen[w]`, or the popped copy for an assumed entry (`CacheCopy`) | `Preemptor.IssuePreemptions` |
+| The preemptor, at its next eviction of the same target | `preemptExpected[w]`: the store `preemptionExpectations` | `Preemptor.IssuePreemptions` skips a target until it observes the last eviction |
 | The job reconciler | `seen[w]` (`JobCopy`) | `JobReconciler.ensureOneWorkload` lists from the cached client |
 | The Workload reconciler | `seen[w]` | `WorkloadReconciler.Reconcile` calls `client.Get` (cached) |
 
@@ -240,15 +241,6 @@ AdmissionChecks and 483,315 with them, after symmetry).
   stays under 15 minutes (model limit 2).
 
 The first two items are model limit 9 in `docs/roadmap.md`.
-
-The model also allows some orders of events that Kueue does not allow.
-These add behaviors, so they cannot hide an issue, but a trace can be a
-false alarm:
-
-- The preemptor issues one eviction for each target until it observes the
-  eviction (`preemptionExpectations`). The model does not track this. It
-  matters only for a second `Preempt` of an assumed entry, which needs
-  `EvictInFlight` (finding 5).
 
 ## Measurements
 

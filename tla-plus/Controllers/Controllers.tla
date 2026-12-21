@@ -19,6 +19,9 @@
 (*     patch can fail.                                                     *)
 (*   - A Workload that does not fit goes to the inadmissible list of the   *)
 (*     ClusterQueue. Some events of other Workloads move it back.          *)
+(*   - The preemptor evicts a Workload from its cache copy. It does not    *)
+(*     evict the same Workload again until it observes the eviction        *)
+(*     (preemptionExpectations).                                           *)
 (*   - The job reconciler releases the quota when status.active of the     *)
 (*     Job is 0. The Job controller writes status.active after the Pods    *)
 (*     change.                                                             *)
@@ -358,6 +361,12 @@ VARIABLES
     copyDT,        \* copyDT[w]: DeactivationTarget in the copy of w that the
                    \* scheduler popped (Pop). FALSE if the scheduler holds
                    \* no copy of w (queue[w] # "nom" and ~inflight[w]).
+    \* The store preemptionExpectations of the preemptor:
+    \* @writes: call pkg/util/expectations.Store.ExpectUIDs
+    \* @writes: call pkg/util/expectations.Store.ObservedUID
+    preemptExpected, \* preemptExpected[w]: the preemptor issued the eviction
+                   \* of w and did not observe it yet: the store has the UID
+                   \* of w. The preemptor does not evict w again until then.
     \* @writes: none: the informer of Kueue keeps the copy, and the event
     \*       handler gives it to the cache and the queue (HandleEvent).
     seen,          \* seen[w]: the Workload w as the informer of Kueue last
@@ -389,7 +398,7 @@ VARIABLES
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt>>
 jobVars   == <<suspended, running, jobDone, statusActive, terminating>>
-schedVars == <<queue, cache, inflight, copyDT>>
+schedVars == <<queue, cache, inflight, copyDT, preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, cqVars>>
 
@@ -795,6 +804,33 @@ PreemptApplies(w) == TRUE
 \* (Lifecycle!DoEvict). Override: PreemptKeepsAdmitted.
 PreemptAdmitted(w) == CacheCopy(w).admitted
 
+\* The preemptor issues the eviction of w only if the store
+\* preemptionExpectations has no UID of w: the preemptor observed its last
+\* eviction of w. Else it skips w and counts it as preempted.
+\* @code: pkg/scheduler/preemption.Preemptor.IssuePreemptions
+\* @code: pkg/util/expectations.Store.Satisfied
+\* Note: IssuePreemptions logs "Preemption already issued, waiting for
+\*       observation" if !Satisfied.
+PreemptionObserved(w) == ~preemptExpected[w]
+
+\* The event handler marks the eviction of w by the preemptor as observed
+\* when it handles the event from seen[w] to Obj(w): for a delete event,
+\* and when it adds w to the queue. It adds w to the queue for an update
+\* from pending or from reserved to an admissible Workload. The queue
+\* manager marks the expectation only after it pushes w, so not for a
+\* ClusterQueue that it removed. An update from a finished copy takes the
+\* default branch of handleUpdate, which does not change the queue.
+\* @code: pkg/controller/core.WorkloadReconciler.handleDelete
+\* @code: pkg/controller/core.WorkloadReconciler.handlePendingWorkload
+\* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
+\* @code: pkg/cache/queue.Manager.AddOrUpdateWorkloadWithoutLock
+\* Note: handleDelete calls ObservedUID first. AddOrUpdateWorkloadWithoutLock
+\*       returns early for a Workload that is not admissible or a
+\*       ClusterQueue that does not exist, else it calls ObservedUID after
+\*       PushOrUpdate.
+EventObservesPreemption(w) ==
+    gone[w] \/ (~seen[w].finished /\ Admissible(w) /\ cqMem # "none")
+
 \* The copy of w that the job reconciler reads: the informer cache. Its
 \* reads go through the cached client, and it acts on them when it writes
 \* the Job (the Job write has the resourceVersion of the Job, not of the
@@ -831,6 +867,7 @@ Init ==
     /\ cache        = [w \in Workloads |-> "none"]
     /\ inflight     = [w \in Workloads |-> FALSE]
     /\ copyDT       = [w \in Workloads |-> FALSE]
+    /\ preemptExpected = [w \in Workloads |-> FALSE]
     /\ seen         = [w \in Workloads |-> Obj(w)]
     /\ stale        = [w \in Workloads |-> FALSE]
     /\ cqObj        = "live"
@@ -852,7 +889,8 @@ Pop(w) ==
     /\ NoCycleInProgress
     /\ queue'  = [queue  EXCEPT ![w] = "nom"]
     /\ copyDT' = [copyDT EXCEPT ![w] = seen[w].dt]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, preemptExpected, seen, stale,
+                   cqVars>>
 
 \* The scheduler assumes the popped w in the cache, if the cache accepts it
 \* (CQAcceptsAssume). It starts the admission patch in a goroutine. The
@@ -867,7 +905,7 @@ Assume(w) ==
     /\ queue'    = [queue    EXCEPT ![w] = "out"]
     /\ cache'    = [cache    EXCEPT ![w] = "assumed"]
     /\ inflight' = [inflight EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<wlVars, jobVars, copyDT, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, copyDT, preemptExpected, seen, stale, cqVars>>
 
 \* The cache does not accept the popped w, because the ClusterQueue is
 \* gone from the cache (or, with the override, terminating). The admission
@@ -883,7 +921,8 @@ AssumeFails(w) ==
     /\ queue[w] = "nom" /\ ~CQAcceptsAssume
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterFail(w)]
     /\ copyDT' = [copyDT EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, preemptExpected, seen, stale,
+                   cqVars>>
 
 \* The scheduler pops w, but the cache already charges w. The scheduler
 \* ends the checkout and does not requeue w.
@@ -892,7 +931,8 @@ DropAccounted(w) ==
     /\ queue[w] = "heap" /\ cache[w] # "none"
     /\ cqMem = "active" /\ NoCycleInProgress
     /\ queue' = [queue EXCEPT ![w] = "none"]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, preemptExpected, seen,
+                   stale, cqVars>>
 
 \* The scheduler pops w, and w does not fit in the snapshot (NoFit). The
 \* scheduler requeues w to the inadmissible list, then writes the status
@@ -939,7 +979,7 @@ RejectNoFit(w) ==
             /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
             /\ dt'        = [dt        EXCEPT ![w] = seen[w].dt]
             /\ UNCHANGED <<count, active, deleting, gone>>
-    /\ UNCHANGED <<jobVars, cache, inflight, copyDT, seen, cqVars>>
+    /\ UNCHANGED <<jobVars, cache, inflight, copyDT, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The status write of a quota reservation, from the copy that the
@@ -965,20 +1005,25 @@ WriteReservation(w) ==
     /\ UNCHANGED <<count, active, deleting, gone>>
 
 \* The admission patch succeeds. The assumed entry stays in the cache until
-\* the event handler replaces it.
+\* the event handler replaces it. The goroutine marks an eviction of w by
+\* the preemptor as observed (the fix of
+\* https://github.com/kubernetes-sigs/kueue/issues/11480, scenario 1).
 \* With the code behavior of finding 2, the patch also applies to an
 \* inactive Workload. If the Workload reconciler already evicted it
 \* (EvictInactive), the patch also clears Evicted: the same field manager
 \* writes the condition from the copy, so the job reconciler can start the
 \* Job of an inactive Workload until the next EvictInactive.
 \* @code: pkg/scheduler.Scheduler.admit
-\* Note: patchWorkloadAdmission returns nil.
+\* @code: pkg/scheduler/preemption.Preemptor.SatisfyPreemptionExpectation
+\* Note: patchWorkloadAdmission returns nil. Then admit calls
+\*       SatisfyPreemptionExpectation, which calls ObservedUID.
 PatchSucceeds(w) ==
     /\ inflight[w] /\ ~gone[w]
     /\ PatchApplies(w)
     /\ WriteReservation(w)
     /\ inflight' = [inflight EXCEPT ![w] = FALSE]
     /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
+    /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<jobVars, queue, cache, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -997,7 +1042,7 @@ PatchFails(w) ==
     /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
     /\ cache'    = [cache    EXCEPT ![w] = IF @ = "assumed" THEN "none" ELSE @]
     /\ queue' = QueueAfterFail(w, RequeueAfterFail(w))
-    /\ UNCHANGED <<wlVars, jobVars, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, preemptExpected, seen, stale, cqVars>>
 
 \* The API server commits the admission patch, but the scheduler gets an
 \* error (for example, a timeout). The scheduler handles it as a failure:
@@ -1019,7 +1064,7 @@ PatchCommitsWithError(w) ==
     /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
     /\ cache'    = [cache    EXCEPT ![w] = IF @ = "assumed" THEN "none" ELSE @]
     /\ queue' = QueueAfterFail(w, RequeueAfterFail(w))
-    /\ UNCHANGED <<jobVars, seen, cqVars>>
+    /\ UNCHANGED <<jobVars, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The preemptor evicts w from its cache copy (CacheCopy). It selects w
@@ -1037,22 +1082,24 @@ PatchCommitsWithError(w) ==
 \*     only scenario 1).
 \*   - A copy without the last write of DeactivationTarget removes it
 \*     (open finding 10, PreemptDT).
-\* The preemptor issues the eviction of w once, until it observes it
-\* (preemptionExpectations); a second write from the same copy writes the
-\* same values.
+\* Before the write, the preemptor records the expectation (ExpectUIDs).
+\* It does not evict w again until it observes the eviction
+\* (PreemptionObserved). The model has only the writes that succeed: if
+\* the write fails, IssuePreemptions removes the expectation at once.
 \* @code: pkg/scheduler/preemption.Preemptor.IssuePreemptions
 \* @code: pkg/scheduler/preemption.Preemptor.findCandidates
 \* @code: pkg/workload.Evict
 \* @code: pkg/workload/patching.admissionStatusPatch
-\* Note: IssuePreemptions examines IsEvicted of the copy, evicts wlCopy
-\*       with WithEvictLooseOnApply. findCandidates uses cq.Workloads of
-\*       the snapshot.
+\* Note: IssuePreemptions examines IsEvicted of the copy and Satisfied,
+\*       calls ExpectUIDs, then evicts wlCopy with WithEvictLooseOnApply.
+\*       findCandidates uses cq.Workloads of the snapshot.
 \* Open finding 5: the late admission patch reserves the quota without a
 \* quota check. The correct configurations set EvictInFlight = FALSE.
 Preempt(w) ==
     LET c == CacheCopy(w) IN
     /\ cache[w] # "none" /\ ~gone[w]
     /\ cache[w] = "assumed" => EvictInFlight
+    /\ PreemptionObserved(w)
     /\ PreemptApplies(w)
     /\ c.reserved /\ ~c.evicted /\ ~c.finished
     /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
@@ -1061,9 +1108,23 @@ Preempt(w) ==
     /\ evicted'   = [evicted   EXCEPT ![w] = TRUE]
     /\ finished'  = [finished  EXCEPT ![w] = c.finished]
     /\ dt'        = [dt        EXCEPT ![w] = PreemptDT(w)]
-    /\ UNCHANGED <<count, active, deleting, gone, jobVars, schedVars, seen,
-                   cqVars>>
+    /\ preemptExpected' = [preemptExpected EXCEPT ![w] = TRUE]
+    /\ UNCHANGED <<count, active, deleting, gone, jobVars, queue, cache,
+                   inflight, copyDT, seen, cqVars>>
     /\ MarkWrite(w)
+
+\* The preemptor selects w as a target again, and the cache copy of w is
+\* evicted. The preemptor does not write w ("Preemption ongoing"). It
+\* marks its earlier eviction of w as observed. The model has no
+\* preemptor Workload, so this can happen at any time.
+\* @code: pkg/scheduler/preemption.Preemptor.IssuePreemptions
+\* Note: IssuePreemptions calls ObservedUID if IsEvicted of the copy.
+ObservePreemption(w) ==
+    /\ preemptExpected[w]
+    /\ cache[w] # "none" /\ CacheCopy(w).evicted
+    /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
+    /\ UNCHANGED <<wlVars, jobVars, queue, cache, inflight, copyDT, seen, stale,
+                   cqVars>>
 
 -----------------------------------------------------------------------------
 (* The Workload event handler                                              *)
@@ -1074,7 +1135,8 @@ Preempt(w) ==
 \* finished, inactive, or back to pending, the queue also moves the
 \* inadmissible Workloads back to the heap. If several writes to w come
 \* before this step, the handler gets one event for all of them (see
-\* docs/informer-copy.md).
+\* docs/informer-copy.md). The handler can also mark an eviction of w by
+\* the preemptor as observed (EventObservesPreemption).
 \* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
 \* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
 \* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
@@ -1100,6 +1162,8 @@ HandleEvent(w) ==
                    ELSE IF RequeuesInadmissible(w) /\ queue[v] = "inadm"
                         THEN "heap"
                         ELSE queue[v]]
+    /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
+                              @ /\ ~EventObservesPreemption(w)]
     /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, cqVars>>
 
 -----------------------------------------------------------------------------
@@ -1350,7 +1414,8 @@ HandleCQDelete ==
     /\ cache' = [w \in Workloads |-> "none"]
     /\ queue' = [w \in Workloads |->
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
-    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, seen, stale, cqObj>>
+    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, preemptExpected, seen, stale,
+                   cqObj>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Kubernetes Job controller and the kubelet                *)
@@ -1436,6 +1501,7 @@ ProgressStep(w) ==
 \* The events that disrupt a Workload, and their cleanup steps.
 DisruptionStep(w) ==
     \/ PatchFails(w) \/ PatchCommitsWithError(w) \/ Preempt(w)
+    \/ ObservePreemption(w)
     \/ Evict(w) \/ EvictInactive(w)
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
     \/ StopJob(w) \/ PodStop(w) \/ PodGone(w) \/ ReleaseAfterEviction(w)
@@ -1544,6 +1610,7 @@ TypeOK ==
     /\ cache        \in [Workloads -> CacheStates]
     /\ inflight     \in [Workloads -> BOOLEAN]
     /\ copyDT       \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+    /\ preemptExpected \in [Workloads -> BOOLEAN]
     /\ seen         \in [Workloads -> CopyType]
     /\ stale        \in [Workloads -> BOOLEAN]
     /\ cqObj        \in CQObjStates
@@ -1614,7 +1681,8 @@ Local(w) ==
      jobDone |-> jobDone[w], statusActive |-> statusActive[w],
      terminating |-> terminating[w],
      queue |-> queue[w], cache |-> cache[w], inflight |-> inflight[w],
-     copyDT |-> copyDT[w], seen |-> seen[w], stale |-> stale[w]]
+     copyDT |-> copyDT[w], preemptExpected |-> preemptExpected[w],
+     seen |-> seen[w], stale |-> stale[w]]
 
 \* The object of a record r like Local(w), as Obj(w).
 RecObj(r) ==
@@ -1669,6 +1737,8 @@ LocalLemmas(r) ==
     /\ r.queue = "out" => r.inflight \/ r.reserved
     /\ r.queue = "heap" => pending \/ (charged /\ r.cache # "none")
     /\ r.queue = "inadm" => pending /\ ~r.inflight
+    \* The preemptor.
+    /\ r.preemptExpected => r.evicted
 
 \* The lemmas about the informer copy seen of one Workload. r is a record
 \* like Local(w). seen is the object that the event handler last handled.
