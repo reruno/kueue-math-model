@@ -644,15 +644,19 @@ RequeueAfterFail(w) ==
 \* Override for finding 6 off: RequeueOnPatchFailAlways.
 RequeueOnPatchFail(w) == FALSE
 
+\* The queue after a step of w: q for w. If move, the queue moves the
+\* inadmissible Workloads back to the heap.
+QueueMove(w, q, move) ==
+    [v \in Workloads |->
+        IF v = w THEN q
+        ELSE IF move /\ queue[v] = "inadm" THEN "heap"
+        ELSE queue[v]]
+
 \* The queue after a failed patch of w: q for w, and the inadmissible
 \* Workloads move back if RequeueOnPatchFail(w) and the scheduler removes
 \* the assumed entry of w.
 QueueAfterFail(w, q) ==
-    [v \in Workloads |->
-        IF v = w THEN q
-        ELSE IF RequeueOnPatchFail(w) /\ cache[w] = "assumed" /\ queue[v] = "inadm"
-             THEN "heap"
-             ELSE queue[v]]
+    QueueMove(w, q, RequeueOnPatchFail(w) /\ cache[w] = "assumed")
 
 \* The queue entry of w after a pop that does not fit. NoFit is not an
 \* immediate requeue for BestEffortFIFO, so w goes to the inadmissible
@@ -1150,11 +1154,7 @@ HandleEvent(w) ==
     /\ seen'  = [seen  EXCEPT ![w] = Obj(w)]
     /\ stale' = [stale EXCEPT ![w] = FALSE]
     /\ cache' = [cache EXCEPT ![w] = CacheAfterEvent(w)]
-    /\ queue' = [v \in Workloads |->
-                   IF v = w THEN QueueAfterEvent(w)
-                   ELSE IF RequeuesInadmissible(w) /\ queue[v] = "inadm"
-                        THEN "heap"
-                        ELSE queue[v]]
+    /\ queue' = QueueMove(w, QueueAfterEvent(w), RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
     /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, cqVars>>
