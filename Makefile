@@ -16,20 +16,30 @@ empty :=
 space := $(empty) $(empty)
 TLA_LIBRARY := $(subst $(space),:,$(CURDIR)/tla-plus $(addprefix $(CURDIR)/tla-plus/,$(TLA_SPECS)))
 # TLC_HEAP limits the Java heap, so that TLC fits on a small machine.
-# TLC_WORKERS limits the threads. flock lets only one TLC run at a time,
-# because all runs share the states folder and the memory.
+# TLC_WORKERS sets the threads. More threads do not use more heap. flock
+# lets only one TLC run at a time, because all runs share the states
+# folder and the memory. "-lncheck final" checks the liveness properties
+# one time, after the state search: by default, TLC checks them again
+# and again during the search, and that takes most of the time.
 TLC_HEAP    ?= 3g
-TLC_WORKERS ?= 8
+TLC_WORKERS ?= 16
 TLC := flock $(CURDIR)/states.lock java -Xmx$(TLC_HEAP) -XX:+UseParallelGC \
 	-DTLA-Library=$(TLA_LIBRARY) -cp $(TLA_JAR) \
-	tlc2.TLC -workers $(TLC_WORKERS) -cleanup -metadir $(CURDIR)/states
+	tlc2.TLC -workers $(TLC_WORKERS) -lncheck final -cleanup \
+	-metadir $(CURDIR)/states
 
-.PHONY: check tla tla-correct tla-broken tlc tools clean
+.PHONY: check check-full tla tla-correct tla-broken tlc tools clean
 
-# Run all checks. The lint runs first, because it takes a second. In
-# "make check", each lint problem fails.
+# Run the checks for each change. The lint runs first, because it takes a
+# second. Each lint problem fails. "make check" skips the long
+# configurations: a correct configuration with a "\* long:" line.
 check: LINT_FLAGS := -strict
+check: SKIP_LONG := 1
 check: lint tla
+
+# Run all checks, also the long configurations. Run it before each push.
+check-full: LINT_FLAGS := -strict
+check-full: lint tla
 
 # Run all TLA+ checks.
 tla: tla-correct tla-broken
@@ -40,9 +50,10 @@ tla-correct: $(TLA_JAR)
 	@set -e; for s in $(TLA_SPECS); do \
 	  for cfg in tla-plus/$$s/MC$$s*.cfg; do \
 	    case $$cfg in *.broken-*|*.witness-*|*.finding-*) continue;; esac; \
+	    if [ -n "$(SKIP_LONG)" ] && grep -q '^\\\* long:' $$cfg; then echo "== $$cfg (long: skipped, run make check-full)"; continue; fi; \
 	    echo "== $$cfg (expect: no error)"; \
 	    out=$$(cd tla-plus/$$s && $(TLC) -config $$(basename $$cfg) MC$$s.tla 2>&1) || { echo "$$out"; echo "FAIL: $$cfg"; exit 1; }; \
-	    echo "$$out" | grep -E '^Model checking completed|distinct states found, 0 states left' | tail -2; \
+	    echo "$$out" | grep -E '^Model checking completed|distinct states found, 0 states left|^Finished in' | tail -3; \
 	  done; \
 	done
 

@@ -237,8 +237,6 @@ AdmissionChecks and 483,315 with them, after symmetry).
   handler got.
 - The job reconciler reads the current Job: no informer copy of the Job.
 - One admission patch per Workload is in flight at a time (model limit 1).
-- `MCControllers.three.cfg` sets `InformerLag = FALSE`, so that the run
-  stays under 15 minutes (model limit 2).
 
 The first two items are model limit 9 in `docs/roadmap.md`.
 
@@ -246,7 +244,9 @@ The first two items are model limit 9 in `docs/roadmap.md`.
 
 All runs use `make tlc` with `TLC_HEAP=3g` and `TLC_WORKERS=8`, one run at
 a time, on 2026-12-21. "Before" is the model at the commit before this
-change. "Lag" is the value of `InformerLag`.
+change. "Lag" is the value of the constant `InformerLag` at that time.
+A later change deleted the constant (see "The lag in all
+configurations").
 
 | Configuration | Before: distinct states | After: distinct states | Lag | After: time |
 |---|---|---|---|---|
@@ -268,22 +268,40 @@ change. "Lag" is the value of `InformerLag`.
 `MCControllers.cfg` grows about 4.5 times. Most of its time is the
 liveness check.
 
-`InformerLag = FALSE` is necessary in these configurations:
-
-- `MCControllers.three.cfg`: the brief asked for it in the large
-  configuration.
-- The liveness configurations of the extensions. With the lag, the
-  liveness check of `MCControllers.deletion-liveness.cfg` (125,036
-  states) did not end in 13 minutes. The old `MCControllers.terminating.cfg`
-  with liveness did not end in 15 minutes (332,640 states), so the
-  liveness properties moved to `MCControllers.terminating-liveness.cfg`
-  with smaller bounds, as for the other extensions.
-
-All safety configurations, the main liveness configurations
-(`MCControllers.cfg`, `MCControllers.checks.cfg`,
-`MCControllers.terminating-liveness.cfg`), the inductive checks and all
-finding configurations use `InformerLag = TRUE`.
-
 The full `make check` (72 configurations) took 2,350 s (39 min 10 s). Before
 this change, the sum of the single runs was about 46 minutes (68
 configurations).
+
+## The lag in all configurations
+
+On 2026-12-22, a later change deleted the constant `InformerLag`. All
+configurations now have the informer lag, because it is Kueue behavior.
+The same change added the preemption expectations (`preemptExpected`),
+which make the liveness configurations about 65% larger.
+
+To keep each run short, the change did these steps:
+
+- `MCControllers.three.cfg` uses `SYMMETRY Symmetry`. It checks only
+  safety properties and the refinement, and no step depends on the name
+  of a Workload. Without the symmetry, the run did not end in 30 minutes
+  (33 million states, 4.9 million on the queue).
+- The liveness properties of `WorkloadDeletion` are in 3 configurations,
+  and the ones of `WaitForPodsReady` are in 2. In one configuration, the
+  liveness check of `WorkloadDeletion` did not end in 36 minutes.
+- TLC uses 16 workers and `-lncheck final` (the liveness check runs one
+  time, after the state search).
+- `make check` skips the 6 long configurations. `make check-full` runs
+  all 75 configurations.
+
+| Configuration | Distinct states | Time |
+|---|---|---|
+| `MCControllers.cfg` | 258,368 | 8 min 43 s |
+| `MCControllers.checks.cfg` | 248,692 | 8 min 31 s |
+| `MCControllers.three.cfg` (long) | 27,268,012 | 27 min 25 s |
+| `MCControllers.deletion-liveness.cfg` (long) | 206,621 | 16 min 38 s |
+| `MCControllers.deletion-liveness-queue.cfg` (long) | 206,621 | 11 min 47 s |
+| `MCControllers.deletion-liveness-release.cfg` (long) | 206,621 | 18 min 52 s |
+| `MCControllers.podsready-liveness.cfg` (long) | 159,972 | 13 min 58 s |
+| `MCControllers.podsready-liveness-queue.cfg` (long) | 159,972 | 8 min 5 s |
+| `MCControllers.cqdeletion-liveness.cfg` | 123,052 | 3 min 31 s |
+| `MCControllers.terminating-liveness.cfg` | 75,874 | 1 min 57 s |

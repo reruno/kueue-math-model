@@ -57,7 +57,8 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 
 | Target | Action |
 |---|---|
-| `make check` | Run all checks. |
+| `make check` | Run the checks for each change: all checks except the long configurations (about 40 minutes). |
+| `make check-full` | Run all checks, also the long configurations (about 2 hours 15 minutes). Run it before each push. |
 | `make tla` | Run all TLA+ checks. |
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
 | `make tla-broken` | Run each broken, witness and finding configuration. TLC must find a violation of the property in its first line. |
@@ -68,9 +69,9 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 Two `Makefile` variables control the resources of TLC:
 
 - `TLC_HEAP`: the Java heap (default `3g`).
-- `TLC_WORKERS`: the TLC threads (default `8`).
+- `TLC_WORKERS`: the TLC threads (default `16`).
 
-For example, `make check TLC_HEAP=6g TLC_WORKERS=16`. A lock file
+For example, `make check TLC_HEAP=6g TLC_WORKERS=8`. A lock file
 (`states.lock`) lets only one TLC run at a time.
 
 There are five kinds of configuration:
@@ -104,14 +105,16 @@ only in the progress configurations. In `Spec` and `FairSpec`, a user can
 always deactivate or reactivate a Workload, so every state has a
 successor. The liveness properties check that nothing waits for good.
 
-Results at the current commit. `make check` runs 72 configurations. The
-full run took about 39 minutes (2,350 s), with 8 workers and a 3 GB heap
-(2026-12-21). The longest runs are `MCControllers.three.cfg` (about 8
-minutes), `MCControllers.cfg` and `MCControllers.checks.cfg` (about 5
-minutes each, mostly the liveness check), and
-`MCControllers.deletion-liveness.cfg` (about 4 minutes).
-`docs/informer-copy.md` has the numbers before and after the informer
-copy.
+Results at the current commit (2026-12-22), with 16 workers, a 3 GB heap
+and `-lncheck final`. `make check-full` runs 75 configurations. A
+correct configuration with a `\* long:` line is a long configuration, and
+`make check` skips it. There are 6 long configurations:
+`MCControllers.three.cfg` (about 27 minutes) and the liveness
+configurations of `WorkloadDeletion` and `WaitForPodsReady` (8 to 19
+minutes each, almost all of it the liveness check). Of the other runs,
+`MCControllers.cfg` and `MCControllers.checks.cfg` take the most time
+(about 8.5 minutes each). `docs/informer-copy.md` has the numbers before
+and after the informer copy.
 
 `Lifecycle`:
 
@@ -131,20 +134,20 @@ copy.
 
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
-| `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures, informer lag | 145,876 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties, 5 liveness properties of the contract and of the controllers. |
-| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 127,732 | No error. |
-| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 529,600 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
-| `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 43,322 | No error: the liveness properties. |
-| `MCControllers.three.cfg` | 3 Workloads, quota 3, no AdmissionChecks, no informer lag | 11,504,048 | No error: the safety properties and `ContractSpec`. |
+| `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures | 258,368 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties, 5 liveness properties of the contract and of the controllers. |
+| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 248,692 | No error. |
+| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 945,260 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
+| `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 75,874 | No error: the liveness properties. |
+| `MCControllers.three.cfg` (long) | 3 Workloads, quota 3, no AdmissionChecks, `SYMMETRY` | 27,268,012 | No error: the safety properties and `ContractSpec`. |
 | `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 488 | No error: `Progress` of the contract. |
-| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 483,315 start states | No error: `IndInv` is inductive. |
-| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 586,075 start states | No error. |
-| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 958,148 | No error: the safety properties, `IndInv` and `ContractSpec`. |
-| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, no informer lag, Workload deletion | 38,588 | No error: the liveness properties and `ContractDeletionFreesQuota`. |
-| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 454,500 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
-| `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, no informer lag, ClusterQueue deletion | 23,717 | No error: the liveness properties. |
-| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 620,776 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
-| `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, no informer lag, WaitForPodsReady | 27,900 | No error: the liveness properties. |
+| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 1,105,671 | No error: `IndInv` is inductive. |
+| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 1,258,991 | No error. |
+| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 1,603,436 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.deletion-liveness.cfg`, `-release`, `-queue` (long) | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 206,621 | No error: the liveness properties and `ContractDeletionFreesQuota`, split into 3 configurations. In one configuration, the liveness check takes more than 35 minutes. |
+| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 806,640 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
+| `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 123,052 | No error: the liveness properties. |
+| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 1,152,792 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
+| `MCControllers.podsready-liveness.cfg`, `-queue` (long) | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 159,972 | No error: the liveness properties, split into 2 configurations. |
 | 11 broken configurations | 2 Workloads, quota 2 | small to about 51,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
 | 7 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
 | 14 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
@@ -153,10 +156,8 @@ The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
 inductive checks use the default constants. With an extension on, the
 liveness check at quota 2 takes more than 10 minutes, so the liveness
-configurations of the extensions use quota 1 and count 1. With the
-informer lag (`InformerLag`), their liveness check still takes more than
-13 minutes, so they and `MCControllers.three.cfg` set `InformerLag` to
-`FALSE`. All other configurations use the lag.
+configurations of the extensions use quota 1 and count 1. All
+configurations have the informer lag: the model cannot turn it off.
 
 A pass covers only the model within these bounds. A claim about the Kueue
 code needs separate evidence, for example a Go integration test.

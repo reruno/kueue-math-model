@@ -132,9 +132,7 @@
 (*   2. The liveness properties use two Workloads, and smaller bounds with *)
 (*      an extension (WorkloadDeletion, CQDeletion, WaitForPodsReady,      *)
 (*      TerminatingPods). The safety properties also use three Workloads   *)
-(*      (MCControllers.three.cfg), with InformerLag = FALSE: each write    *)
-(*      waits until the informer delivered the last write to the same      *)
-(*      Workload.                                                          *)
+(*      (MCControllers.three.cfg), with the symmetry of the Workloads.     *)
 (*   3. The queue: BestEffortFIFO only. Only the Workload event handler    *)
 (*      moves inadmissible Workloads back (finished, inactive, back to     *)
 (*      pending). In Kueue, a worker moves them some time after the        *)
@@ -176,7 +174,7 @@
 (*                                                                         *)
 (* Deadlock check: in Spec and FairSpec, every state has a successor. For  *)
 (* each w that is not gone, HandleEvent(w) is enabled if stale[w], and     *)
-(* Deactivate(w) or Reactivate(w) is enabled if InformerLag or ~stale[w].  *)
+(* Deactivate(w) or Reactivate(w) is enabled.                             *)
 (* Done includes the gone Workloads. So TLC never reports a deadlock       *)
 (* there, also when a Workload waits for good. Only the progress           *)
 (* configuration gets a useful deadlock check. InadmissibleRetried and the *)
@@ -261,15 +259,9 @@ CONSTANTS
     WorkloadDeletion, \* TRUE if a user can delete a Workload object while
                       \* its Job stays (see Lifecycle).
     CQDeletion,       \* TRUE if a user can delete the ClusterQueue.
-    WaitForPodsReady, \* TRUE if WaitForPodsReady is on with
+    WaitForPodsReady  \* TRUE if WaitForPodsReady is on with
                       \* requeuingStrategy.backoffLimitCount = 0: a PodsReady
                       \* timeout sets DeactivationTarget.
-    InformerLag       \* TRUE if writes to a Workload can stack before the
-                      \* informer delivers them (HandleEvent). FALSE: each
-                      \* write waits until the informer delivered the last
-                      \* write to the same Workload. A bound for the large
-                      \* configurations (model limit 2), not a fact of
-                      \* Kueue.
 
 ASSUME
     /\ Workloads # {}
@@ -284,7 +276,6 @@ ASSUME
     /\ WorkloadDeletion \in BOOLEAN
     /\ CQDeletion \in BOOLEAN
     /\ WaitForPodsReady \in BOOLEAN
-    /\ InformerLag \in BOOLEAN
 
 QueueStates == {"none", "heap", "inadm", "nom", "out"}
 CacheStates == {"none", "assumed", "synced"}
@@ -459,10 +450,8 @@ Synced(w) == ~stale[w]
 \* field of the model is the same as no write: the API server stores no
 \* new object if the write changes nothing, and else the event changes
 \* nothing in the cache or the queue. Put MarkWrite after the writes of
-\* the step. Without InformerLag, a write waits until the informer
-\* delivered the last write to w.
+\* the step. Writes can stack before the informer delivers them.
 MarkWrite(w) ==
-    /\ InformerLag \/ ~stale[w]
     /\ stale' = [stale EXCEPT ![w] = @ \/ Obj(w)' # Obj(w)]
 
 \* The status of w in a copy c, as workload.Status computes it.

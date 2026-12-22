@@ -132,8 +132,7 @@ InadmissibleRetried`) under `FairSpec`.
 The deadlock check is vacuous under `Spec` and `FairSpec`, in both specs.
 In `Lifecycle`, `Deactivate(w)` or `Reactivate(w)` is enabled in every
 state. In `Controllers`, `HandleEvent(w)` is enabled if `stale[w]`, and
-`Deactivate(w)` or `Reactivate(w)` is enabled if `InformerLag` or
-`~stale[w]`. Only the progress configurations get a
+`Deactivate(w)` or `Reactivate(w)` is enabled. Only the progress configurations get a
 useful deadlock check. The liveness properties check the waits.
 
 `MCControllers.terminating.cfg` checks the refinement and the safety
@@ -243,8 +242,8 @@ a time, from the top:
    with an extension (`WorkloadDeletion`, `CQDeletion`,
    `WaitForPodsReady`, `TerminatingPods`). The safety properties and the
    refinement also use three Workloads (`MCControllers.three.cfg`, quota
-   3). That configuration sets `InformerLag = FALSE`: each write waits
-   until the informer delivered the last write to the same Workload.
+   3), with the symmetry of the Workloads (about 27 minutes). All
+   configurations have the informer lag.
 3. The queue models BestEffortFIFO only. Only the Workload event handler
    moves inadmissible Workloads back. In Kueue, a worker moves them some
    time after the request; the model moves them at once. Other triggers
@@ -311,7 +310,8 @@ Grow the contract only when the first feature needs it.
 
 ## Quality checks for each spec
 
-Each spec has these configurations. `make check` runs all of them.
+Each spec has these configurations. `make check-full` runs all of them.
+`make check` skips the long configurations (a `\* long:` line).
 
 | Configuration | Check |
 |---|---|

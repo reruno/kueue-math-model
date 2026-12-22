@@ -137,7 +137,7 @@ not decide what Kueue must do.
    the Go functions of the PR.
 2. If the PR changes observable behavior or a rule, update the spec, its
    comments and the `.cfg` files. A pure refactor needs no model change.
-3. Run `make check`.
+3. Run `make check`. Before a push, run `make check-full`.
 4. If TLC finds a violation, write a finding (see "Reports: errata and
    findings"). Classify it: model mistake, open requirement, or behavior of
    the code.
@@ -206,7 +206,8 @@ events.
 
 | Task | Command |
 |---|---|
-| Run all checks | `make check` |
+| Run the checks for each change (skips the long configurations) | `make check` |
+| Run all checks, before each push | `make check-full` |
 | Run all TLA+ checks | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
 | List the steps whose Kueue code changed after the pinned ref | `make drift` (`HEAD=<ref>`, default `upstream/main`) |
@@ -214,6 +215,6 @@ events.
 | Run only the correct configurations | `make tla-correct` |
 | Run only the broken, witness and finding configurations | `make tla-broken` |
 | Run one configuration and show the full TLC output and trace | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` |
-| Change the Java heap or the TLC threads (defaults `3g` and `8`) | `make check TLC_HEAP=6g TLC_WORKERS=16` |
+| Change the Java heap or the TLC threads (defaults `3g` and `16`) | `make check TLC_HEAP=6g TLC_WORKERS=8` |
 | Download the pinned tools | `make tools` |
 | Delete TLC output | `make clean` |
