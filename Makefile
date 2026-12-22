@@ -28,18 +28,22 @@ TLC := flock $(CURDIR)/states.lock java -Xmx$(TLC_HEAP) -XX:+UseParallelGC \
 	tlc2.TLC -workers $(TLC_WORKERS) -lncheck final -cleanup \
 	-metadir $(CURDIR)/states
 
-.PHONY: check check-full tla tla-correct tla-broken tlc tools clean
+.PHONY: check check-full findings tla tla-correct tla-broken tlc tools clean
 
 # Run the checks for each change. The lint runs first, because it takes a
 # second. Each lint problem fails. "make check" skips the long
 # configurations: a correct configuration with a "\* long:" line.
 check: LINT_FLAGS := -strict
 check: SKIP_LONG := 1
-check: lint tla
+check: lint findings tla
 
 # Run all checks, also the long configurations. Run it before each push.
 check-full: LINT_FLAGS := -strict
-check-full: lint tla
+check-full: lint findings tla
+
+# Check the open findings that each Controllers configuration keeps on.
+findings:
+	@hack/check-findings.sh
 
 # Run all TLA+ checks.
 tla: tla-correct tla-broken

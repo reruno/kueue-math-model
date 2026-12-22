@@ -112,8 +112,12 @@ not decide what Kueue must do.
       find a violation. If it passes, Kueue or the model changed. The first
       line of the configuration is `\* expect: <Prop>`, as in rule 11.
     - Write a finding report (see "Reports: errata and findings").
+    - Add the finding to `hack/check-findings.sh`. `make findings` checks
+      that each correct configuration turns it off, and that only its own
+      finding configuration keeps it on.
     - When the fix merges in upstream main, bump the pin, port the fix to
-      the model, and remove the override and the finding configuration.
+      the model, and remove the override, the finding configuration and
+      the finding in `hack/check-findings.sh`.
       If upstream says that the behavior is intended, fix the contract
       instead (see "The main rule").
 
@@ -210,6 +214,7 @@ events.
 | Run all checks, before each push | `make check-full` |
 | Run all TLA+ checks | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
+| Check the open findings that each `Controllers` configuration keeps on | `make findings` |
 | List the steps whose Kueue code changed after the pinned ref | `make drift` (`HEAD=<ref>`, default `upstream/main`) |
 | Show the Kueue writers of each fact and the steps that cover them | `make coverage` (writes `drift-coverage.md`) |
 | Run only the correct configurations | `make tla-correct` |
