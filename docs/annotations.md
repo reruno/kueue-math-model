@@ -261,14 +261,15 @@ actions and 22 variables, and all of them have fields. `make lint` reports
 ### Phase 1: reuse the contract steps (done, 2026-12-21)
 
 A step of `Controllers` that does what the `Lifecycle` step does now
-reuses it: `Contract!Step(w)`, then `WriteWorkload(w)` if the step writes
+reuses it: `Contract!Step(w)`, then `MarkWrite(w)` if the step writes
 the Workload, then `UNCHANGED codeVars` (the variables that `Lifecycle`
 does not have, except `stale`).
 
 | Step | Result | Reason |
 |---|---|---|
-| `Evict`, `Deactivate`, `Reactivate`, `DeleteWorkload`, `FailToStart` | reuses the contract step, plus `WriteWorkload(w)` | The same guard and the same writes. |
-| `StartJob`, `StopJob` | reuses the contract step | No write to the Workload. |
+| `Evict`, `Deactivate`, `Reactivate`, `DeleteWorkload`, `FailToStart` | reuses the contract step, plus `MarkWrite(w)` | The same guard and the same writes. |
+| `DeactivateByTarget` | reuses `Contract!Deactivate`, plus the guards `dt[w]` and `~finished[w]` | The same write. |
+| `StartJob`, `StopJob` | keep their own logic | They read the informer copy `JobCopy(w)` (finding 11). The override `JobReadsCurrent` does not reach the contract step. |
 | `MarkFinished` | reuses the contract step, plus the guard `~deleting[w]` | The job reconciler takes the branch of `ReleaseDeleted` first. |
 | `AdmitAfterChecks` | keeps its own logic | `broken-admit-inactive` replaces the guard `AdmitsOnlyActive`. The override does not reach the contract step. |
 | `EvictInactive` | keeps its own logic | It also removes `DeactivationTarget`, and it runs again on an evicted Workload with `DeactivationTarget`. |
