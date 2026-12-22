@@ -266,6 +266,12 @@ CanRemove(w) ==
 \* Workload.
 CanAdmit(w) == active[w]
 
+\* No other slot of the elastic Job is evicted and keeps its reservation,
+\* except the slot that w replaces.
+SliceMayStart(w) ==
+    \A v \in SlicesOf(JobOf(w)) \ {w} :
+        evicted[v] /\ reserved[v] /\ ~finished[v] => replFor[w] = v
+
 \* The job reconciler examines a done Job first, and only finishes its
 \* Workload (MarkFinished). It does no other step for a done Job.
 JobNotDone(w) == ~jobDone[JobOf(w)]
@@ -411,10 +417,13 @@ Reactivate(w) ==
 
 \* The job reconciler tries to start the suspended Job of an admitted
 \* Workload. The start succeeds (StartJob) or fails for good
-\* (FailToStart).
+\* (FailToStart). For the elastic Job, it first finishes the eviction of
+\* each other slot that is evicted and has a reservation, except the slot
+\* that w replaces (SliceMayStart).
 TriesToStart(w) ==
     /\ suspended[JobOf(w)] /\ ~finished[w] /\ JobNotDone(w)
     /\ CanStart(w)
+    /\ IsSlice(w) => SliceMayStart(w)
 
 \* The job reconciler unsuspends the Job of an admitted Workload.
 StartJob(w) ==
@@ -426,9 +435,12 @@ StartJob(w) ==
 \* podset.Merge, or the API server rejects the Job as Invalid. The job
 \* reconciler sets Finished (reason FailedToStart) on the admitted
 \* Workload. The Job stays suspended and gets no terminal condition. The
-\* cache drops the finished Workload, so its quota is free.
+\* cache drops the finished Workload, so its quota is free. For a slot of
+\* the elastic Job, the running Pods of the Job stay within the charge of
+\* its other slots.
 FailToStart(w) ==
     /\ TriesToStart(w)
+    /\ IsSlice(w) => running[JobOf(w)] <= JobChargeWithout(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, created, replFor, jobVars>>
@@ -545,6 +557,10 @@ Scale(j) ==
            parallelism' = [parallelism EXCEPT ![j] = n]
     /\ UNCHANGED <<wlVars, suspended, running, jobDone>>
 
+\* The slots that a new slot w can replace: a created slot of the Job, or
+\* no slot.
+ReplacementTargets(w) == {NoSlice} \cup {v \in SlicesOf(JobOf(w)) : created[v]}
+
 \* Kueue creates the next free slot w of the elastic Job, for the count
 \* spec.parallelism. The new Workload replaces a created slot of the Job,
 \* or no slot (replFor). Kueue creates a slot only for a Job that is not
@@ -555,8 +571,7 @@ CreateSlice(w) ==
     /\ \A i \in 1..(SliceIndex(w) - 1) : created[ElasticSlices[i]]
     /\ created' = [created EXCEPT ![w] = TRUE]
     /\ count'   = [count   EXCEPT ![w] = parallelism[j]]
-    /\ \E r \in {NoSlice} \cup {v \in SlicesOf(j) : created[v]} :
-           replFor' = [replFor EXCEPT ![w] = r]
+    /\ \E r \in ReplacementTargets(w) : replFor' = [replFor EXCEPT ![w] = r]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
                    deleting, jobVars>>
 
@@ -613,15 +628,25 @@ Spec == Init /\ [][Next]_vars
 
 \* Fairness for the cleanup steps: the job reconciler, the Workload
 \* reconciler and the Job controller keep working. Evictions, reservations
-\* and user actions get no fairness.
+\* and user actions get no fairness. The job reconciler finishes an
+\* evicted slot of the elastic Job that it does not select
+\* (normalizeActiveSlices: "Evicted workloads are always finished"). It
+\* runs again after each change of the Job, so the fairness is strong:
+\* the other slots can start and stop the Job again and again. For the
+\* same reason, the Job controller deletes the Pods of the elastic Job
+\* above spec.parallelism with strong fairness: the user can change
+\* spec.parallelism again and again.
 CleanupFairness ==
-    \A w \in Workloads :
-        /\ WF_vars(StopJob(w))
-        /\ WF_vars(PodStop(w))
-        /\ WF_vars(ReleaseAfterEviction(w))
-        /\ WF_vars(MarkFinished(w))
-        /\ WF_vars(EvictInactive(w))
-        /\ WF_vars(ReleaseDeleted(w))
+    /\ \A w \in Workloads :
+           /\ WF_vars(StopJob(w))
+           /\ WF_vars(PodStop(w))
+           /\ WF_vars(ReleaseAfterEviction(w))
+           /\ WF_vars(MarkFinished(w))
+           /\ WF_vars(EvictInactive(w))
+           /\ WF_vars(ReleaseDeleted(w))
+    /\ \A w \in Slices :
+           /\ SF_vars(evicted[w] /\ RetireSlice(w))
+           /\ SF_vars(PodStop(w))
 
 FairSpec == Spec /\ CleanupFairness
 
@@ -750,9 +775,11 @@ JobDoneLemma(j) == jobDone[j] => running[j] = 0
 \* Without it, FailToStart can finish a Workload whose suspended Job still
 \* has running Pods (MCLifecycle.broken-inductive-stopping-lemma.cfg). j
 \* is a Job.
+\* For the elastic Job, the lemma does not hold: a new slot of the Job
+\* can get a reservation (which clears Evicted) while the Pods of the
+\* stopped Job still run.
 DrainLemma(j) ==
-    suspended[j] /\ running[j] > 0 =>
-        \E w \in SlicesOf(j) : evicted[w] \/ deleting[w]
+    ~IsSlice(j) /\ suspended[j] /\ running[j] > 0 => evicted[j] \/ deleting[j]
 
 \* The lemmas of the elastic Job j. Without a charge, the Job has no
 \* running Pods, and it is suspended or done. The slots are created in

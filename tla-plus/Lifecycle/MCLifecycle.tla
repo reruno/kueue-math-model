@@ -19,6 +19,11 @@ EXTENDS Lifecycle
 \* constant ElasticSlices with an override: ElasticSlices <- NoElasticSlices.
 NoElasticSlices == <<>>
 
+\* The elastic configurations: two slots of one elastic Job. The
+\* configurations name the Workloads with strings, so that this module
+\* needs no new constant.
+TwoSlots == <<"s1", "s2">>
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -46,6 +51,13 @@ SchedulableEvenIfInactive(w) == TRUE
 \* and that the lemma matters.
 NoLemma(w) == TRUE
 
+\* ElasticJobLemma without the order of the slots: a later slot can exist
+\* before an earlier one. MCLifecycle.broken-inductive-elastic-lemma.cfg:
+\* IndInv must fail (a new slot replaces a later slot).
+ElasticJobLemmaNoOrder(j) ==
+    (\A w \in SlicesOf(j) : ~Charged(w)) =>
+        running[j] = 0 /\ (suspended[j] \/ jobDone[j])
+
 \* The cache keeps a finished Workload, so its quota is never free.
 \* MCLifecycle.broken-finished-keeps-quota.cfg: JobCompletionFreesQuota
 \* must fail.
@@ -68,6 +80,23 @@ CanAdmitEvenIfInactive(w) == TRUE
 \* MCLifecycle.broken-job-done-ignored.cfg: IndInv must fail (the lemma
 \* "Pending => ~jobDone"). This shows that the lemma needs JobNotDone.
 JobNotDoneIgnored(w) == TRUE
+
+\* Kueue finishes a slot of the elastic Job also when the other slots do
+\* not cover the running Pods.
+\* MCLifecycle.broken-retire-uncovered.cfg: SafeRetirement must fail.
+CanRetireUncovered(w) == TRUE
+
+\* The scheduler subtracts the charge of the elastic Job twice when it
+\* checks the quota for a slot.
+\* MCLifecycle.broken-credit-twice.cfg: QuotaSafety must fail.
+FitsCreditTwice(w, n) ==
+    LET jc == JobCharge(JobOf(w))
+    IN  Usage - 2 * jc + Max(jc, Min(n, count[w])) <= Quota
+
+\* A new slot can name any Workload in the annotation replacement-for,
+\* also itself or a slot that does not exist.
+\* MCLifecycle.broken-chain-any.cfg: SliceChainSound must fail.
+ReplacementTargetsAny(w) == {NoSlice} \cup Workloads
 
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
@@ -103,6 +132,18 @@ NoFinishedWithoutJobDone == ~\E w \in Workloads : finished[w] /\ ~jobDone[w]
 \* still run.
 NoDrainAfterDeletion ==
     ~\E w \in Workloads : deleting[w] /\ Charged(w) /\ suspended[w] /\ running[w] > 0
+
+\* A new slot of the elastic Job got a reservation, and Kueue finished the
+\* slot with a reservation that it replaces: a scale-up.
+NoScaleUp ==
+    ~\E w \in Workloads :
+        /\ IsSlice(w) /\ replFor[w] # NoSlice /\ reserved[w] /\ ~finished[w]
+        /\ reserved[replFor[w]] /\ finished[replFor[w]]
+
+\* Kueue finished a slot of the elastic Job while the Job runs Pods.
+NoRetireWhileRunning ==
+    ~\E w \in Workloads :
+        IsSlice(w) /\ finished[w] /\ ~jobDone[JobOf(w)] /\ running[JobOf(w)] > 0
 
 -----------------------------------------------------------------------------
 (* Inductive check *)
