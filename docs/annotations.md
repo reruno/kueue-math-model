@@ -295,7 +295,7 @@ Changes of the links, on purpose:
   `spec.active=false` only for a `DeactivationTarget`, and that is the step
   `DeactivateByTarget`.
 - `Pop`, `PreemptStale`, `AdmitAfterChecks` and `SchedulerFairness` do not
-  repeat the functions of their guards (`CanPop`, `PreemptDT`,
+  repeat the functions of their guards (`HeadOfActiveCQ`, `PreemptDT`,
   `AdmitsOnlyActive`) or of other steps. The drift tool watches the guards
   too.
 - `MarkFinished` links `JobReconciler.ReconcileGenericJob`, which was on

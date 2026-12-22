@@ -687,25 +687,28 @@ RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) THEN "inadm" ELSE "none"
 \* drained (Lifecycle!CanRemove). Override: FinalizerRemovableIfDrained.
 FinalizerRemovable(w) == suspended[w] \/ jobDone[w]
 
-\* The scheduler pops w from the heap of an active ClusterQueue, and w fits
-\* in the snapshot. The queue manager pops only from an active
-\* ClusterQueue, and the snapshot skips an inactive one.
-\* @code: pkg/scheduler.Scheduler.schedule
-\* @code: pkg/cache/queue.Manager.heads
-\* @code: pkg/cache/scheduler.skipInactiveCQReason
-\* Note: schedule calls Heads, then Snapshot. heads examines
-\*       ClusterQueueActive. The quota check is FitsSnapshot.
-CanPop(w) ==
-    /\ queue[w] = "heap" /\ cache[w] = "none" /\ ~inflight[w]
-    /\ cqMem = "active"
-    /\ FitsSnapshot(w)
-
 \* The scheduler processes at most one head of the ClusterQueue in a cycle.
 \* While a popped Workload waits for Assume, the scheduler pops no other
 \* Workload.
 \* @code: pkg/cache/queue.Manager.heads
 \* Note: heads does one Pop for each ClusterQueue.
 NoCycleInProgress == \A v \in Workloads : queue[v] # "nom"
+
+\* The scheduler pops w from the heap of an active ClusterQueue in a new
+\* cycle. The queue manager pops only from an active ClusterQueue, and the
+\* snapshot skips an inactive one. Pop, RejectNoFit and DropAccounted are
+\* the results of the pop.
+\* @code: pkg/scheduler.Scheduler.schedule
+\* @code: pkg/cache/queue.Manager.heads
+\* @code: pkg/cache/scheduler.skipInactiveCQReason
+\* Note: schedule calls Heads, then Snapshot. heads examines
+\*       ClusterQueueActive.
+HeadOfActiveCQ(w) == queue[w] = "heap" /\ cqMem = "active" /\ NoCycleInProgress
+
+\* The popped w is a new head: the cache does not charge w, and no patch
+\* of w is in flight. Then Pop (w fits in the snapshot) or RejectNoFit
+\* (w does not fit) follows.
+NewHead(w) == HeadOfActiveCQ(w) /\ cache[w] = "none" /\ ~inflight[w]
 
 \* The cache accepts the assumed Workload if it has the ClusterQueue. It
 \* does not examine the status of the ClusterQueue, so it also accepts a
@@ -871,10 +874,10 @@ Init ==
 \* snapshot can be older than the cache at Assume.
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/cache/queue.Manager.heads
-\* Note: the guard CanPop has the other functions.
+\* Note: the guard HeadOfActiveCQ has the other functions.
 Pop(w) ==
-    /\ CanPop(w)
-    /\ NoCycleInProgress
+    /\ NewHead(w)
+    /\ FitsSnapshot(w)
     /\ queue'  = [queue  EXCEPT ![w] = "nom"]
     /\ copyDT' = [copyDT EXCEPT ![w] = seen[w].dt]
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, preemptExpected, seen, stale,
@@ -916,8 +919,7 @@ AssumeFails(w) ==
 \* ends the checkout and does not requeue w.
 \* @code: pkg/scheduler.Scheduler.dropIfAlreadyAccounted
 DropAccounted(w) ==
-    /\ queue[w] = "heap" /\ cache[w] # "none"
-    /\ cqMem = "active" /\ NoCycleInProgress
+    /\ HeadOfActiveCQ(w) /\ cache[w] # "none"
     /\ queue' = [queue EXCEPT ![w] = "none"]
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, preemptExpected, seen,
                    stale, cqVars>>
@@ -954,8 +956,7 @@ DropAccounted(w) ==
 \*       (pkg/scheduler/model_findings_test.go): on a real kube-apiserver
 \*       (envtest), the write removes the committed status.admission.
 RejectNoFit(w) ==
-    /\ queue[w] = "heap" /\ cache[w] = "none" /\ ~inflight[w]
-    /\ cqMem = "active" /\ NoCycleInProgress
+    /\ NewHead(w)
     /\ ~FitsSnapshot(w)
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterNoFit(w)]
     /\ IF gone[w]
