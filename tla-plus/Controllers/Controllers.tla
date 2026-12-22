@@ -405,20 +405,15 @@ Contract == INSTANCE Lifecycle
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)
 
-\* The quota of w counts in the API server: the contract view.
-Charged(w) == reserved[w] /\ ~finished[w]
-
-\* The quota that the ClusterQueue uses in the API server.
-Usage == SumOver(admission, {w \in Workloads : Charged(w)})
-
-\* The Pods that run, over all Jobs.
-RunningPods == SumOver(running, Workloads)
+\* The facts of the contract, with the same meaning here: the quota of w
+\* counts in the API server, the Pods that run over all Jobs, and w waits
+\* for a reservation.
+Charged(w)  == Contract!Charged(w)
+RunningPods == Contract!RunningPods
+Pending(w)  == Contract!Pending(w)
 
 \* The Pods that terminate, over all Jobs.
 TerminatingPodsTotal == SumOver(terminating, Workloads)
-
-\* w waits for a reservation.
-Pending(w) == ~reserved[w] /\ ~finished[w]
 
 \* w can be in the queue.
 \* @code: pkg/workload.IsAdmissible
