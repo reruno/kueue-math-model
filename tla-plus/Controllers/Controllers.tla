@@ -956,9 +956,7 @@ RejectNoFit(w) ==
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterNoFit(w)]
     /\ IF gone[w]
        THEN UNCHANGED wlVars
-       ELSE /\ reserved'  = [reserved  EXCEPT ![w] = FALSE]
-            /\ admission' = [admission EXCEPT ![w] = 0]
-            /\ admitted'  = [admitted  EXCEPT ![w] = FALSE]
+       ELSE /\ Contract!ClearReservation(w)
             /\ evicted'   = [evicted   EXCEPT ![w] = seen[w].evicted]
             /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
             /\ dt'        = [dt        EXCEPT ![w] = seen[w].dt]
@@ -980,10 +978,7 @@ RejectNoFit(w) ==
 \* @code: pkg/workload.SetQuotaReservation
 \* @code: pkg/workload/patching.admissionStatusPatch
 WriteReservation(w) ==
-    /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
-    /\ admission' = [admission EXCEPT ![w] = count[w]]
-    /\ admitted'  = [admitted  EXCEPT ![w] = ~AdmissionChecks]
-    /\ evicted'   = [evicted   EXCEPT ![w] = FALSE]
+    /\ Contract!SetReservation(w)
     /\ finished'  = [finished  EXCEPT ![w] = FALSE]
     /\ dt'        = [dt        EXCEPT ![w] = copyDT[w]]
     /\ UNCHANGED <<count, active, deleting, gone>>
@@ -1316,9 +1311,7 @@ ReleaseAfterEviction(w) ==
     /\ ~deleting[w]
     /\ JobInactive(w)
     /\ StrictWrite(w)
-    /\ reserved'  = [reserved  EXCEPT ![w] = FALSE]
-    /\ admission' = [admission EXCEPT ![w] = 0]
-    /\ admitted'  = [admitted  EXCEPT ![w] = FALSE]
+    /\ Contract!ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, gone, dt,
                    jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
@@ -1335,10 +1328,8 @@ ReleaseDeleted(w) ==
     /\ deleting[w] /\ ~finished[w]
     /\ FinalizerRemovable(w)
     /\ StrictWrite(w)
-    /\ gone'      = [gone      EXCEPT ![w] = TRUE]
-    /\ reserved'  = [reserved  EXCEPT ![w] = FALSE]
-    /\ admission' = [admission EXCEPT ![w] = 0]
-    /\ admitted'  = [admitted  EXCEPT ![w] = FALSE]
+    /\ Contract!ClearReservation(w)
+    /\ gone' = [gone EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, evicted, finished, deleting, dt, jobVars,
                    schedVars, seen, cqVars>>
     /\ MarkWrite(w)

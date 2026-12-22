@@ -188,19 +188,35 @@ Init ==
     /\ jobDone   = [w \in Workloads |-> FALSE]
 
 -----------------------------------------------------------------------------
-(* Actions of the Kueue scheduler                                          *)
+(* The status writes of a reservation and of a release. They are parts of  *)
+(* actions: they write some fields, and the action keeps the others.       *)
 
-\* The scheduler reserves quota for w. It writes QuotaReserved, the
-\* admission and, if the ClusterQueue has no AdmissionChecks, Admitted in
-\* one status patch. The reservation clears Evicted.
-Reserve(w) ==
-    /\ Pending(w)
-    /\ Schedulable(w)
-    /\ Fits(w)
+\* The status write of a quota reservation: QuotaReserved, the admission
+\* and, if the ClusterQueue has no AdmissionChecks, Admitted. It clears
+\* Evicted.
+SetReservation(w) ==
     /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
     /\ admission' = [admission EXCEPT ![w] = count[w]]
     /\ admitted'  = [admitted  EXCEPT ![w] = ~AdmissionChecks]
     /\ evicted'   = [evicted   EXCEPT ![w] = FALSE]
+
+\* The status write of a release: no reservation, no admission, and not
+\* Admitted.
+ClearReservation(w) ==
+    /\ reserved'  = [reserved  EXCEPT ![w] = FALSE]
+    /\ admission' = [admission EXCEPT ![w] = 0]
+    /\ admitted'  = [admitted  EXCEPT ![w] = FALSE]
+
+-----------------------------------------------------------------------------
+(* Actions of the Kueue scheduler                                          *)
+
+\* The scheduler reserves quota for w. It writes the reservation in one
+\* status patch (SetReservation).
+Reserve(w) ==
+    /\ Pending(w)
+    /\ Schedulable(w)
+    /\ Fits(w)
+    /\ SetReservation(w)
     /\ UNCHANGED <<count, active, finished, deleting, jobVars>>
 
 -----------------------------------------------------------------------------
@@ -306,9 +322,7 @@ StopJob(w) ==
 ReleaseAfterEviction(w) ==
     /\ evicted[w] /\ reserved[w] /\ ~finished[w] /\ JobNotDone(w)
     /\ CanRelease(w)
-    /\ reserved'  = [reserved  EXCEPT ![w] = FALSE]
-    /\ admission' = [admission EXCEPT ![w] = 0]
-    /\ admitted'  = [admitted  EXCEPT ![w] = FALSE]
+    /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, jobVars>>
 
 \* The job reconciler sets Finished on the Workload of a done Job. The
@@ -337,9 +351,7 @@ DeleteWorkload(w) ==
 ReleaseDeleted(w) ==
     /\ deleting[w] /\ reserved[w] /\ ~finished[w]
     /\ CanRemove(w)
-    /\ reserved'  = [reserved  EXCEPT ![w] = FALSE]
-    /\ admission' = [admission EXCEPT ![w] = 0]
-    /\ admitted'  = [admitted  EXCEPT ![w] = FALSE]
+    /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, jobVars>>
 
 -----------------------------------------------------------------------------
