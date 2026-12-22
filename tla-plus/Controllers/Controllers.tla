@@ -983,6 +983,29 @@ WriteReservation(w) ==
     /\ dt'        = [dt        EXCEPT ![w] = copyDT[w]]
     /\ UNCHANGED <<count, active, deleting, gone>>
 
+\* The parts of the three outcomes of an admission patch (PatchSucceeds,
+\* PatchFails, PatchCommitsWithError).
+
+\* The API server commits the admission patch of w: the Workload exists,
+\* the patch applies, and it writes the reservation from the copy of the
+\* scheduler.
+PatchCommits(w) ==
+    /\ inflight[w] /\ ~gone[w]
+    /\ PatchApplies(w)
+    /\ WriteReservation(w)
+
+\* The goroutine of the patch ends. The scheduler holds no copy of w.
+EndPatch(w) ==
+    /\ inflight' = [inflight EXCEPT ![w] = FALSE]
+    /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
+
+\* The scheduler gets an error from the patch. It removes the assumed
+\* entry, if no event replaced it, and gives w back to the queue
+\* (RequeueAfterFail).
+AfterPatchError(w) ==
+    /\ cache' = [cache EXCEPT ![w] = IF @ = "assumed" THEN "none" ELSE @]
+    /\ queue' = QueueAfterFail(w, RequeueAfterFail(w))
+
 \* The admission patch succeeds. The assumed entry stays in the cache until
 \* the event handler replaces it. The goroutine marks an eviction of w by
 \* the preemptor as observed (the fix of
@@ -997,11 +1020,8 @@ WriteReservation(w) ==
 \* Note: patchWorkloadAdmission returns nil. Then admit calls
 \*       SatisfyPreemptionExpectation, which calls ObservedUID.
 PatchSucceeds(w) ==
-    /\ inflight[w] /\ ~gone[w]
-    /\ PatchApplies(w)
-    /\ WriteReservation(w)
-    /\ inflight' = [inflight EXCEPT ![w] = FALSE]
-    /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
+    /\ PatchCommits(w)
+    /\ EndPatch(w)
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<jobVars, queue, cache, seen, cqVars>>
     /\ MarkWrite(w)
@@ -1017,10 +1037,8 @@ PatchSucceeds(w) ==
 PatchFails(w) ==
     /\ inflight[w]
     /\ PatchErrors \/ ~PatchApplies(w) \/ gone[w]
-    /\ inflight' = [inflight EXCEPT ![w] = FALSE]
-    /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
-    /\ cache'    = [cache    EXCEPT ![w] = IF @ = "assumed" THEN "none" ELSE @]
-    /\ queue' = QueueAfterFail(w, RequeueAfterFail(w))
+    /\ EndPatch(w)
+    /\ AfterPatchError(w)
     /\ UNCHANGED <<wlVars, jobVars, preemptExpected, seen, stale, cqVars>>
 
 \* The API server commits the admission patch, but the scheduler gets an
@@ -1036,13 +1054,9 @@ PatchFails(w) ==
 \* runs. The correct configurations set AmbiguousErrors = FALSE.
 PatchCommitsWithError(w) ==
     /\ AmbiguousErrors
-    /\ inflight[w] /\ ~gone[w]
-    /\ PatchApplies(w)
-    /\ WriteReservation(w)
-    /\ inflight' = [inflight EXCEPT ![w] = FALSE]
-    /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
-    /\ cache'    = [cache    EXCEPT ![w] = IF @ = "assumed" THEN "none" ELSE @]
-    /\ queue' = QueueAfterFail(w, RequeueAfterFail(w))
+    /\ PatchCommits(w)
+    /\ EndPatch(w)
+    /\ AfterPatchError(w)
     /\ UNCHANGED <<jobVars, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
