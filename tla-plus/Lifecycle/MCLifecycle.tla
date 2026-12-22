@@ -33,60 +33,11 @@ CanStartWhenReserved(w) == reserved[w] /\ ~evicted[w]
 \* MCLifecycle.broken-reserve-inactive.cfg: InactiveNeverReserved must fail.
 SchedulableEvenIfInactive(w) == TRUE
 
-\* IndInv without the lemma "reserved => admission = count". It is true in
-\* every reachable state, but it is not inductive: a reserved Workload with
-\* an admission below its count can start more Pods than admitted.
-\* MCLifecycle.broken-inductive-lemma.cfg: the inductive check must fail.
-\* This shows that the inductive check is not vacuous and the lemma matters.
-IndInvWithoutAdmissionLemma ==
-    /\ TypeOK
-    /\ QuotaSafety
-    /\ RunOnlyWithinAdmission
-    /\ RunOnlyWhenAdmitted
-    /\ ConditionsConsistent
-    /\ \A w \in Workloads :
-        /\ Pending(w) => /\ running[w] = 0
-                         /\ suspended[w] \/ jobDone[w]
-                         /\ jobDone[w] => deleting[w]
-        /\ jobDone[w] => running[w] = 0
-        /\ suspended[w] /\ running[w] > 0 => evicted[w] \/ deleting[w]
-
-\* IndInv without the lemma "a suspended Job with running Pods belongs to
-\* an evicted Workload". It is true in every reachable state, but it is
-\* not inductive: FailToStart can finish a Workload whose suspended Job
-\* still has running Pods.
-\* MCLifecycle.broken-inductive-stopping-lemma.cfg: the inductive check
-\* must fail.
-IndInvWithoutStoppingLemma ==
-    /\ TypeOK
-    /\ QuotaSafety
-    /\ RunOnlyWithinAdmission
-    /\ RunOnlyWhenAdmitted
-    /\ ConditionsConsistent
-    /\ \A w \in Workloads :
-        /\ reserved[w] => admission[w] = count[w]
-        /\ Pending(w) => /\ running[w] = 0
-                         /\ suspended[w] \/ jobDone[w]
-                         /\ jobDone[w] => deleting[w]
-        /\ jobDone[w] => running[w] = 0
-
-\* IndInv without the lemma "a done Job has no running Pods". It is true in
-\* every reachable state, but it is not inductive: MarkFinished can finish
-\* a Workload whose done Job still has running Pods.
-\* MCLifecycle.broken-inductive-jobdone-lemma.cfg: the inductive check
-\* must fail.
-IndInvWithoutJobDoneLemma ==
-    /\ TypeOK
-    /\ QuotaSafety
-    /\ RunOnlyWithinAdmission
-    /\ RunOnlyWhenAdmitted
-    /\ ConditionsConsistent
-    /\ \A w \in Workloads :
-        /\ reserved[w] => admission[w] = count[w]
-        /\ Pending(w) => /\ running[w] = 0
-                         /\ suspended[w] \/ jobDone[w]
-                         /\ jobDone[w] => deleting[w]
-        /\ suspended[w] /\ running[w] > 0 => evicted[w] \/ deleting[w]
+\* A lemma of IndInv that a broken inductive configuration removes:
+\* AdmissionLemma, JobDoneLemma or DrainLemma <- NoLemma. TLC must find a
+\* violation of IndInv. This shows that the inductive check is not vacuous
+\* and that the lemma matters.
+NoLemma(w) == TRUE
 
 \* The cache keeps a finished Workload, so its quota is never free.
 \* MCLifecycle.broken-finished-keeps-quota.cfg: JobCompletionFreesQuota

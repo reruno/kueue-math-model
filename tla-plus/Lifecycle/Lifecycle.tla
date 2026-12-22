@@ -497,6 +497,25 @@ ConditionsConsistent ==
         /\ admitted[w] => reserved[w]
         /\ reserved[w] <=> admission[w] # 0
 
+\* The lemmas of IndInv that a broken inductive configuration removes
+\* (MCLifecycle: NoLemma). Each one is true in every reachable state, and
+\* IndInv is not inductive without it.
+
+\* Without it, a reserved Workload with an admission below its count can
+\* start more Pods than admitted
+\* (MCLifecycle.broken-inductive-lemma.cfg).
+AdmissionLemma(w) == reserved[w] => admission[w] = count[w]
+
+\* Without it, MarkFinished can finish a Workload whose done Job still has
+\* running Pods (MCLifecycle.broken-inductive-jobdone-lemma.cfg).
+JobDoneLemma(w) == jobDone[w] => running[w] = 0
+
+\* A suspended Job with running Pods belongs to an evicted or deleted
+\* Workload. Without it, FailToStart can finish a Workload whose suspended
+\* Job still has running Pods
+\* (MCLifecycle.broken-inductive-stopping-lemma.cfg).
+DrainLemma(w) == suspended[w] /\ running[w] > 0 => evicted[w] \/ deleting[w]
+
 \* An inductive invariant: it holds in Init, and every step from a state
 \* that satisfies it reaches a state that satisfies it.
 \* MCLifecycle.inductive.cfg checks this. The extra conjuncts are lemmas
@@ -510,12 +529,12 @@ IndInv ==
     /\ RunOnlyWhenAdmitted
     /\ ConditionsConsistent
     /\ \A w \in Workloads :
-        /\ reserved[w] => admission[w] = count[w]
+        /\ AdmissionLemma(w)
         /\ Pending(w) => /\ running[w] = 0
                          /\ suspended[w] \/ jobDone[w]
                          /\ jobDone[w] => deleting[w]
-        /\ jobDone[w] => running[w] = 0
-        /\ suspended[w] /\ running[w] > 0 => evicted[w] \/ deleting[w]
+        /\ JobDoneLemma(w)
+        /\ DrainLemma(w)
 
 -----------------------------------------------------------------------------
 (* Properties of steps                                                     *)

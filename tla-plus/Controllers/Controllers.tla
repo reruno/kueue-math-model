@@ -1674,7 +1674,7 @@ CacheLemma(r) ==
     CopyCharged(r.seen) => r.cache = "synced" \/ (CQDeletion /\ r.cache = "none")
 
 \* The lemma "a suspended Job with running Pods belongs to an evicted or
-\* deleted Workload" for one Workload (as in Lifecycle!IndInv). It is a
+\* deleted Workload" for one Workload (Lifecycle!DrainLemma). It is a
 \* separate operator, so that
 \* MCControllers.broken-inductive-stopping-lemma.cfg can remove it.
 StoppingLemma(r) == r.suspended /\ r.running > 0 => r.evicted \/ r.deleting
