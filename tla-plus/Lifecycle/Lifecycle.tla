@@ -277,10 +277,16 @@ Reactivate(w) ==
 -----------------------------------------------------------------------------
 (* Actions of the job reconciler                                           *)
 
-\* The job reconciler unsuspends the Job of an admitted Workload.
-StartJob(w) ==
+\* The job reconciler tries to start the suspended Job of an admitted
+\* Workload. The start succeeds (StartJob) or fails for good
+\* (FailToStart).
+TriesToStart(w) ==
     /\ suspended[w] /\ ~finished[w] /\ JobNotDone(w)
     /\ CanStart(w)
+
+\* The job reconciler unsuspends the Job of an admitted Workload.
+StartJob(w) ==
+    /\ TriesToStart(w)
     /\ suspended' = [suspended EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<wlVars, running, jobDone>>
 
@@ -290,8 +296,7 @@ StartJob(w) ==
 \* Workload. The Job stays suspended and gets no terminal condition. The
 \* cache drops the finished Workload, so its quota is free.
 FailToStart(w) ==
-    /\ suspended[w] /\ ~finished[w] /\ JobNotDone(w)
-    /\ CanStart(w)
+    /\ TriesToStart(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, jobVars>>
