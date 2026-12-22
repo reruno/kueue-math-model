@@ -785,7 +785,7 @@ PreemptApplies(w) == TRUE
 \*       field manager constants.AdmissionName, as Evict does.
 \*       admissionManagedConditions has WorkloadAdmitted.
 \* Open finding 13: the contract keeps Admitted in an eviction
-\* (Lifecycle!DoEvict). Override: PreemptKeepsAdmitted.
+\* (Lifecycle!Evict). Override: PreemptKeepsAdmitted.
 PreemptAdmitted(w) == CacheCopy(w).admitted
 
 \* The preemptor issues the eviction of w only if the store
@@ -1176,7 +1176,7 @@ AdmitAfterChecks(w) ==
 \* Note: Evict calls prepareForEviction. The evictions of
 \*       reconcileQuotaReserved use the default options of Evict (strict).
 Evict(w) ==
-    /\ Contract!DoEvict(w)
+    /\ Contract!Evict(w)
     /\ StrictWrite(w)
     /\ UNCHANGED codeVars
     /\ MarkWrite(w)

@@ -217,23 +217,20 @@ AdmitAfterChecks(w) ==
     /\ UNCHANGED <<count, active, reserved, admission, evicted, finished,
                    deleting, jobVars>>
 
-\* The eviction step that the evictors of a reserved Workload share:
-\* Evicted=True, the checks go back to Pending, the quota stays reserved.
-\* Admitted does not change: it becomes False only in the release write
-\* (ReleaseAfterEviction).
-DoEvict(w) ==
+\* A component evicts a reserved w for any reason: preemption, PodsReady
+\* timeout, a Retry check, or a stopped queue. Evicted=True, the checks go
+\* back to Pending, the quota stays reserved. Admitted does not change: it
+\* becomes False only in the release write (ReleaseAfterEviction). The
+\* preemption policy is not modeled, so an eviction can happen at any time.
+\* Here the evictor sees the current reservation. In Kueue, the preemptor
+\* selects its targets from the scheduler cache snapshot, not from the API
+\* server, and it evicts the cache copy. The Controllers spec models the
+\* difference (Preempt).
+Evict(w) ==
     /\ reserved[w] /\ ~evicted[w] /\ ~finished[w]
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
                    deleting, jobVars>>
-
-\* A component evicts w for any reason: preemption, PodsReady timeout, a
-\* Retry check, or a stopped queue. The preemption policy is not modeled,
-\* so an eviction can happen at any time. Here the evictor sees the current
-\* reservation. In Kueue, the preemptor selects its targets from the
-\* scheduler cache snapshot, not from the API server, and it evicts the
-\* cache copy. The Controllers spec models the difference (EvictAssumed).
-Evict(w) == DoEvict(w)
 
 \* The Workload reconciler evicts an inactive Workload that is not
 \* evicted. It does not examine the reservation: it also sets Evicted on

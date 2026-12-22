@@ -189,7 +189,7 @@ configurations. All three come from the code, not from the mechanism:
   evicts a Workload that the Workload reconciler admitted after the cache
   copy. The loose apply removes `Admitted` (`syncAdmittedCondition` wrote
   it with the same field manager). The contract keeps `Admitted` in an
-  eviction (`Lifecycle!DoEvict`). Override: `PreemptKeepsAdmitted`.
+  eviction (`Lifecycle!Evict`). Override: `PreemptKeepsAdmitted`.
 
 Each finding has a finding configuration that keeps the code behavior and
 fails on `ContractSpec`: `finding-job-reads-stale-copy`,

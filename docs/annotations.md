@@ -267,13 +267,12 @@ does not have, except `stale`).
 
 | Step | Result | Reason |
 |---|---|---|
-| `DoEvict`, `Deactivate`, `Reactivate`, `DeleteWorkload`, `FailToStart` | reuses the contract step, plus `WriteWorkload(w)` | The same guard and the same writes. |
+| `Evict`, `Deactivate`, `Reactivate`, `DeleteWorkload`, `FailToStart` | reuses the contract step, plus `WriteWorkload(w)` | The same guard and the same writes. |
 | `StartJob`, `StopJob` | reuses the contract step | No write to the Workload. |
 | `MarkFinished` | reuses the contract step, plus the guard `~deleting[w]` | The job reconciler takes the branch of `ReleaseDeleted` first. |
 | `AdmitAfterChecks` | keeps its own logic | `broken-admit-inactive` replaces the guard `AdmitsOnlyActive`. The override does not reach the contract step. |
 | `EvictInactive` | keeps its own logic | It also removes `DeactivationTarget`, and it runs again on an evicted Workload with `DeactivationTarget`. |
 | `ReleaseAfterEviction` | keeps its own logic | The guard is `JobInactive` (`status.active`), not `CanRelease` (the Pods). |
-| `Evict` | `Evict == DoEvict` as before | |
 
 `make check` gives the same state counts as before the change.
 
