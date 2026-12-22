@@ -12,4 +12,8 @@ SumOver(f, S) ==
     ELSE LET x == CHOOSE y \in S : TRUE
          IN  f[x] + SumOver(f, S \ {x})
 
+\* The smaller and the larger of two numbers.
+Min(a, b) == IF a < b THEN a ELSE b
+Max(a, b) == IF a < b THEN b ELSE a
+
 =============================================================================

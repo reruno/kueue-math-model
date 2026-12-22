@@ -246,9 +246,11 @@ CONSTANTS
     WorkloadDeletion, \* TRUE if a user can delete a Workload object while
                       \* its Job stays (see Lifecycle).
     CQDeletion,       \* TRUE if a user can delete the ClusterQueue.
-    WaitForPodsReady  \* TRUE if WaitForPodsReady is on with
+    WaitForPodsReady, \* TRUE if WaitForPodsReady is on with
                       \* requeuingStrategy.backoffLimitCount = 0: a PodsReady
                       \* timeout sets DeactivationTarget.
+    ElasticSlices     \* The Workload slots of the one elastic Job, in
+                      \* creation order (see Lifecycle). <<>>: no elastic Job.
 
 ASSUME
     /\ Workloads # {}
@@ -263,6 +265,7 @@ ASSUME
     /\ WorkloadDeletion \in BOOLEAN
     /\ CQDeletion \in BOOLEAN
     /\ WaitForPodsReady \in BOOLEAN
+    /\ \A i \in DOMAIN ElasticSlices : ElasticSlices[i] \in Workloads
 
 QueueStates == {"none", "heap", "inadm", "nom", "out"}
 CacheStates == {"none", "assumed", "synced"}
@@ -292,16 +295,24 @@ VARIABLES
     gone,          \* gone[w]: the Workload object does not exist: Kueue
                    \* removed its finalizer. The Job stays.
     dt,            \* dt[w]: DeactivationTarget=True.
-    \* The Job object of w.
+    created,       \* created[w]: the Workload object exists (see Lifecycle).
+    replFor,       \* replFor[w]: the annotation
+                   \* kueue.x-k8s.io/workload-slice-replacement-for (see
+                   \* Lifecycle).
+    \* The Job object j (see Lifecycle!Jobs).
     \* @writes: api batch/Job
-    suspended,     \* suspended[w]: spec.suspend of the Job.
-    jobDone,       \* jobDone[w]: the Job has a terminal condition.
-    statusActive,  \* statusActive[w]: status.active of the Job, as the Job
+    suspended,     \* suspended[j]: spec.suspend of the Job.
+    jobDone,       \* jobDone[j]: the Job has a terminal condition.
+    statusActive,  \* statusActive[j]: status.active of the Job, as the Job
                    \* controller last wrote it.
+    parallelism,   \* parallelism[j]: spec.parallelism of the Job (see
+                   \* Lifecycle).
     \* The Pods of the Job.
     \* @writes: api core/Pod
-    running,       \* running[w]: the active Pods: created and not terminating.
-    terminating,   \* terminating[w]: the deleted Pods of the Job that are
+    running,       \* running[j]: the active Pods: created and not
+                   \* terminating. For the elastic Job, only the Pods
+                   \* without the scheduling gate.
+    terminating,   \* terminating[j]: the deleted Pods of the Job that are
                    \* not gone yet. Always 0 if TerminatingPods is FALSE.
     \* The Kueue scheduler, in memory. The queue manager:
     \* @writes: call pkg/cache/queue.Manager.AddOrUpdateWorkload
@@ -374,8 +385,9 @@ VARIABLES
                    \*   removed it).
 
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
-              deleting, gone, dt>>
-jobVars   == <<suspended, running, jobDone, statusActive, terminating>>
+              deleting, gone, dt, created, replFor>>
+jobVars   == <<suspended, running, jobDone, statusActive, terminating,
+              parallelism>>
 schedVars == <<queue, cache, inflight, copyDT, preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, cqVars>>
@@ -399,13 +411,21 @@ Charged(w)  == Contract!Charged(w)
 RunningPods == Contract!RunningPods
 Pending(w)  == Contract!Pending(w)
 
+\* The elastic Job and its slots, as in the contract.
+IsSlice(w)    == Contract!IsSlice(w)
+SliceIndex(w) == Contract!SliceIndex(w)
+JobOf(w)      == Contract!JobOf(w)
+Jobs          == Contract!Jobs
+SlicesOf(j)   == Contract!SlicesOf(j)
+NoSlice       == Contract!NoSlice
+
 \* The Pods that terminate, over all Jobs.
-TerminatingPodsTotal == SumOver(terminating, Workloads)
+TerminatingPodsTotal == SumOver(terminating, Jobs)
 
 \* w can be in the queue.
 \* @code: pkg/workload.IsAdmissible
 \* Note: IsAdmissible examines DeletionTimestamp.IsZero() (PR #21023).
-Admissible(w) == active[w] /\ Pending(w) /\ ~deleting[w]
+Admissible(w) == active[w] /\ created[w] /\ Pending(w) /\ ~deleting[w]
 
 -----------------------------------------------------------------------------
 (* The informer copy (see docs/informer-copy.md)                           *)
@@ -457,7 +477,7 @@ CopyAdmissible(c) == c.active /\ CopyPending(c) /\ ~c.deleting /\ ~c.gone
 StrictWrite(w) == Synced(w) /\ ~gone[w]
 
 \* A write of a user. It applies to the current object.
-UserWrite(w) == ~gone[w]
+UserWrite(w) == created[w] /\ ~gone[w]
 
 
 -----------------------------------------------------------------------------
@@ -580,7 +600,7 @@ PatchApplies(w) == TRUE
 \*       status.active != 0. status.active does not count terminating
 \*       Pods (Kubernetes Job controller, Controller.syncJob:
 \*       job.Status.Active = active, from FilterActivePods).
-JobInactive(w) == suspended[w] /\ statusActive[w] = 0
+JobInactive(w) == suspended[JobOf(w)] /\ statusActive[JobOf(w)] = 0
 
 \* The Workload reconciler sets Admitted only for an active Workload. Do
 \* not use the name CanAdmit: it is an operator of Lifecycle.
@@ -672,7 +692,7 @@ RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) THEN "inadm" ELSE "none"
 \*       starts while status.active of the first Job is 1.
 \* Open finding 8: the contract releases the quota only when the Pods
 \* drained (Lifecycle!CanRemove). Override: FinalizerRemovableIfDrained.
-FinalizerRemovable(w) == suspended[w] \/ jobDone[w]
+FinalizerRemovable(w) == suspended[JobOf(w)] \/ jobDone[JobOf(w)]
 
 \* The scheduler processes at most one head of the ClusterQueue in a cycle.
 \* While a popped Workload waits for Assume, the scheduler pops no other
@@ -826,7 +846,7 @@ JobCopy(w) == seen[w]
 (* events, so every Workload is in the queue.                              *)
 
 Init ==
-    /\ count        \in [Workloads -> 1..MaxCount]
+    /\ count        \in Contract!InitCounts
     /\ active       = [w \in Workloads |-> TRUE]
     /\ reserved     = [w \in Workloads |-> FALSE]
     /\ admission    = [w \in Workloads |-> 0]
@@ -836,11 +856,14 @@ Init ==
     /\ deleting     = [w \in Workloads |-> FALSE]
     /\ gone         = [w \in Workloads |-> FALSE]
     /\ dt           = [w \in Workloads |-> FALSE]
-    /\ suspended    = [w \in Workloads |-> TRUE]
-    /\ running      = [w \in Workloads |-> 0]
-    /\ jobDone      = [w \in Workloads |-> FALSE]
-    /\ statusActive = [w \in Workloads |-> 0]
-    /\ terminating  = [w \in Workloads |-> 0]
+    /\ created      = [w \in Workloads |-> Contract!CreatedAtStart(w)]
+    /\ replFor      = [w \in Workloads |-> NoSlice]
+    /\ suspended    = [j \in Jobs |-> TRUE]
+    /\ running      = [j \in Jobs |-> 0]
+    /\ jobDone      = [j \in Jobs |-> FALSE]
+    /\ statusActive = [j \in Jobs |-> 0]
+    /\ terminating  = [j \in Jobs |-> 0]
+    /\ parallelism  = [j \in Jobs |-> count[j]]
     /\ queue        = [w \in Workloads |-> "heap"]
     /\ cache        = [w \in Workloads |-> "none"]
     /\ inflight     = [w \in Workloads |-> FALSE]
@@ -952,7 +975,7 @@ RejectNoFit(w) ==
             /\ evicted'   = [evicted   EXCEPT ![w] = seen[w].evicted]
             /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
             /\ dt'        = [dt        EXCEPT ![w] = seen[w].dt]
-            /\ UNCHANGED <<count, active, deleting, gone>>
+            /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
     /\ UNCHANGED <<jobVars, cache, inflight, copyDT, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -970,10 +993,10 @@ RejectNoFit(w) ==
 \* @code: pkg/workload.SetQuotaReservation
 \* @code: pkg/workload/patching.admissionStatusPatch
 WriteReservation(w) ==
-    /\ Contract!SetReservation(w)
+    /\ Contract!SetReservation(w, count[w])
     /\ finished'  = [finished  EXCEPT ![w] = FALSE]
     /\ dt'        = [dt        EXCEPT ![w] = copyDT[w]]
-    /\ UNCHANGED <<count, active, deleting, gone>>
+    /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
 
 \* The parts of the three outcomes of an admission patch (PatchSucceeds,
 \* PatchFails, PatchCommitsWithError).
@@ -1094,7 +1117,7 @@ Preempt(w) ==
     /\ finished'  = [finished  EXCEPT ![w] = c.finished]
     /\ dt'        = [dt        EXCEPT ![w] = PreemptDT(w)]
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<count, active, deleting, gone, jobVars, queue, cache,
+    /\ UNCHANGED <<count, active, created, replFor, deleting, gone, jobVars, queue, cache,
                    inflight, copyDT, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1162,7 +1185,7 @@ AdmitAfterChecks(w) ==
     /\ reserved[w] /\ ~admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ StrictWrite(w)
     /\ admitted' = [admitted EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<count, active, reserved, admission, evicted, finished,
+    /\ UNCHANGED <<count, active, created, replFor, reserved, admission, evicted, finished,
                    deleting, gone, dt, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1192,7 +1215,7 @@ EvictInactive(w) ==
     /\ StrictWrite(w)
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ dt'      = [dt      EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
+    /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, finished,
                    deleting, gone, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1224,7 +1247,7 @@ TriggerDeactivation(w) ==
     /\ admitted[w] /\ active[w] /\ ~evicted[w] /\ ~finished[w] /\ ~dt[w]
     /\ StrictWrite(w)
     /\ dt' = [dt EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
+    /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, evicted,
                    finished, deleting, gone, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1264,10 +1287,10 @@ DeleteWorkload(w) ==
 \*       reconcileEvicted first.
 StartJob(w) ==
     LET c == JobCopy(w) IN
-    /\ suspended[w] /\ ~jobDone[w] /\ ~finished[w]
+    /\ suspended[JobOf(w)] /\ ~jobDone[JobOf(w)] /\ ~finished[w]
     /\ c.admitted /\ ~c.evicted /\ ~c.deleting /\ ~c.finished
-    /\ suspended' = [suspended EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, running, jobDone, codeVars, stale>>
+    /\ suspended' = [suspended EXCEPT ![JobOf(w)] = FALSE]
+    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale>>
 
 \* The Job cannot start because of a permanent error. The job reconciler
 \* sets Finished. The event handler then removes w from the cache and
@@ -1284,7 +1307,8 @@ FailToStart(w) ==
     /\ MarkWrite(w)
 
 \* The job reconciler stops the Job of a copy that is evicted, not
-\* admitted, or deleted.
+\* admitted, or deleted. It does not stop the elastic Job for a slot that
+\* is not admitted: the scheduling gate holds the new Pods.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileNotAdmittedJob
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileDeletedWorkload
@@ -1292,11 +1316,11 @@ FailToStart(w) ==
 \* @code: pkg/controller/jobs/job.Job.Stop
 StopJob(w) ==
     LET c == JobCopy(w) IN
-    /\ ~suspended[w] /\ ~jobDone[w]
+    /\ ~suspended[JobOf(w)] /\ ~jobDone[JobOf(w)]
     /\ ~c.finished
-    /\ c.evicted \/ ~c.admitted \/ c.deleting
-    /\ suspended' = [suspended EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<wlVars, running, jobDone, codeVars, stale>>
+    /\ c.evicted \/ (~IsSlice(w) /\ ~c.admitted) \/ c.deleting
+    /\ suspended' = [suspended EXCEPT ![JobOf(w)] = TRUE]
+    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale>>
 
 \* The job reconciler releases the quota of an evicted Workload when it
 \* sees the Job as stopped. For a deleted Workload, the job reconciler
@@ -1308,12 +1332,12 @@ StopJob(w) ==
 \* Note: the guard is JobInactive. clearAdmissionAfterEviction calls
 \*       PatchAdmissionStatus (strict).
 ReleaseAfterEviction(w) ==
-    /\ evicted[w] /\ reserved[w] /\ ~finished[w] /\ ~jobDone[w]
+    /\ evicted[w] /\ reserved[w] /\ ~finished[w] /\ ~jobDone[JobOf(w)]
     /\ ~deleting[w]
     /\ JobInactive(w)
     /\ StrictWrite(w)
     /\ Contract!ClearReservation(w)
-    /\ UNCHANGED <<count, active, evicted, finished, deleting, gone, dt,
+    /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, gone, dt,
                    jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1331,7 +1355,7 @@ ReleaseDeleted(w) ==
     /\ StrictWrite(w)
     /\ Contract!ClearReservation(w)
     /\ gone' = [gone EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<count, active, evicted, finished, deleting, dt, jobVars,
+    /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, dt, jobVars,
                    schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1406,7 +1430,7 @@ PodStart(w) ==
     /\ running[w] < count[w]
     /\ running'      = [running      EXCEPT ![w] = @ + 1]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] + 1)]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, terminating, schedVars, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, terminating, schedVars, seen, stale, cqVars>>
 
 \* The Job controller deletes a Pod of a suspended Job. The Pod is not
 \* active when its deletion starts. With TerminatingPods, the Pod
@@ -1419,7 +1443,7 @@ PodStop(w) ==
     /\ terminating'  = [terminating  EXCEPT ![w] =
                           IF TerminatingPods THEN @ + 1 ELSE @]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] - 1)]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, schedVars, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, schedVars, seen, stale, cqVars>>
 
 \* A terminating Pod is gone. In TLC runs with TerminatingPods, the count
 \* has no upper bound: a Job can run and stop again while old Pods
@@ -1428,7 +1452,7 @@ PodStop(w) ==
 PodGone(w) ==
     /\ terminating[w] > 0
     /\ terminating' = [terminating EXCEPT ![w] = @ - 1]
-    /\ UNCHANGED <<wlVars, suspended, running, jobDone, statusActive,
+    /\ UNCHANGED <<wlVars, suspended, parallelism, running, jobDone, statusActive,
                    schedVars, seen, stale, cqVars>>
 
 \* The Job controller writes status.active from the Pods.
@@ -1438,7 +1462,7 @@ SyncJobStatus(w) ==
     /\ JobStatusLag
     /\ statusActive[w] # running[w]
     /\ statusActive' = [statusActive EXCEPT ![w] = running[w]]
-    /\ UNCHANGED <<wlVars, suspended, running, jobDone, terminating,
+    /\ UNCHANGED <<wlVars, suspended, parallelism, running, jobDone, terminating,
                    schedVars, seen, stale, cqVars>>
 
 \* The Pods of the Job complete. The Job controller writes the terminal
@@ -1454,13 +1478,13 @@ JobComplete(w) ==
     /\ jobDone'      = [jobDone      EXCEPT ![w] = TRUE]
     /\ running'      = [running      EXCEPT ![w] = 0]
     /\ statusActive' = [statusActive EXCEPT ![w] = 0]
-    /\ UNCHANGED <<wlVars, suspended, terminating, schedVars, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, terminating, schedVars, seen, stale, cqVars>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
 
 \* All Workloads are finished or gone. See Lifecycle!Terminate.
-Done == \A w \in Workloads : finished[w] \/ gone[w]
+Done == \A w \in Workloads : finished[w] \/ gone[w] \/ ~created[w]
 
 \* @env: model: all Workloads are finished or gone, and TLC needs a step
 \*       that stutters (see Lifecycle!Terminate).
@@ -1563,12 +1587,14 @@ ContractJobCompletionFreesQuota == Contract!JobCompletionFreesQuota
 ContractDeactivationFreesQuota  == Contract!DeactivationFreesQuota
 ContractDeletionFreesQuota      == Contract!DeletionFreesQuota
 ContractProgress                == Contract!Progress
+ContractSliceChainSound         == Contract!SliceChainSound
+ContractSafeRetirement          == Contract!SafeRetirement
 
 -----------------------------------------------------------------------------
 (* Invariants of the controllers                                           *)
 
 TypeOK ==
-    /\ count        \in [Workloads -> 1..MaxCount]
+    /\ Contract!SlotVarsTypeOK
     /\ active       \in [Workloads -> BOOLEAN]
     /\ reserved     \in [Workloads -> BOOLEAN]
     /\ admission    \in [Workloads -> 0..MaxCount]
@@ -1578,11 +1604,11 @@ TypeOK ==
     /\ deleting     \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
     /\ gone         \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
     /\ dt           \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
-    /\ suspended    \in [Workloads -> BOOLEAN]
-    /\ running      \in [Workloads -> 0..MaxCount]
-    /\ jobDone      \in [Workloads -> BOOLEAN]
-    /\ statusActive \in [Workloads -> 0..MaxCount]
-    /\ terminating  \in [Workloads -> Nat]
+    /\ suspended    \in [Jobs -> BOOLEAN]
+    /\ running      \in [Jobs -> 0..MaxCount]
+    /\ jobDone      \in [Jobs -> BOOLEAN]
+    /\ statusActive \in [Jobs -> 0..MaxCount]
+    /\ terminating  \in [Jobs -> Nat]
     /\ queue        \in [Workloads -> QueueStates]
     /\ cache        \in [Workloads -> CacheStates]
     /\ inflight     \in [Workloads -> BOOLEAN]
@@ -1766,6 +1792,10 @@ LocalInv(r) == ObjInv(r) /\ CopyLemmas(r) /\ CacheLemma(r)
 
 \* The lemmas about all Workloads and about the ClusterQueue.
 IndInvGlobal ==
+    \* The inductive check of this spec has no elastic Job (ElasticJob has
+    \* its own). Then the new variables of the slots have one value.
+    /\ \A w \in Workloads :
+           created[w] /\ replFor[w] = NoSlice /\ parallelism[w] = count[w]
     /\ SnapshotQuotaSafety
     /\ Contract!QuotaSafety
     /\ QueueHoldsAdmissible

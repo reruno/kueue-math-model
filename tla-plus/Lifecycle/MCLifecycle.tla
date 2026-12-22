@@ -13,11 +13,18 @@
 EXTENDS Lifecycle
 
 -----------------------------------------------------------------------------
+(* Bounds *)
+
+\* No elastic Job. A .cfg file has no tuples, so the configurations set the
+\* constant ElasticSlices with an override: ElasticSlices <- NoElasticSlices.
+NoElasticSlices == <<>>
+
+-----------------------------------------------------------------------------
 (* Broken variants *)
 
 \* The scheduler skips the quota check.
 \* MCLifecycle.broken-quota.cfg: QuotaSafety must fail.
-FitsIgnoreQuota(w) == TRUE
+FitsIgnoreQuota(w, n) == TRUE
 
 \* The job reconciler releases the quota while Pods still run.
 \* MCLifecycle.broken-release-before-drain.cfg: CapacitySafety must fail,
@@ -67,7 +74,7 @@ JobNotDoneIgnored(w) == TRUE
 
 \* A Workload waits because the free quota is too small.
 NoWorkloadWaitsForQuota ==
-    ~\E w \in Workloads : Pending(w) /\ Schedulable(w) /\ ~Fits(w)
+    ~\E w \in Workloads : Pending(w) /\ Schedulable(w) /\ ~Fits(w, count[w])
 
 \* An evicted Workload keeps its quota while its Pods still run.
 NoDrainAfterEviction ==
@@ -100,7 +107,9 @@ NoDrainAfterDeletion ==
 -----------------------------------------------------------------------------
 (* Inductive check *)
 
-\* All states that satisfy TypeOK and IndInv. TLC enumerates TypeOK first.
-IndInit == TypeOK /\ IndInv
+\* All states that satisfy IndInv. TLC enumerates TypeOK first. IndBody
+\* leaves out the second check of TypeOK for each state, which makes the
+\* inductive check faster.
+IndInit == TypeOK /\ IndBody
 
 =============================================================================

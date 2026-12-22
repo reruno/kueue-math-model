@@ -18,6 +18,13 @@
 EXTENDS Controllers, TLC
 
 -----------------------------------------------------------------------------
+(* Bounds *)
+
+\* No elastic Job. A .cfg file has no tuples, so the configurations set the
+\* constant ElasticSlices with an override: ElasticSlices <- NoElasticSlices.
+NoElasticSlices == <<>>
+
+-----------------------------------------------------------------------------
 (* Contract overrides *)
 
 \* Open finding 1 off: the cache keeps an inactive Workload with a
@@ -51,7 +58,7 @@ PatchAppliesIfActive(w) == active[w]
 \* Open finding 8 off: the job reconciler removes the finalizer of a
 \* deleted Workload only when the Job is stopped (status.active = 0), as
 \* reconcileEvicted does.
-FinalizerRemovableIfDrained(w) == JobInactive(w) \/ jobDone[w]
+FinalizerRemovableIfDrained(w) == JobInactive(w) \/ jobDone[JobOf(w)]
 
 \* Open finding 9 off: the cache accepts an assumed Workload only into an
 \* active ClusterQueue.
@@ -240,6 +247,9 @@ AssignLocal(f) ==
     /\ deleting     = [w \in Workloads |-> f[w].deleting]
     /\ gone         = [w \in Workloads |-> f[w].gone]
     /\ dt           = [w \in Workloads |-> f[w].dt]
+    /\ created      = [w \in Workloads |-> TRUE]
+    /\ replFor      = [w \in Workloads |-> NoSlice]
+    /\ parallelism  = [w \in Workloads |-> f[w].count]
     /\ suspended    = [w \in Workloads |-> f[w].suspended]
     /\ running      = [w \in Workloads |-> f[w].running]
     /\ jobDone      = [w \in Workloads |-> f[w].jobDone]
