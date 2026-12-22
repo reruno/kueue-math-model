@@ -1242,17 +1242,16 @@ TriggerDeactivation(w) ==
     /\ MarkWrite(w)
 
 \* The Workload reconciler sees DeactivationTarget and sets
-\* spec.active=false. The effect is the same as in Lifecycle!Deactivate.
-\* The write is a strict merge patch.
+\* spec.active=false: Lifecycle!Deactivate. The write is a strict merge
+\* patch.
 \* @code: pkg/controller/core.WorkloadReconciler.reconcileActive
 \* Note: reconcileActive examines IsStatusConditionTrue of
 \*       DeactivationTarget, then calls clientutil.Patch (strict).
 DeactivateByTarget(w) ==
-    /\ active[w] /\ dt[w] /\ ~finished[w]
+    /\ dt[w] /\ ~finished[w]
+    /\ Contract!Deactivate(w)
     /\ StrictWrite(w)
-    /\ active' = [active EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<count, reserved, admission, admitted, evicted, finished,
-                   deleting, gone, dt, jobVars, schedVars, seen, cqVars>>
+    /\ UNCHANGED codeVars
     /\ MarkWrite(w)
 
 \* A user deletes the Workload. The finalizer keeps the object, so the API
