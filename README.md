@@ -57,8 +57,9 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 
 | Target | Action |
 |---|---|
-| `make check` | Run the checks for each change: all checks except the long configurations (about 40 minutes). |
-| `make check-full` | Run all checks, also the long configurations (about 2 hours 15 minutes). Run it before each push. |
+| `make check-quick` | Run the quick checks for a review (about 6 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
+| `make check` | Run the checks for each change: all checks except the long configurations (about 25 minutes). |
+| `make check-full` | Run all checks, also the long configurations (about 2 hours). Run it before each push. |
 | `make tla` | Run all TLA+ checks. |
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
 | `make tla-broken` | Run each broken, witness and finding configuration. TLC must find a violation of the property in its first line. |
@@ -66,13 +67,27 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 | `make tools` | Download the pinned tools only. |
 | `make clean` | Delete the TLC output. |
 
-Two `Makefile` variables control the resources of TLC:
+The checks run up to `JOBS` configurations at the same time
+(`hack/tlc.sh`). These `Makefile` variables control the resources:
 
-- `TLC_HEAP`: the Java heap (default `3g`).
-- `TLC_WORKERS`: the TLC threads (default `16`).
+- `TLC_MEM`: the memory limit of all runs together, with no swap (default
+  `7G`). The pool starts a run only if all heaps fit in this limit. If
+  the memory is not sufficient, a run fails, and the machine stays safe.
+- `JOBS`: the maximum number of runs at the same time (default `6`).
+- `LIVE_HEAP`: the Java heap of a run that checks liveness properties
+  (default `2800m`). A smaller heap makes the liveness check slower.
+- `JOB_HEAP`: the Java heap of the other runs (default `1g`). A
+  `\* heap:` line in a configuration replaces `LIVE_HEAP` and `JOB_HEAP`.
+- `JOB_WORKERS`: the TLC threads of each run (default `6`).
+- `SIM_SECONDS`: the time of each simulation in `make check-quick`
+  (default `120`).
 
-For example, `make check TLC_HEAP=6g TLC_WORKERS=8`. A lock file
-(`states.lock`) lets only one TLC run at a time.
+On a machine with less memory, use a smaller `TLC_MEM`, for example
+`make check TLC_MEM=5G`. With a larger `TLC_MEM`, more liveness runs go at
+the same time, and `make check-full` is faster. `make tlc` runs one
+configuration with `TLC_HEAP` (default `3g`) and `TLC_WORKERS` (default
+`16`). A lock file (`states.lock`) lets only one `make tlc` or one pool
+run at a time.
 
 There are five kinds of configuration:
 
@@ -105,16 +120,20 @@ only in the progress configurations. In `Spec` and `FairSpec`, a user can
 always deactivate or reactivate a Workload, so every state has a
 successor. The liveness properties check that nothing waits for good.
 
-Results at the current commit (2026-12-22), with 16 workers, a 3 GB heap
-and `-lncheck final`. `make check-full` runs 75 configurations. A
+Results at the current commit (2026-12-22), on a machine with 24 threads
+and the default variables. `make check-full` runs 75 configurations. A
 correct configuration with a `\* long:` line is a long configuration, and
 `make check` skips it. There are 6 long configurations:
-`MCControllers.three.cfg` (about 27 minutes) and the liveness
-configurations of `WorkloadDeletion` and `WaitForPodsReady` (8 to 19
+`MCControllers.three.cfg` (about 33 minutes) and the liveness
+configurations of `WorkloadDeletion` and `WaitForPodsReady` (11 to 28
 minutes each, almost all of it the liveness check). Of the other runs,
 `MCControllers.cfg` and `MCControllers.checks.cfg` take the most time
-(about 8.5 minutes each). `docs/informer-copy.md` has the numbers before
-and after the informer copy.
+(about 14 minutes each). The liveness check is the limit: it needs a
+large heap, so only 2 liveness runs fit in `TLC_MEM` at the same time.
+`make check-quick` took 5 min 37 s on an idle machine, and 11 min 42 s
+when other programs used the CPU. `make check` took 23 min 22 s.
+`docs/informer-copy.md` has the numbers before and after the informer
+copy.
 
 `Lifecycle`:
 
@@ -237,6 +256,7 @@ docs/conformance.md             The plan to keep the model in sync with the Kueu
 .github/ISSUE_TEMPLATE/         Report templates: errata.md and finding.md.
 errata/, findings/              Gitignored: local drafts of reports.
 Makefile                        make check, pinned tool version.
+hack/tlc.sh                     Runs the TLC configurations in parallel.
 ```
 
 A spec folder can use a shared module from `tla-plus/` with `EXTENDS`, and

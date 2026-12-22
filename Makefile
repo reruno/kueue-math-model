@@ -15,12 +15,11 @@ TLA_SPECS := $(notdir $(patsubst %/,%,$(wildcard tla-plus/*/)))
 empty :=
 space := $(empty) $(empty)
 TLA_LIBRARY := $(subst $(space),:,$(CURDIR)/tla-plus $(addprefix $(CURDIR)/tla-plus/,$(TLA_SPECS)))
-# TLC_HEAP limits the Java heap, so that TLC fits on a small machine.
+# "make tlc" runs one configuration. TLC_HEAP limits the Java heap, and
 # TLC_WORKERS sets the threads. More threads do not use more heap. flock
-# lets only one TLC run at a time, because all runs share the states
-# folder and the memory. "-lncheck final" checks the liveness properties
-# one time, after the state search: by default, TLC checks them again
-# and again during the search, and that takes most of the time.
+# lets only one TLC run or pool at a time. "-lncheck final" checks the
+# liveness properties one time, after the state search: by default, TLC
+# checks them again and again during the search.
 TLC_HEAP    ?= 3g
 TLC_WORKERS ?= 16
 TLC := flock $(CURDIR)/states.lock java -Xmx$(TLC_HEAP) -XX:+UseParallelGC \
@@ -28,16 +27,52 @@ TLC := flock $(CURDIR)/states.lock java -Xmx$(TLC_HEAP) -XX:+UseParallelGC \
 	tlc2.TLC -workers $(TLC_WORKERS) -lncheck final -cleanup \
 	-metadir $(CURDIR)/states
 
-.PHONY: check check-full findings tla tla-correct tla-broken tlc tools clean
+# The checks run up to JOBS configurations at a time (hack/tlc.sh). Most
+# of the time of a run is the liveness check, and TLC does it on one
+# thread, so parallel runs use the CPU better. A run that checks liveness
+# properties has a heap of LIVE_HEAP, the other runs JOB_HEAP (a
+# "\* heap:" line in a configuration replaces both). Each run has
+# JOB_WORKERS threads. The pool starts a run only if all heaps fit in
+# TLC_MEM, and all runs together have a memory limit of TLC_MEM and no
+# swap, if systemd-run is available. If the memory is not sufficient, a
+# run stops and fails; the machine stays safe. With a larger TLC_MEM, more
+# liveness runs go at the same time. SIM_SECONDS is the time of a
+# simulation in "make check-quick".
+JOBS        ?= 6
+JOB_HEAP    ?= 1g
+LIVE_HEAP   ?= 2800m
+JOB_WORKERS ?= 6
+TLC_MEM     ?= 7G
+SIM_SECONDS ?= 120
+TLC_CFGS    := $(wildcard $(addprefix tla-plus/,$(addsuffix /MC*.cfg,$(TLA_SPECS))))
+TLC_EXPECT  := $(filter %.broken-% %.witness-% %.finding-%,$(TLC_CFGS))
+TLC_CORRECT := $(filter-out $(TLC_EXPECT),$(TLC_CFGS))
+TLC_POOL = flock $(CURDIR)/states.lock \
+	$(if $(shell command -v systemd-run),systemd-run --user --scope -q -p MemoryMax=$(TLC_MEM) -p MemorySwapMax=0 --) \
+	env TLA_JAR=$(TLA_JAR) TLA_LIBRARY=$(TLA_LIBRARY) STATES=$(CURDIR)/states \
+	JOBS=$(JOBS) JOB_HEAP=$(JOB_HEAP) LIVE_HEAP=$(LIVE_HEAP) JOB_WORKERS=$(JOB_WORKERS) \
+	TLC_MEM=$(TLC_MEM) SIM_SECONDS=$(SIM_SECONDS) \
+	hack/tlc.sh pool
 
-# Run the checks for each change. The lint runs first, because it takes a
-# second. Each lint problem fails. "make check" skips the long
-# configurations: a correct configuration with a "\* long:" line.
+.PHONY: check check-quick check-full findings tla tla-correct tla-broken tlc tools clean
+
+# The checks. The lint runs first, because it takes a second. Each lint
+# problem fails. The modes of hack/tlc.sh:
+# - check-quick (about 6 minutes): the review loop. The state search of
+#   each configuration without the liveness properties, all broken,
+#   witness and finding configurations, and a simulation of the long
+#   safety configurations.
+# - check (about 25 minutes): each change. All configurations, but not the
+#   long ones (a "\* long:" line).
+# - check-full (about 2 hours): before each push. All configurations.
+check-quick: LINT_FLAGS := -strict
+check-quick: lint findings $(TLA_JAR)
+	@$(TLC_POOL) quick $(TLC_CFGS)
+
 check: LINT_FLAGS := -strict
-check: SKIP_LONG := 1
-check: lint findings tla
+check: lint findings $(TLA_JAR)
+	@$(TLC_POOL) check $(TLC_CFGS)
 
-# Run all checks, also the long configurations. Run it before each push.
 check-full: LINT_FLAGS := -strict
 check-full: lint findings tla
 
@@ -46,20 +81,12 @@ findings:
 	@hack/check-findings.sh
 
 # Run all TLA+ checks.
-tla: tla-correct tla-broken
+tla: $(TLA_JAR)
+	@$(TLC_POOL) full $(TLC_CFGS)
 
-# Each correct configuration must pass. Configurations named .broken-*,
-# .witness-* or .finding-* are not correct configurations.
+# Each correct configuration must pass.
 tla-correct: $(TLA_JAR)
-	@set -e; for s in $(TLA_SPECS); do \
-	  for cfg in tla-plus/$$s/MC$$s*.cfg; do \
-	    case $$cfg in *.broken-*|*.witness-*|*.finding-*) continue;; esac; \
-	    if [ -n "$(SKIP_LONG)" ] && grep -q '^\\\* long:' $$cfg; then echo "== $$cfg (long: skipped, run make check-full)"; continue; fi; \
-	    echo "== $$cfg (expect: no error)"; \
-	    out=$$(cd tla-plus/$$s && $(TLC) -config $$(basename $$cfg) MC$$s.tla 2>&1) || { echo "$$out"; echo "FAIL: $$cfg"; exit 1; }; \
-	    echo "$$out" | grep -E '^Model checking completed|distinct states found, 0 states left|^Finished in' | tail -3; \
-	  done; \
-	done
+	@$(TLC_POOL) full $(TLC_CORRECT)
 
 # Each broken, witness and finding configuration must make TLC report a
 # violation: exit code 12 (invariant or action property) or 13 (temporal
@@ -76,19 +103,7 @@ tla-correct: $(TLA_JAR)
 # contract as "Contract!Prop", and a failure of ContractSpec as a location
 # in the module Lifecycle.
 tla-broken: $(TLA_JAR)
-	@for s in $(TLA_SPECS); do \
-	  for cfg in tla-plus/$$s/MC$$s.broken-*.cfg tla-plus/$$s/MC$$s.witness-*.cfg tla-plus/$$s/MC$$s.finding-*.cfg; do \
-	    [ -e $$cfg ] || continue; \
-	    echo "== $$cfg (expect: violation)"; \
-	    out=$$(cd tla-plus/$$s && $(TLC) -noGenerateSpecTE -config $$(basename $$cfg) MC$$s.tla 2>&1); rc=$$?; \
-	    if [ $$rc -ne 12 ] && [ $$rc -ne 13 ]; then echo "$$out"; echo "FAIL: $$cfg: exit code $$rc, want 12 or 13"; exit 1; fi; \
-	    want=$$(sed -n 's/^\\\* expect: *//p' $$cfg | head -1); \
-	    err=$$(echo "$$out" | grep -m1 -E '^Error: (Invariant|Action property|Temporal propert)'); \
-	    got=$$(echo "$$err" | sed -E -e 's/^Error: (Invariant|Action property|Temporal property) (.*) (is|was) violated[.]$$/\2/' -e 's/!//' -e 's/^line .* of module Lifecycle$$/ContractSpec/'); \
-	    echo "$$err"; \
-	    if [ -z "$$want" ] || [ "$$got" != "$$want" ]; then echo "FAIL: $$cfg: violated '$$got', want '$$want'"; exit 1; fi; \
-	  done; \
-	done
+	@$(TLC_POOL) full $(TLC_EXPECT)
 
 # Run one configuration and show the full TLC output, for example
 # make tlc CFG=tla-plus/Lifecycle/MCLifecycle.cfg
