@@ -275,8 +275,9 @@ PickLocal(S, f) ==
 IndInit == PickLocal(Workloads, [x \in {} |-> 0])
 
 \* The Workloads are symmetric: each one has its own Job, and no step
-\* depends on the name of a Workload. Only the inductive checks use this
-\* symmetry (no liveness there).
+\* depends on the name of a Workload. Only the configurations that check
+\* no liveness property use this symmetry: the inductive checks and the
+\* safety configurations.
 Symmetry == Permutations(Workloads)
 
 =============================================================================
