@@ -449,7 +449,8 @@ Synced(w) == ~stale[w]
 MarkWrite(w) ==
     /\ stale' = [stale EXCEPT ![w] = @ \/ Obj(w)' # Obj(w)]
 
-\* The status of w in a copy c, as workload.Status computes it.
+\* The status of w in a copy c, as workload.Status computes it. The lemmas
+\* also use CopyPending and CopyCharged on a record like Local(w).
 CopyPending(c)    == ~c.reserved /\ ~c.finished
 CopyCharged(c)    == c.reserved /\ ~c.finished
 CopyAdmissible(c) == c.active /\ CopyPending(c) /\ ~c.deleting /\ ~c.gone
@@ -524,8 +525,7 @@ CacheOnPending(w) == "none"
 \*       addOrUpdateWorkloadWithoutLock returns ErrCqNotFound for a
 \*       ClusterQueue that the cache removed.
 CacheAfterEvent(w) ==
-    IF gone[w] \/ cqMem = "none" THEN "none"
-    ELSE IF DropFromCache(w) THEN "none"
+    IF gone[w] \/ cqMem = "none" \/ DropFromCache(w) THEN "none"
     ELSE IF reserved[w] THEN "synced"
     ELSE IF CopyCharged(seen[w]) THEN CacheOnPending(w)
     ELSE cache[w]
@@ -1690,8 +1690,8 @@ StoppingLemma(r) == r.suspended /\ r.running > 0 => r.evicted \/ r.deleting
 
 \* The other lemmas about one Workload. r is a record like Local(w).
 LocalLemmas(r) ==
-    LET charged    == r.reserved /\ ~r.finished
-        pending    == ~r.reserved /\ ~r.finished
+    LET charged == CopyCharged(r)
+        pending == CopyPending(r)
     IN
     \* The contract lemmas (Lifecycle!IndInv, for one Workload). The lemma
     \* "jobDone => running = 0" of Lifecycle follows from the two lemmas
@@ -1729,8 +1729,7 @@ LocalLemmas(r) ==
 \* After it come at most one strict write (it needs ~stale) and any number
 \* of user writes and loose writes.
 CopyLemmas(r) ==
-    LET pending    == ~r.reserved /\ ~r.finished
-        admissible == r.active /\ pending /\ ~r.deleting
+    LET admissible == r.active /\ CopyPending(r) /\ ~r.deleting
     IN
     /\ ~r.stale => r.seen = RecObj(r)
     /\ r.seen.gone => r.gone
