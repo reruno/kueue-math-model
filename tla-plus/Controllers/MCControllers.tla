@@ -209,7 +209,7 @@ StartNotStale(r) == ~r.stale
 \* FALSE (a lemma of LocalLemmas), so the type uses only 0 then. In the
 \* same way, the variables of an extension that is off are only FALSE.
 ObjType ==
-    [count: 1..MaxCount, active: BOOLEAN, reserved: BOOLEAN,
+    [count: 1..MaxCount, created: {TRUE}, active: BOOLEAN, reserved: BOOLEAN,
      admission: 0..MaxCount, admitted: BOOLEAN, evicted: BOOLEAN,
      finished: BOOLEAN,
      deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
@@ -223,15 +223,32 @@ ObjType ==
      copyDT: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
      preemptExpected: BOOLEAN]
 
+\* The fields of a copy without count, admission and created. Without an
+\* elastic Job, these three have one value for each record (CopyLemmas),
+\* so TLC does not enumerate them.
+CopyStatusType ==
+    [active: BOOLEAN, reserved: BOOLEAN, admitted: BOOLEAN, evicted: BOOLEAN,
+     finished: BOOLEAN,
+     deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
+     gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
+     dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+
+\* The copy c with the count, the admission and created of the record o.
+WithObjFields(c, o) ==
+    [active |-> c.active, reserved |-> c.reserved, admitted |-> c.admitted,
+     evicted |-> c.evicted, finished |-> c.finished, deleting |-> c.deleting,
+     gone |-> c.gone, dt |-> c.dt, count |-> o.count,
+     admission |-> IF c.reserved THEN o.count ELSE 0, created |-> TRUE]
+
 \* The records of one Workload that satisfy the lemmas. TLC filters the
 \* records without the informer copy first (ObjInv), then adds each copy
 \* and filters again. A copy that is not stale is the object (a lemma of
 \* CopyLemmas). This is much smaller than all typed states of all
 \* Workloads. TLC computes this set once, at the start of each run.
 LocalStates ==
-    {r \in {o @@ [seen |-> c, stale |-> s] :
+    {r \in {o @@ [seen |-> WithObjFields(c, o), stale |-> s] :
                o \in {x \in ObjType : ObjInv(x)},
-               c \in CopyType,
+               c \in CopyStatusType,
                s \in BOOLEAN} :
         CopyLemmas(r) /\ CacheLemma(r) /\ StartFilter(r)}
 
@@ -259,6 +276,7 @@ AssignLocal(f) ==
     /\ cache        = [w \in Workloads |-> f[w].cache]
     /\ inflight     = [w \in Workloads |-> f[w].inflight]
     /\ copyDT       = [w \in Workloads |-> f[w].copyDT]
+    /\ copyCount    = [w \in Workloads |-> f[w].count]
     /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
     /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]

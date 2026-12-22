@@ -187,9 +187,6 @@
 \* step for it on purpose. The drift tool does not report these writers.
 \* @not-modeled: pkg/controller/core.WorkloadPriorityClassReconciler.Reconcile:
 \*       the model has no priorities.
-\* @not-modeled: pkg/controller/core.WorkloadReconciler.handleCreate: the
-\*       model starts with each Workload in the queue (Init). It has no step
-\*       for the creation of a Workload.
 \* @not-modeled: pkg/controller/core.deviceClassHandler.reconcileWorkloads:
 \*       the model has no DRA.
 \* @not-modeled: pkg/controller/core.resourceUpdatesHandler.queueReconcileForPending:
@@ -278,7 +275,8 @@ CopyType ==
      finished: BOOLEAN,
      deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
-     dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+     dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
+     count: 0..MaxCount, admission: 0..MaxCount, created: BOOLEAN]
 
 VARIABLES
     \* The Workload object in the API server (see Lifecycle).
@@ -350,6 +348,11 @@ VARIABLES
     copyDT,        \* copyDT[w]: DeactivationTarget in the copy of w that the
                    \* scheduler popped (Pop). FALSE if the scheduler holds
                    \* no copy of w (queue[w] # "nom" and ~inflight[w]).
+    copyCount,     \* copyCount[w]: the count in the copy of w that the
+                   \* scheduler popped last (Pop). The admission patch and
+                   \* the assumed cache entry use it. It stays after the
+                   \* patch, because the assumed entry stays until the
+                   \* event handler replaces it.
     \* The store preemptionExpectations of the preemptor:
     \* @writes: call pkg/util/expectations.Store.ExpectUIDs
     \* @writes: call pkg/util/expectations.Store.ObservedUID
@@ -388,7 +391,7 @@ wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt, created, replFor>>
 jobVars   == <<suspended, running, jobDone, statusActive, terminating,
               parallelism>>
-schedVars == <<queue, cache, inflight, copyDT, preemptExpected>>
+schedVars == <<queue, cache, inflight, copyDT, copyCount, preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, cqVars>>
 
@@ -431,13 +434,14 @@ Admissible(w) == active[w] /\ created[w] /\ Pending(w) /\ ~deleting[w]
 (* The informer copy (see docs/informer-copy.md)                           *)
 
 \* The Workload object of w in the API server, as a record of the fields
-\* that a copy holds. The count is not in it: it never changes. The
-\* admission is not in it: it is the count if reserved, else 0 (a lemma of
-\* IndInv).
+\* that a copy holds. For a Workload that is not a slot, count and created
+\* never change, and the admission is the count if reserved, else 0 (a
+\* lemma of IndInv).
 Obj(w) ==
     [active |-> active[w], reserved |-> reserved[w], admitted |-> admitted[w],
      evicted |-> evicted[w], finished |-> finished[w],
-     deleting |-> deleting[w], gone |-> gone[w], dt |-> dt[w]]
+     deleting |-> deleting[w], gone |-> gone[w], dt |-> dt[w],
+     count |-> count[w], admission |-> admission[w], created |-> created[w]]
 
 \* The informer delivered the current object of w to the event handler.
 \* Else a write to w is not handled yet: the event handler gets the update
@@ -483,16 +487,52 @@ UserWrite(w) == created[w] /\ ~gone[w]
 -----------------------------------------------------------------------------
 (* The scheduler cache and the queue                                       *)
 
-\* The quota that the scheduler cache charges for each Workload. The count
-\* never changes, so the cache charges the count of w.
-CacheCharge == [w \in Workloads |-> IF cache[w] = "none" THEN 0 ELSE count[w]]
+\* The usage of the cache entry of w (workload.Info.ResourceUsage). For a
+\* Workload that is not a slot, the count never changes, so it is the
+\* count. For a slot, the assumed entry has the count of the popped copy.
+\* An entry of the event handler has the admission of seen, capped at its
+\* count (totalRequestsFromAdmission).
+\* @code: pkg/workload.totalRequestsFromAdmission
+EntryCharge(w) ==
+    IF ~IsSlice(w) THEN count[w]
+    ELSE IF cache[w] = "assumed" THEN copyCount[w]
+    ELSE Min(seen[w].admission, seen[w].count)
+
+\* Another cache entry of the same elastic Job covers the entry of the
+\* slot w: it has a larger usage, or the same usage and a later creation.
+\* The cache leaves a covered slot out of cq.Workloads and does not charge
+\* it. When the covering entry goes, the cache charges the slot again.
+\* Model limit: two slots never have the same creation time (in Kueue,
+\* two slots with the same usage, created in the same second, both stay
+\* charged).
+\* @code: pkg/cache/scheduler.covers
+\* @code: pkg/cache/scheduler.clusterQueue.coveredByChargedSlice
+\* @code: pkg/cache/scheduler.clusterQueue.unchargeSlicesCoveredBy
+\* @code: pkg/cache/scheduler.clusterQueue.untrackChargedSlice
+Covered(w) ==
+    /\ IsSlice(w)
+    /\ \E v \in SlicesOf(JobOf(w)) \ {w} :
+           /\ cache[v] # "none"
+           /\ \/ EntryCharge(v) > EntryCharge(w)
+              \/ EntryCharge(v) = EntryCharge(w) /\ SliceIndex(v) > SliceIndex(w)
+
+\* The quota that the scheduler cache charges for each Workload.
+CacheCharge == [w \in Workloads |->
+                  IF cache[w] = "none" \/ Covered(w) THEN 0 ELSE EntryCharge(w)]
 
 \* The quota that the scheduler sees as used.
 CacheUsage == SumOver(CacheCharge, Workloads)
 
-\* The free quota in the cache covers the full count of w.
+\* The charge of the slot that w replaces, if the snapshot charges it.
+\* The flavor assigner then needs only the difference.
+\* @code: pkg/workloadslicing.ReplacedWorkloadSlice
+\* @code: pkg/scheduler/flavorassigner.Assignment.append
+ReplacedCredit(w) == IF replFor[w] = NoSlice THEN 0 ELSE CacheCharge[replFor[w]]
+
+\* The free quota in the cache covers the count of the copy of w, less the
+\* charge of the slot that w replaces.
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.AssignFlavors
-FitsSnapshot(w) == CacheUsage + count[w] <= Quota
+FitsSnapshot(w) == CacheUsage - ReplacedCredit(w) + seen[w].count <= Quota
 
 \* The event handler removes w from the cache.
 \* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
@@ -547,8 +587,11 @@ CacheAfterEvent(w) ==
 \* Note: handleFinishedOrInactiveWorkload and handleBackToPendingWorkload
 \*       both call QueueAssociatedInadmissibleWorkloadsAfter.
 \* An update from pending to pending or to reserved does not move them.
+\* The create event (seen[w] is not created) does not move them.
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
 RequeuesInadmissible(w) ==
-    gone[w] \/ finished[w] \/ ~active[w] \/ (CopyCharged(seen[w]) /\ Pending(w))
+    /\ seen[w].created
+    /\ gone[w] \/ finished[w] \/ ~active[w] \/ (CopyCharged(seen[w]) /\ Pending(w))
 
 \* The queue entry of w after the event handler handles the update from
 \* seen[w] to Obj(w). The queue does not push a Workload that the
@@ -749,7 +792,8 @@ CacheCopy(w) ==
     IF cache[w] = "assumed"
     THEN [seen[w] EXCEPT !.reserved = TRUE, !.admitted = ~AdmissionChecks,
                          !.evicted = FALSE, !.finished = FALSE,
-                         !.dt = copyDT[w]]
+                         !.dt = copyDT[w], !.count = copyCount[w],
+                         !.admission = copyCount[w], !.created = TRUE]
     ELSE seen[w]
 
 \* The DeactivationTarget value that the eviction write of the preemptor
@@ -843,7 +887,7 @@ JobCopy(w) == seen[w]
 
 -----------------------------------------------------------------------------
 (* Initial state: as in Lifecycle. The event handler handled the create    *)
-(* events, so every Workload is in the queue.                              *)
+(* events, so every created Workload is in the queue.                      *)
 
 Init ==
     /\ count        \in Contract!InitCounts
@@ -864,10 +908,11 @@ Init ==
     /\ statusActive = [j \in Jobs |-> 0]
     /\ terminating  = [j \in Jobs |-> 0]
     /\ parallelism  = [j \in Jobs |-> count[j]]
-    /\ queue        = [w \in Workloads |-> "heap"]
+    /\ queue        = [w \in Workloads |-> IF created[w] THEN "heap" ELSE "none"]
     /\ cache        = [w \in Workloads |-> "none"]
     /\ inflight     = [w \in Workloads |-> FALSE]
     /\ copyDT       = [w \in Workloads |-> FALSE]
+    /\ copyCount    = count
     /\ preemptExpected = [w \in Workloads |-> FALSE]
     /\ seen         = [w \in Workloads |-> Obj(w)]
     /\ stale        = [w \in Workloads |-> FALSE]
@@ -888,8 +933,9 @@ Init ==
 Pop(w) ==
     /\ NewHead(w)
     /\ FitsSnapshot(w)
-    /\ queue'  = [queue  EXCEPT ![w] = "nom"]
-    /\ copyDT' = [copyDT EXCEPT ![w] = seen[w].dt]
+    /\ queue'     = [queue     EXCEPT ![w] = "nom"]
+    /\ copyDT'    = [copyDT    EXCEPT ![w] = seen[w].dt]
+    /\ copyCount' = [copyCount EXCEPT ![w] = seen[w].count]
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, preemptExpected, seen, stale,
                    cqVars>>
 
@@ -906,7 +952,7 @@ Assume(w) ==
     /\ queue'    = [queue    EXCEPT ![w] = "out"]
     /\ cache'    = [cache    EXCEPT ![w] = "assumed"]
     /\ inflight' = [inflight EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<wlVars, jobVars, copyDT, preemptExpected, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, copyDT, copyCount, preemptExpected, seen, stale, cqVars>>
 
 \* The cache does not accept the popped w, because the ClusterQueue is
 \* gone from the cache (or, with the override, terminating). The admission
@@ -922,8 +968,8 @@ AssumeFails(w) ==
     /\ queue[w] = "nom" /\ ~CQAcceptsAssume
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterFail(w)]
     /\ copyDT' = [copyDT EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, preemptExpected, seen, stale,
-                   cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyCount, preemptExpected,
+                   seen, stale, cqVars>>
 
 \* The scheduler pops w, but the cache already charges w. The scheduler
 \* ends the checkout and does not requeue w.
@@ -931,7 +977,7 @@ AssumeFails(w) ==
 DropAccounted(w) ==
     /\ HeadOfActiveCQ(w) /\ cache[w] # "none"
     /\ queue' = [queue EXCEPT ![w] = "none"]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, preemptExpected, seen,
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, copyCount, preemptExpected, seen,
                    stale, cqVars>>
 
 \* The scheduler pops w, and w does not fit in the snapshot (NoFit). The
@@ -976,7 +1022,7 @@ RejectNoFit(w) ==
             /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
             /\ dt'        = [dt        EXCEPT ![w] = seen[w].dt]
             /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
-    /\ UNCHANGED <<jobVars, cache, inflight, copyDT, preemptExpected, seen, cqVars>>
+    /\ UNCHANGED <<jobVars, cache, inflight, copyDT, copyCount, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The status write of a quota reservation, from the copy that the
@@ -989,11 +1035,12 @@ RejectNoFit(w) ==
 \* HasAllRequiredChecks). The model does not track the check states (model
 \* limit 4): with AdmissionChecks, the checks of a pending copy are not all
 \* Ready, so the write sets Admitted to False or removes the condition.
+\* The admission has the count of the copy (copyCount).
 \* @code: pkg/scheduler.Scheduler.prepareWorkload
 \* @code: pkg/workload.SetQuotaReservation
 \* @code: pkg/workload/patching.admissionStatusPatch
 WriteReservation(w) ==
-    /\ Contract!SetReservation(w, count[w])
+    /\ Contract!SetReservation(w, copyCount[w])
     /\ finished'  = [finished  EXCEPT ![w] = FALSE]
     /\ dt'        = [dt        EXCEPT ![w] = copyDT[w]]
     /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
@@ -1013,6 +1060,7 @@ PatchCommits(w) ==
 EndPatch(w) ==
     /\ inflight' = [inflight EXCEPT ![w] = FALSE]
     /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
+    /\ UNCHANGED copyCount
 
 \* The scheduler gets an error from the patch. It removes the assumed
 \* entry, if no event replaced it, and gives w back to the queue
@@ -1100,25 +1148,26 @@ PatchCommitsWithError(w) ==
 \* @code: pkg/workload/patching.admissionStatusPatch
 \* Note: IssuePreemptions examines IsEvicted of the copy and Satisfied,
 \*       calls ExpectUIDs, then evicts wlCopy with WithEvictLooseOnApply.
-\*       findCandidates uses cq.Workloads of the snapshot.
+\*       findCandidates uses cq.Workloads of the snapshot, which has no
+\*       covered slot (Covered).
 \* Open finding 5: the late admission patch reserves the quota without a
 \* quota check. The correct configurations set EvictInFlight = FALSE.
 Preempt(w) ==
     LET c == CacheCopy(w) IN
-    /\ cache[w] # "none" /\ ~gone[w]
+    /\ cache[w] # "none" /\ ~Covered(w) /\ ~gone[w]
     /\ cache[w] = "assumed" => EvictInFlight
     /\ PreemptionObserved(w)
     /\ PreemptApplies(w)
     /\ c.reserved /\ ~c.evicted /\ ~c.finished
     /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
-    /\ admission' = [admission EXCEPT ![w] = count[w]]
+    /\ admission' = [admission EXCEPT ![w] = c.admission]
     /\ admitted'  = [admitted  EXCEPT ![w] = PreemptAdmitted(w)]
     /\ evicted'   = [evicted   EXCEPT ![w] = TRUE]
     /\ finished'  = [finished  EXCEPT ![w] = c.finished]
     /\ dt'        = [dt        EXCEPT ![w] = PreemptDT(w)]
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, deleting, gone, jobVars, queue, cache,
-                   inflight, copyDT, seen, cqVars>>
+                   inflight, copyDT, copyCount, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The preemptor selects w as a target again, and the cache copy of w is
@@ -1129,9 +1178,9 @@ Preempt(w) ==
 \* Note: IssuePreemptions calls ObservedUID if IsEvicted of the copy.
 ObservePreemption(w) ==
     /\ preemptExpected[w]
-    /\ cache[w] # "none" /\ CacheCopy(w).evicted
+    /\ cache[w] # "none" /\ ~Covered(w) /\ CacheCopy(w).evicted
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, queue, cache, inflight, copyDT, seen, stale,
+    /\ UNCHANGED <<wlVars, jobVars, queue, cache, inflight, copyDT, copyCount, seen, stale,
                    cqVars>>
 
 -----------------------------------------------------------------------------
@@ -1149,6 +1198,7 @@ ObservePreemption(w) ==
 \* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
 \* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
 \* @code: pkg/controller/core.WorkloadReconciler.handlePendingWorkload
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
 \* Note: the branches of handleUpdate:
 \*   - finished or inactive: queues.DeleteWorkload, cache.DeleteWorkload,
 \*     requeue of the inadmissible Workloads
@@ -1160,6 +1210,8 @@ ObservePreemption(w) ==
 \*   - pending to pending: the queue adds w if it is admissible
 \*     (handlePendingWorkload);
 \*   - other: cache.AddOrUpdateWorkload.
+\* For a new slot (seen[w] is not created), the event is the create event:
+\* handleCreate adds an admissible Workload to the queue.
 HandleEvent(w) ==
     /\ ~Synced(w)
     /\ seen'  = [seen  EXCEPT ![w] = Obj(w)]
@@ -1168,7 +1220,7 @@ HandleEvent(w) ==
     /\ queue' = QueueMove(w, QueueAfterEvent(w), RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
-    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, copyCount, cqVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors. They are the    *)
@@ -1415,7 +1467,7 @@ HandleCQDelete ==
     /\ cache' = [w \in Workloads |-> "none"]
     /\ queue' = [w \in Workloads |->
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
-    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, preemptExpected, seen, stale,
+    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, copyCount, preemptExpected, seen, stale,
                    cqObj>>
 
 -----------------------------------------------------------------------------
@@ -1613,6 +1665,7 @@ TypeOK ==
     /\ cache        \in [Workloads -> CacheStates]
     /\ inflight     \in [Workloads -> BOOLEAN]
     /\ copyDT       \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+    /\ copyCount    \in [Workloads -> 0..MaxCount]
     /\ preemptExpected \in [Workloads -> BOOLEAN]
     /\ seen         \in [Workloads -> CopyType]
     /\ stale        \in [Workloads -> BOOLEAN]
@@ -1676,7 +1729,8 @@ PodCapacitySafety == RunningPods + TerminatingPodsTotal <= Quota
 
 \* The facts about one Workload, as a record.
 Local(w) ==
-    [count |-> count[w], active |-> active[w], reserved |-> reserved[w],
+    [count |-> count[w], created |-> created[w], active |-> active[w],
+     reserved |-> reserved[w],
      admission |-> admission[w], admitted |-> admitted[w],
      evicted |-> evicted[w], finished |-> finished[w],
      deleting |-> deleting[w], gone |-> gone[w], dt |-> dt[w],
@@ -1691,7 +1745,8 @@ Local(w) ==
 RecObj(r) ==
     [active |-> r.active, reserved |-> r.reserved, admitted |-> r.admitted,
      evicted |-> r.evicted, finished |-> r.finished, deleting |-> r.deleting,
-     gone |-> r.gone, dt |-> r.dt]
+     gone |-> r.gone, dt |-> r.dt, count |-> r.count,
+     admission |-> r.admission, created |-> r.created]
 
 \* The lemma "the cache charges every Workload whose informer copy has a
 \* reservation" for one Workload. r is a record like Local(w). With the
@@ -1751,6 +1806,9 @@ CopyLemmas(r) ==
     LET admissible == r.active /\ CopyPending(r) /\ ~r.deleting
     IN
     /\ ~r.stale => r.seen = RecObj(r)
+    \* Without an elastic Job, count and created never change.
+    /\ r.seen.count = r.count /\ r.seen.created
+    /\ r.seen.admission = IF r.seen.reserved THEN r.count ELSE 0
     /\ r.seen.gone => r.gone
     /\ r.seen.deleting => r.deleting
     /\ r.seen.finished => /\ r.finished /\ r.cache = "none" /\ ~r.inflight
@@ -1795,7 +1853,8 @@ IndInvGlobal ==
     \* The inductive check of this spec has no elastic Job (ElasticJob has
     \* its own). Then the new variables of the slots have one value.
     /\ \A w \in Workloads :
-           created[w] /\ replFor[w] = NoSlice /\ parallelism[w] = count[w]
+           /\ created[w] /\ replFor[w] = NoSlice /\ parallelism[w] = count[w]
+           /\ copyCount[w] = count[w]
     /\ SnapshotQuotaSafety
     /\ Contract!QuotaSafety
     /\ QueueHoldsAdmissible
