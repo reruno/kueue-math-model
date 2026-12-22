@@ -156,8 +156,8 @@ CanRelease(w) == suspended[w] /\ running[w] = 0
 \* the Job is stopped (or done) and has no active Pods. Then the object is
 \* gone, and its quota is free.
 \* Known difference: Kueue does not wait for the Pods. It removes the
-\* finalizer right after stopJob (reconciler.go:701). The Controllers spec
-\* models it: open finding workload-deletion-before-drain.
+\* finalizer right after stopJob (JobReconciler.reconcileDeletedWorkload).
+\* The Controllers spec models it: open finding workload-deletion.
 CanRemove(w) == (suspended[w] \/ jobDone[w]) /\ running[w] = 0
 
 \* The Workload reconciler sets Admitted only for an active Workload.
@@ -463,8 +463,8 @@ TypeOK ==
 \* inactive Workload until the release after its eviction. For
 \* deactivation, that is a model requirement, not a confirmed upstream
 \* intent: the scheduler cache drops an inactive Workload at once, on
-\* purpose (cache.go:1009, "Finished or deactivated workloads should not
-\* keep ClusterQueues in-use"), and issue #7480 calls deactivation a
+\* purpose (Cache.addOrUpdateWorkloadWithoutLock: "Finished or deactivated
+\* workloads should not keep ClusterQueues in-use"), and issue #7480 calls deactivation a
 \* quota release. See the Controllers finding deactivation-frees-cache.
 QuotaSafety == Usage <= Quota
 
@@ -474,7 +474,7 @@ QuotaSafety == Usage <= Quota
 \* Origin: upstream intent for eviction and preemption: reconcileEvicted
 \* keeps the quota until the Job stops, and PR #15661 fixed a violation
 \* for elastic jobs. For deactivation: a model requirement, for the same
-\* reason as QuotaSafety (cache.go:1009, issue #7480). For deletion: a
+\* reason as QuotaSafety (addOrUpdateWorkloadWithoutLock, issue #7480). For deletion: a
 \* model requirement by analogy with eviction. No upstream text says that a
 \* deleted Workload keeps its quota until the Job stops.
 CapacitySafety == RunningPods <= Quota

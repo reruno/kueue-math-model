@@ -52,75 +52,62 @@
 (*      an inactive Workload from the cache before its Job stops.          *)
 (*      Override: DropFromCacheKeepReserved. Configuration:                *)
 (*      finding-deactivation-frees-cache.                                  *)
-(*   2. PatchApplies: an SSA of the scheduler from its copy also applies   *)
-(*      to a Workload that became inactive after the scheduler took it     *)
-(*      from the queue. The admission patch then reserves quota for an     *)
-(*      inactive Workload, and removes its Evicted condition.              *)
-(*      Override: PatchAppliesIfActive. Configuration:                     *)
+(*   2. PatchApplies: the admission patch from the copy of the scheduler   *)
+(*      also applies to a Workload that became inactive after the pop. It  *)
+(*      reserves quota for an inactive Workload. Override:                 *)
+(*      PatchAppliesIfActive. Configuration:                               *)
 (*      finding-patch-reserves-inactive.                                   *)
-(*   3. AmbiguousErrors: the scheduler removes the assumed Workload from   *)
-(*      the cache when the patch fails, also when the API server committed *)
-(*      the patch. Then the scheduler can overcommit. Later, a pop of the  *)
-(*      old pending copy that does not fit (RejectNoFit) removes the       *)
-(*      committed reservation without an eviction, also while the Job      *)
-(*      runs. Constant. Configurations: finding-ambiguous-patch-error,     *)
-(*      finding-ambiguous-patch-nofit.                                     *)
+(*   3. AmbiguousErrors: after a patch error, the scheduler removes the    *)
+(*      assumed Workload from the cache, also when the API server          *)
+(*      committed the patch. Then the scheduler can overcommit, and a      *)
+(*      later NoFit write (RejectNoFit) removes the committed              *)
+(*      reservation. Constant. Configurations:                             *)
+(*      finding-ambiguous-patch-error, finding-ambiguous-patch-nofit.      *)
 (*   4. JobStatusLag: the job reconciler reads status.active, which the    *)
 (*      Job controller updates later than the Pods. Constant.              *)
 (*      Configuration: finding-job-status-lag.                             *)
 (*   5. EvictInFlight: the preemptor evicts an assumed Workload from its   *)
-(*      cache copy. The eviction write also writes the reservation, and    *)
-(*      the late admission patch reserves the quota again without a quota  *)
-(*      check. Constant. Configuration: finding-evict-in-flight.           *)
+(*      cache copy, and the late admission patch reserves the quota again  *)
+(*      without a quota check. Constant. Configuration:                    *)
+(*      finding-evict-in-flight.                                           *)
 (*   6. DropFromCache, for a pending Workload: the event handler removes   *)
 (*      the assumed entry of a Workload that becomes inactive while its    *)
-(*      admission patch is in flight. If the user reactivates it before    *)
-(*      the patch commits, the cache does not charge the reservation.      *)
-(*      Override: DropFromCacheKeepAssumed, together with                  *)
-(*      RequeueOnPatchFailAlways (a fix that keeps the assumed entry must  *)
-(*      also requeue the inadmissible Workloads when the patch fails;      *)
-(*      broken-patch-fail-no-requeue shows why). Configuration:            *)
+(*      patch is in flight. After a reactivation, the patch commits a      *)
+(*      reservation that the cache does not charge. Override:              *)
+(*      DropFromCacheKeepAssumed, together with RequeueOnPatchFailAlways   *)
+(*      (see RequeueOnPatchFail). Configuration:                           *)
 (*      finding-reactivation-during-patch.                                 *)
 (*   7. TerminatingPods: status.active does not count terminating Pods,    *)
-(*      so Kueue releases the quota while Pods terminate. This breaks no   *)
-(*      contract rule (the contract does not count terminating Pods). It   *)
-(*      breaks the model requirement PodCapacitySafety. Constant.          *)
-(*      Configuration: finding-terminating-pods. The correct               *)
-(*      configurations MCControllers.terminating.cfg and                   *)
-(*      MCControllers.terminating-liveness.cfg check all other properties  *)
-(*      with TerminatingPods = TRUE.                                       *)
+(*      so Kueue releases the quota while Pods terminate. It breaks the    *)
+(*      model requirement PodCapacitySafety, not a contract rule.          *)
+(*      Constant. Configuration: finding-terminating-pods.                 *)
+(*      MCControllers.terminating*.cfg check the other properties with     *)
+(*      TerminatingPods = TRUE.                                            *)
 (*   8. FinalizerRemovable: the job reconciler removes the finalizer of a  *)
-(*      deleted Workload right after it suspends the Job. It does not wait *)
-(*      for the Pods. The delete event frees the quota in the cache while  *)
-(*      the Pods run. Override: FinalizerRemovableIfDrained.               *)
-(*      Configuration: finding-workload-deletion. Constant:                *)
-(*      WorkloadDeletion.                                                  *)
-(*   9. CQAcceptsAssume: the scheduler assumes a Workload in a             *)
-(*      ClusterQueue that became terminating after the pop. The            *)
-(*      ClusterQueue reconciler saw an empty cache and removed the         *)
-(*      finalizer, so the reservation commits into a deleted ClusterQueue. *)
-(*      Override: CQAcceptsAssumeIfActive. Configuration:                  *)
-(*      finding-cq-deletion. Constant: CQDeletion. It breaks the model     *)
-(*      rule NoReservationInDeletedCQ, not a contract rule.                *)
-(*  10. PreemptDT: the preemptor evicts a Workload from its older cache    *)
-(*      copy. The loose write removes the DeactivationTarget condition     *)
-(*      that the Workload reconciler wrote after the copy, so the Workload *)
-(*      is not deactivated. Override: PreemptKeepsDT. Configuration:       *)
-(*      finding-stale-preemption. Constant: WaitForPodsReady. It breaks    *)
-(*      the model rule DeactivationTargetKept, not a contract rule.        *)
-(*  11. JobCopy: the job reconciler reads the informer copy, which can be  *)
-(*      older than an eviction. It starts the Job of an evicted Workload   *)
-(*      (the Job write is strict on the Job, not on the Workload).         *)
+(*      deleted Workload right after it suspends the Job, and the delete   *)
+(*      event frees the quota in the cache while the Pods run. Override:   *)
+(*      FinalizerRemovableIfDrained (with WorkloadDeletion).               *)
+(*      Configuration: finding-workload-deletion.                          *)
+(*   9. CQAcceptsAssume: the ClusterQueue reconciler saw an empty cache    *)
+(*      and removed the finalizer, and then the scheduler assumes a        *)
+(*      Workload that it popped before. The reservation commits into a     *)
+(*      deleted ClusterQueue. It breaks the model rule                     *)
+(*      NoReservationInDeletedCQ. Override: CQAcceptsAssumeIfActive (with  *)
+(*      CQDeletion). Configuration: finding-cq-deletion.                   *)
+(*  10. PreemptDT: the eviction from an older cache copy removes           *)
+(*      DeactivationTarget, so the Workload is not deactivated. It breaks  *)
+(*      the model rule DeactivationTargetKept. Override: PreemptKeepsDT    *)
+(*      (with WaitForPodsReady). Configuration: finding-stale-preemption.  *)
+(*  11. JobCopy: the job reconciler reads an informer copy that is older   *)
+(*      than an eviction, and starts the Job of an evicted Workload.       *)
 (*      Override: JobReadsCurrent. Configuration:                          *)
 (*      finding-job-reads-stale-copy.                                      *)
-(*  12. PreemptApplies: the preemptor evicts a Workload from its older     *)
-(*      cache copy after the job reconciler finished it. The loose         *)
-(*      write removes Finished and sets Evicted on the finished Workload.  *)
-(*      Override: PreemptAppliesIfNotFinished. Configuration:              *)
+(*  12. PreemptApplies: the eviction from an older cache copy removes      *)
+(*      Finished from a finished Workload. Override:                       *)
+(*      PreemptAppliesIfNotFinished. Configuration:                        *)
 (*      finding-preempt-finished.                                          *)
-(*  13. PreemptAdmitted: the preemptor evicts a Workload from its older    *)
-(*      cache copy after the Workload reconciler admitted it (all          *)
-(*      AdmissionChecks Ready). The loose write removes Admitted.          *)
+(*  13. PreemptAdmitted: the eviction from an older cache copy removes     *)
+(*      Admitted, which the Workload reconciler wrote after the copy.      *)
 (*      Override: PreemptKeepsAdmitted. Configuration:                     *)
 (*      finding-preempt-drops-admitted.                                    *)
 (*                                                                         *)
@@ -174,7 +161,7 @@
 (*                                                                         *)
 (* Deadlock check: in Spec and FairSpec, every state has a successor. For  *)
 (* each w that is not gone, HandleEvent(w) is enabled if stale[w], and     *)
-(* Deactivate(w) or Reactivate(w) is enabled.                             *)
+(* Deactivate(w) or Reactivate(w) is enabled.                              *)
 (* Done includes the gone Workloads. So TLC never reports a deadlock       *)
 (* there, also when a Workload waits for good. Only the progress           *)
 (* configuration gets a useful deadlock check. InadmissibleRetried and the *)
@@ -672,8 +659,8 @@ RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) THEN "inadm" ELSE "none"
 \* right after stopJob returns without an error. reconcileEvicted waits
 \* for !job.IsActive(); this branch does not. The same shape: for a running
 \* Job that stops to match its Workload, ensureMatchingWorkload stops the
-\* Job (reconciler.go:1507), then deletes the Workload and removes the
-\* finalizer (deleteNotMatchingWorkloads at :1513, workload.Delete).
+\* Job (stopJobWithoutMatchingWorkload), then deletes the Workload and
+\* removes the finalizer (deleteNotMatchingWorkloads, workload.Delete).
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileDeletedWorkload
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* Note: reconcileDeletedWorkload calls RemoveFinalizer right after
@@ -975,8 +962,8 @@ RejectNoFit(w) ==
 \* Evicted=False if it was True). The SSA writes all admission conditions
 \* and check states of the copy: DeactivationTarget of the copy (copyDT),
 \* and no Finished (the copy is pending). Kueue sets Admitted=True in the
-\* copy only if all checks of the copy are Ready (HasAllRequiredChecks,
-\* scheduler.go:1439). The model does not track the check states (model
+\* copy only if all checks of the copy are Ready (prepareWorkload calls
+\* HasAllRequiredChecks). The model does not track the check states (model
 \* limit 4): with AdmissionChecks, the checks of a pending copy are not all
 \* Ready, so the write sets Admitted to False or removes the condition.
 \* @code: pkg/scheduler.Scheduler.prepareWorkload
@@ -1313,8 +1300,8 @@ StopJob(w) ==
 
 \* The job reconciler releases the quota of an evicted Workload when it
 \* sees the Job as stopped. For a deleted Workload, the job reconciler
-\* takes the branch of ReleaseDeleted first (reconcileDeletedWorkload at
-\* reconciler.go:480).
+\* takes the branch of ReleaseDeleted first (ReconcileGenericJob calls
+\* reconcileDeletedWorkload before reconcileEvicted).
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* @code: pkg/controller/jobframework.JobReconciler.clearAdmissionAfterEviction
 \* @code: pkg/workload.ReleaseQuotaAfterEviction
@@ -1349,7 +1336,8 @@ ReleaseDeleted(w) ==
     /\ MarkWrite(w)
 
 \* For a deleted Workload, the job reconciler takes the branch of
-\* ReleaseDeleted first (reconcileDeletedWorkload at reconciler.go:480).
+\* ReleaseDeleted first (ReconcileGenericJob calls reconcileDeletedWorkload
+\* before reconcileFinishedJob).
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
 \* @code: pkg/workload.Finish
 \* @code: pkg/controller/jobframework.JobReconciler.ReconcileGenericJob
@@ -1614,8 +1602,8 @@ SnapshotQuotaSafety == CacheUsage <= Quota
 \* server. With SnapshotQuotaSafety, this gives the contract QuotaSafety:
 \* the scheduler cannot overcommit, although it does not read the API
 \* server.
-\* Origin: upstream intent (the scheduler assumes the Workload in the cache
-\* before it sends the patch, scheduler.go:1313).
+\* Origin: upstream intent (Scheduler.admit assumes the Workload in the
+\* cache before it sends the patch).
 CacheCoversReservations ==
     \A w \in Workloads : Charged(w) => cache[w] # "none"
 
