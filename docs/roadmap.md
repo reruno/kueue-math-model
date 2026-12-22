@@ -13,7 +13,7 @@ the level below it.
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 13 open findings, 9 model limits. |
-| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | After level 2. |
+| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs, 5 open findings, 6 model limits. |
 
 ### Level 1: the contract (done)
 
@@ -308,6 +308,57 @@ contract. Some features need the contract to grow first:
 
 Grow the contract only when the first feature needs it.
 
+### Level 3: elastic jobs (in progress)
+
+The contract grew for the elastic jobs (`tla-plus/Lifecycle/Lifecycle.tla`):
+
+- The constant `ElasticSlices` is a sequence of slots: the Workloads
+  (slices) of one elastic Job. The other Workloads keep the behavior of
+  level 1. The configurations without elastic jobs use
+  `NoElasticSlices`, and their state counts do not change.
+- New variables: `created` (the slot exists), `replFor` (the annotation
+  `workload-slice-replacement-for`) and `parallelism` (the Pod count that
+  the user asks for).
+- New steps: `Scale` (the user changes `parallelism`), `CreateSlice`,
+  `ResizeSlice` and `RetireSlice` (Kueue finishes a slot).
+- The charge of a slot is its admitted count, capped at its current
+  count. The charge of the Job (`JobCharge`) is the largest charge of its
+  slots, not the sum.
+- A slot starts the Job only if each other evicted slot with a
+  reservation is the slot that it replaces (`SliceMayStart`).
+- New properties: `SliceChainSound` (the annotation names an older slot)
+  and `SafeRetirement` (a finish never leaves running Pods without a
+  charge). `ElasticJobLemma` is the new lemma of `IndInv`.
+
+`tla-plus/ElasticJob/ElasticJob.tla` extends `Controllers` and refines the
+contract (`ContractSpec`):
+
+- The job reconciler selects a slot from its informer copy, as
+  `EnsureWorkloadSlices` does. Then it resizes the slot, creates a new
+  slot, finishes the extra slots (`normalizeActiveSlices`), or does the
+  steps of `ReconcileGenericJob` on the selected slot.
+- The scheduler cache charges only the covering slot of a chain
+  (`CacheCharge`, the slice tracker). The snapshot gives the charge of the
+  replaced slot as a credit (`ReplacedCredit`).
+- After the admission patch, the goroutine of the scheduler finishes the
+  replaced slot with a strict write (`FinishReplaced`).
+- The Job controller creates gated Pods. The ungater removes the gate up
+  to the admitted count of the active slot (`Ungate`).
+
+The open findings E1 to E5 and the model limits 1 to 6 are in the header
+of `ElasticJob.tla`. The README has a summary of the findings.
+
+Not done yet:
+
+- An inductive invariant and an inductive configuration for `ElasticJob`.
+- The liveness and progress configurations of `ElasticJob`. The correct
+  configuration checks only the safety properties and `ContractSpec`.
+- A configuration with a second Job that competes for the quota, and a
+  configuration with AdmissionChecks.
+- The properties `FinishTargetsReplaced`, `UngateWithinGrant`,
+  `SlicesConverge` and `ReplacementResolves` of the plan.
+- A full run of the long configuration `MCElasticJob.errors.cfg`.
+
 ## Quality checks for each spec
 
 Each spec has these configurations. `make check-full` runs all of them.
@@ -348,14 +399,14 @@ property needs one later.
 
 ## Open questions
 
-1. Level 2 models the scheduler cache (assume, then async patch). Elastic
-   slices need it, because a failed patch or a stale cache can change the
-   result. See `pkg/scheduler/scheduler.go:1313`.
-2. Model the window between the admission of the new slice and the finish of
-   the old slice? Two slices are admitted in that window.
-   `pkg/cache/scheduler/workload_slice_tracker.go` charges only one of them.
-3. Model `normalizeActiveSlices` as a separate job-reconciler step that can
-   run at any time? PR #13489 fixed a race there
+1. Done: `ElasticJob` uses the scheduler cache of level 2 (assume, then
+   async patch). See `pkg/scheduler/scheduler.go:1313`.
+2. Done: `ElasticJob` models the window between the admission of the new
+   slice and the finish of the old slice (`FinishReplaced`, open
+   finding E3). `pkg/cache/scheduler/workload_slice_tracker.go` charges
+   only one of the two slices.
+3. Done: `normalizeActiveSlices` is a separate step of the job reconciler
+   (`NormalizeFinish`). PR #13489 fixed a race there
    (<https://github.com/kubernetes-sigs/kueue/pull/13489>).
 4. Keep TAS and ProvisioningRequest out of the baseline. Use issue #20859
    (<https://github.com/kubernetes-sigs/kueue/issues/20859>) as a later
