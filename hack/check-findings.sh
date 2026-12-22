@@ -1,6 +1,7 @@
 #!/bin/sh
-# Check which open findings of Controllers each configuration keeps on
-# (the header of tla-plus/Controllers/Controllers.tla lists the findings):
+# Check which open findings each configuration of Controllers and
+# ElasticJob keeps on (the headers of tla-plus/Controllers/Controllers.tla
+# and tla-plus/ElasticJob/ElasticJob.tla list the findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -8,9 +9,9 @@
 # does not show that a configuration fails for the correct finding.
 # When a finding is fixed (AGENTS.md, rule 16), remove it here too.
 set -e
-cd "$(dirname "$0")/../tla-plus/Controllers"
+cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in MCControllers*.cfg; do
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -25,7 +26,8 @@ for cfg in MCControllers*.cfg; do
       if (d == "" || d == "DropFromCacheKeepAssumed") f = f " 1"
       if (d == "" || d == "DropFromCacheKeepReserved" ||
           ov["RequeueOnPatchFail"] != "RequeueOnPatchFailAlways") f = f " 6"
-      if (ov["PatchApplies"] != "PatchAppliesIfActive") f = f " 2"
+      p = ov["PatchApplies"]
+      if (p != "PatchAppliesIfActive" && p != "PatchAppliesIfActiveNotFinished") f = f " 2"
       if (c["AmbiguousErrors"] != "FALSE") f = f " 3"
       if (c["JobStatusLag"] != "FALSE") f = f " 4"
       if (c["EvictInFlight"] != "FALSE") f = f " 5"
@@ -36,6 +38,16 @@ for cfg in MCControllers*.cfg; do
       if (ov["JobCopy"] != "JobReadsCurrent") f = f " 11"
       if (ov["PreemptApplies"] != "PreemptAppliesIfNotFinished") f = f " 12"
       if (ov["PreemptAdmitted"] != "PreemptKeepsAdmitted") f = f " 13"
+      # The findings of ElasticJob (E1 to E5). The override of E2 for the
+      # admission patch also turns finding 2 off.
+      if (FILENAME ~ /MCElasticJob/) {
+        if (ov["UngateAllowed"] != "UngateWhenJobRuns") f = f " E1"
+        if (p != "PatchAppliesIfActiveNotFinished" ||
+            ov["NoFitWriteApplies"] != "NoFitWriteAppliesIfNotFinished") f = f " E2"
+        if (ov["FinishReplacedAllowed"] != "FinishReplacedIfCharged") f = f " E3"
+        if (ov["UngaterCopy"] != "UngaterReadsCurrent") f = f " E4"
+        if (ov["ResizeAllowed"] != "ResizeWaitsForPods") f = f " E5"
+      }
       print f
     }' "$cfg")
   n=$(echo $on | wc -w)
@@ -45,7 +57,7 @@ for cfg in MCControllers*.cfg; do
     *)           ok=$([ "$n" -eq 0 ] && echo y || echo n); want="no" ;;
   esac
   if [ "$ok" = n ]; then
-    echo "FAIL: tla-plus/Controllers/$cfg: open findings on:${on:- none}; want $want"
+    echo "FAIL: tla-plus/$cfg: open findings on:${on:- none}; want $want"
     rc=1
   fi
 done

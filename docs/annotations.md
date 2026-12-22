@@ -232,10 +232,11 @@ format checks.
 | `code-name` | error | The function of `@code`, `@writes: call` or `@not-modeled` exists in its package. | yes |
 | `writes-api` | error | The kind of `@writes: api` exists. | yes |
 
-An action is an operator that `Next` reaches and that changes a variable:
-on each path of operator references from `Next`, it is the first operator
-with a primed variable or `UNCHANGED`. A helper inside an action needs no
-field.
+An action is an operator that a next-state operator reaches and that
+changes a variable: on each path of operator references from an operator
+whose name ends in `Next` (`Next`, `ElasticNext`), it is the first
+operator with a primed variable or `UNCHANGED`. A helper inside an action
+needs no field.
 
 The result on 2026-12-21, after the migration: `Controllers` has 34
 actions and 22 variables, and all of them have fields. `make lint` reports

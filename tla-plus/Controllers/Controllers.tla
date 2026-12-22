@@ -199,6 +199,10 @@
 \*       has no MultiKueue.
 \* @not-modeled: pkg/controller/jobframework.evictPodForReclaim: the model has
 \*       no partial preemption.
+\* @not-modeled: pkg/controller/elasticjobs.elasticJobUngater.releaseReclaimedQuota:
+\*       the model has no partial preemption.
+\* @not-modeled: pkg/workloadslicing.FinishReplacedWorkloadSlices: the model
+\*       has no MultiKueue (it finishes the slots of a prebuilt Workload).
 \* The packages below are out of the scope of the model. The drift tool does
 \* not follow calls into them or into their subpackages. A package that a
 \* @code field names stays in the scope (pkg/controller/jobs/job).
@@ -210,8 +214,6 @@
 \* @not-modeled: pkg/util/tas: the model has no TAS.
 \* @not-modeled: pkg/controller/concurrentadmission: the model has no
 \*       Concurrent Admission.
-\* @not-modeled: pkg/controller/elasticjobs: the model has no elastic jobs.
-\* @not-modeled: pkg/workloadslicing: the model has no WorkloadSlices.
 \* @not-modeled: pkg/controller/core/dqo: the model has no Dynamic Quota
 \*       Orchestration.
 \* @not-modeled: pkg/util/dqo: the model has no Dynamic Quota Orchestration.
@@ -980,6 +982,13 @@ DropAccounted(w) ==
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, copyCount, preemptExpected, seen,
                    stale, cqVars>>
 
+\* The NoFit write applies if the Workload exists. It has no
+\* resourceVersion, so it also applies to a Workload that changed after
+\* the copy (see RejectNoFit). Open finding E2 of ElasticJob: it removes
+\* Finished from a slot that the job reconciler finished after the copy.
+\* Override: NoFitWriteAppliesIfNotFinished.
+NoFitWriteApplies(w) == ~gone[w]
+
 \* The scheduler pops w, and w does not fit in the snapshot (NoFit). The
 \* scheduler requeues w to the inadmissible list, then writes the status
 \* from its queue copy (seen): QuotaReserved=False, no status.admission,
@@ -1015,7 +1024,7 @@ RejectNoFit(w) ==
     /\ NewHead(w)
     /\ ~FitsSnapshot(w)
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterNoFit(w)]
-    /\ IF gone[w]
+    /\ IF ~NoFitWriteApplies(w)
        THEN UNCHANGED wlVars
        ELSE /\ Contract!ClearReservation(w)
             /\ evicted'   = [evicted   EXCEPT ![w] = seen[w].evicted]

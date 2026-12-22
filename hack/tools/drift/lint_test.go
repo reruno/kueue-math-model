@@ -85,6 +85,10 @@ NotAnAction == reserved
 
 Step == Reserve \/ Again \/ Delete \/ Missing
 Next == Step \/ OldForm \/ Unknown \/ Weird
+
+ExtraMissing == job' = 1 /\ UNCHANGED <<reserved, cache, inflight, orphan>> \* <- action-anchor
+
+ExtraNext == Next \/ ExtraMissing
 ====
 `
 

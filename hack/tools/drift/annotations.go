@@ -352,16 +352,19 @@ func checkFormat(m *Module, f *Field) {
 }
 
 // Actions returns the actions of a module: on each path of operator
-// references from Next, the first operator that has a primed variable or
+// references from a next-state operator (Next, or a name that ends in
+// Next, as ElasticNext), the first operator that has a primed variable or
 // UNCHANGED.
 func (m *Module) Actions() []*Op {
-	next := m.Ops["Next"]
-	if next == nil {
-		return nil
+	seen := map[string]bool{}
+	var queue []*Op
+	for _, op := range m.Order {
+		if strings.HasSuffix(op.Name, "Next") {
+			seen[op.Name] = true
+			queue = append(queue, op)
+		}
 	}
-	seen := map[string]bool{"Next": true}
 	var out []*Op
-	queue := []*Op{next}
 	for len(queue) > 0 {
 		op := queue[0]
 		queue = queue[1:]

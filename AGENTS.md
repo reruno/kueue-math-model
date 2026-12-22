@@ -216,7 +216,7 @@ events.
 | Run all checks, before each push | `make check-full` |
 | Run all TLA+ checks | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
-| Check the open findings that each `Controllers` configuration keeps on | `make findings` |
+| Check the open findings that each `Controllers` and `ElasticJob` configuration keeps on | `make findings` |
 | List the steps whose Kueue code changed after the pinned ref | `make drift` (`HEAD=<ref>`, default `upstream/main`) |
 | Show the Kueue writers of each fact and the steps that cover them | `make coverage` (writes `drift-coverage.md`) |
 | Run only the correct configurations | `make tla-correct` |
