@@ -13,6 +13,14 @@ EXTENDS ElasticJob, MCControllers, TLC
 \* strings, because a .cfg file has no tuples.
 TwoSlots == <<"s1", "s2">>
 
+\* State constraint of MCElasticJob.small.cfg: only the runs of at most
+\* ShortRunDepth states (TLCGet("level"); an initial state has level 1).
+\* TLC checks each of these runs, but no longer run. MCElasticJob.cfg
+\* (long) checks all runs with the same bounds. The traces of the finding
+\* and witness configurations of ElasticJob have at most 20 states.
+ShortRunDepth == 20
+ShortRun == TLCGet("level") <= ShortRunDepth
+
 -----------------------------------------------------------------------------
 (* Contract overrides *)
 
