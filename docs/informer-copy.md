@@ -1,7 +1,7 @@
 # The informer copy in the Controllers spec
 
 Status: in use in `tla-plus/Controllers/`. Kueue ref:
-`1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe`.
+`e79c27d20973ccf21853e6f220e5789a8e42dab4`.
 
 ## Why the model needs it
 

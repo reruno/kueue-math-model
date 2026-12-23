@@ -214,7 +214,7 @@ Finding 7 breaks no contract rule: the contract does not count
 terminating Pods. `PodCapacitySafety` counts them. Its origin is a model
 requirement, not upstream intent. KEP-10076 (provisional at the ref, not
 implemented,
-<https://github.com/kubernetes-sigs/kueue/tree/1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe/keps/10076-quota-release-strategy>)
+<https://github.com/kubernetes-sigs/kueue/tree/e79c27d20973ccf21853e6f220e5789a8e42dab4/keps/10076-quota-release-strategy>)
 proposes to make the release point configurable.
 
 Findings 8, 9 and 10 have envtest traces on a real kube-apiserver in a

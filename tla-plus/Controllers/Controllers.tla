@@ -172,7 +172,7 @@
 (* PodSet, batch/v1 Jobs).                                                 *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
-(*   1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe (main, 2026-12-21).          *)
+(*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
 (* Kubernetes: k8s.io/kubernetes v1.37.4 (the version in go.mod).          *)
 (* Feature gates: the defaults of that ref.                                *)
 (* Wiki (background; the code is the truth):                               *)
@@ -1747,7 +1747,7 @@ DeactivationTargetKept ==
 \* is 0, and status.active does not count terminating Pods. KEP-10076
 \* (Quota Release Strategy) proposes to make this configurable. At the ref,
 \* it is provisional and not implemented:
-\* https://github.com/kubernetes-sigs/kueue/tree/1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe/keps/10076-quota-release-strategy
+\* https://github.com/kubernetes-sigs/kueue/tree/e79c27d20973ccf21853e6f220e5789a8e42dab4/keps/10076-quota-release-strategy
 PodCapacitySafety == RunningPods + TerminatingPodsTotal <= Quota
 
 -----------------------------------------------------------------------------

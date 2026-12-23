@@ -271,8 +271,8 @@ that another Workload can use the freed quota while the extra Pods run.
 ## What the models represent
 
 - **Kueue ref:** `kubernetes-sigs/kueue` at
-  [`1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe`](https://github.com/kubernetes-sigs/kueue/tree/1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe)
-  (`main`, 2026-12-21).
+  [`e79c27d20973ccf21853e6f220e5789a8e42dab4`](https://github.com/kubernetes-sigs/kueue/tree/e79c27d20973ccf21853e6f220e5789a8e42dab4)
+  (`main`, 2026-12-23).
 - **Feature gates:** the defaults of that ref. `ElasticJobsViaWorkloadSlices`
   is Beta and on. All other `ElasticJobsViaWorkloadSlices*` gates are off.
 - **Configuration:** one ClusterQueue, one ResourceFlavor, one resource, no

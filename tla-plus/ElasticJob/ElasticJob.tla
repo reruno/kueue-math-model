@@ -82,7 +82,7 @@
 (* and Progress, and MCElasticJob.progress.cfg also checks for a deadlock. *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
-(*   1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe (main, 2026-12-21).          *)
+(*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
 (* Feature gates: the defaults of that ref. ElasticJobsViaWorkloadSlices   *)
 (* is Beta and on by default.                                              *)
 (* Wiki (background; the code is the truth):                               *)
