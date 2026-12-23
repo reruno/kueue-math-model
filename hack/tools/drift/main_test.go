@@ -93,3 +93,23 @@ func TestDisplay(t *testing.T) {
 		}
 	}
 }
+
+func TestReachesSink(t *testing.T) {
+	g := &Graph{
+		Writers: map[string][]string{"k.Finish": {"[api] kueue.x-k8s.io/Workload"}},
+		Entries: map[string]*Watched{
+			"k.FinishSlices": {Found: true, Path: map[string]string{"k.FinishSlices": "", "k.Finish": "k.FinishSlices"}},
+			"k.List":         {Found: true, Path: map[string]string{"k.List": ""}},
+		},
+	}
+	for key, want := range map[string]bool{
+		"k.Finish":       true,  // a writer
+		"k.FinishSlices": true,  // writes through k.Finish
+		"k.List":         false, // reaches no sink
+		"k.Gone":         false, // not in the graph
+	} {
+		if got := reachesSink(g, key); got != want {
+			t.Errorf("reachesSink(%q) = %v, want %v", key, got, want)
+		}
+	}
+}

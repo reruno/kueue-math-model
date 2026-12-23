@@ -45,11 +45,15 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 	}
 	counts["ERROR"] = len(errs)
 
+	// The functions on the paths of the @code fields. The graph also has
+	// the paths of the @not-modeled functions, but they cover nothing.
 	covered := map[string]bool{}
 	if head.Graph != nil {
-		for _, w := range head.Graph.Entries {
-			for k := range w.Path {
-				covered[k] = true
+		for _, e := range ents.Entries {
+			if w := head.Graph.Entries[e.Key]; w != nil {
+				for k := range w.Path {
+					covered[k] = true
+				}
 			}
 		}
 	}
@@ -164,7 +168,7 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 				display(k), loc(head.Funcs[k]), strings.Join(s, ", "), symbolOf(k)))
 		}
 		for k := range ents.Scope.NotModeled {
-			if _, ok := head.Graph.Writers[k]; !ok {
+			if !reachesSink(head.Graph, k) {
 				stale = append(stale, fmt.Sprintf("- `@not-modeled: %s`", symbolOf(k)))
 			}
 		}
@@ -208,7 +212,7 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 				strings.Join(writers, "\n"))
 		}
 		if len(stale) > 0 {
-			fmt.Fprintf(w, "\n## @not-modeled functions that write no fact of the model at head\n\nRemove these fields, or examine why the write moved.\n\n%s\n",
+			fmt.Fprintf(w, "\n## @not-modeled functions that write no fact of the model at head\n\nNo path from these functions reaches a sink. Remove these fields, or examine why the write moved.\n\n%s\n",
 				strings.Join(stale, "\n"))
 		}
 	}
@@ -228,6 +232,17 @@ func union(a, b map[string]string) map[string]bool {
 		out[k] = true
 	}
 	return out
+}
+
+// reachesSink tells if the function k calls a sink, directly or on a path.
+// A @not-modeled function often writes through a helper (for example
+// workload.Finish).
+func reachesSink(g *Graph, k string) bool {
+	if _, ok := g.Writers[k]; ok {
+		return true
+	}
+	w := g.Entries[k]
+	return w != nil && len(sinksOf(w, g)) > 0
 }
 
 func sinksOf(w *Watched, g *Graph) map[string]bool {

@@ -109,6 +109,11 @@ func cmdIndex(args []string) error {
 				keys[e.Key] = true
 			}
 		}
+		// The report checks that each @not-modeled function still
+		// reaches a sink.
+		for k := range ents.Scope.NotModeled {
+			keys[k] = true
+		}
 		if idx.Graph, err = BuildGraph(*tree, NewConfig(ents.Scope, groups), sortedKeys(keys)); err != nil {
 			return err
 		}
