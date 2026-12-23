@@ -1,0 +1,18 @@
+# The audit policy of the conformance harness (docs/conformance.md, layer 3).
+# The API server logs each committed write of the objects that the model
+# tracks, with the object after the write (level RequestResponse). The
+# converter (hack/tools/trace) reads only the stage ResponseComplete.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived", "ResponseStarted"]
+rules:
+  - level: RequestResponse
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+    resources:
+      - group: kueue.x-k8s.io
+        resources: ["workloads", "workloads/status", "clusterqueues", "localqueues"]
+      - group: batch
+        resources: ["jobs", "jobs/status"]
+      - group: ""
+        resources: ["pods", "pods/status", "namespaces"]
+  - level: None
