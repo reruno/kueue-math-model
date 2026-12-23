@@ -748,8 +748,9 @@ ConditionsConsistent ==
                           /\ ~deleting[w] /\ replFor[w] = NoSlice
 
 \* The annotation replacement-for names an older slot of the same Job.
-\* Origin: upstream intent (prepareWorkloadSlice links a new slice to the
-\* one not finished slice of the Job).
+\* Origin: upstream intent (KEP-77, section WorkloadSliceAnnotation: the
+\* annotation holds the key of the "old" slice of the Job that the "new"
+\* slice replaces).
 SliceChainSound ==
     \A w \in Workloads :
         replFor[w] # NoSlice =>

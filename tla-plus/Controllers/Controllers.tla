@@ -122,16 +122,17 @@
 (*      (MCControllers.three.cfg), with the symmetry of the Workloads.     *)
 (*   3. The queue: BestEffortFIFO only. Only the Workload event handler    *)
 (*      moves inadmissible Workloads back (finished, inactive, back to     *)
-(*      pending). In Kueue, a worker moves them some time after the        *)
-(*      request; the model moves them at once. The other triggers          *)
-(*      (changes of a ClusterQueue, a ResourceFlavor, an AdmissionCheck,   *)
-(*      the retry time of the configurable preemption) and the requeue     *)
-(*      backoff are out of scope. No periodic timer moves them back (see   *)
-(*      RequeueOnPatchFail). SchedulingEquivalenceHashing                  *)
-(*      (Beta, on by default) is out of scope: a NoFit does not move the   *)
-(*      Workloads with the same scheduling hash to the inadmissible list.  *)
-(*      In this scope, two Workloads with the same count have the same     *)
-(*      hash, so the model misses some waits in the inadmissible list.     *)
+(*      pending, and a scale-down in place of an elastic slot). In Kueue,  *)
+(*      a worker moves them some time after the request; the model moves   *)
+(*      them at once. The other triggers (changes of a ClusterQueue, a     *)
+(*      ResourceFlavor, an AdmissionCheck, the retry time of the           *)
+(*      configurable preemption) and the requeue backoff are out of scope. *)
+(*      No periodic timer moves them back (see RequeueOnPatchFail).        *)
+(*      SchedulingEquivalenceHashing (Beta, on by default) is out of       *)
+(*      scope: a NoFit does not move the Workloads with the same           *)
+(*      scheduling hash to the inadmissible list. In this scope, two       *)
+(*      Workloads with the same count have the same hash, so the model     *)
+(*      misses some waits in the inadmissible list.                        *)
 (*   4. The model does not track the AdmissionCheck states. See            *)
 (*      WriteReservation.                                                  *)
 (*   5. With TerminatingPods, the Pods that a suspended Job deletes in the *)
@@ -361,6 +362,8 @@ VARIABLES
     preemptExpected, \* preemptExpected[w]: the preemptor issued the eviction
                    \* of w and did not observe it yet: the store has the UID
                    \* of w. The preemptor does not evict w again until then.
+                   \* The elastic ungater has its own store of the same type
+                   \* (see the @not-modeled field of ElasticJob).
     \* @writes: none: the informer of Kueue keeps the copy, and the event
     \*       handler gives it to the cache and the queue (HandleEvent).
     seen,          \* seen[w]: the Workload w as the informer of Kueue last
@@ -579,8 +582,20 @@ CacheAfterEvent(w) ==
     ELSE IF CopyCharged(seen[w]) THEN CacheOnPending(w)
     ELSE cache[w]
 
+\* An update from a copy with a reservation to a Workload with a
+\* reservation and a lower count. The earlier cases of handleUpdate take
+\* the finished, inactive and back-to-pending updates. The other trigger
+\* of shouldRequeueInadmissibleWorkloads, a change of reclaimablePods, is
+\* out of scope (the model has no reclaimable Pods).
+\* @code: pkg/controller/core.shouldRequeueInadmissibleWorkloads
+\* @code: pkg/workloadslicing.ScaledDown
+ScaledDownWhileReserved(w) ==
+    CopyCharged(seen[w]) /\ reserved[w] /\ count[w] < seen[w].count
+
 \* The event of w makes the queue move the inadmissible Workloads back to
-\* the heap: w is deleted, finished or inactive, or w goes back to pending.
+\* the heap: w is deleted, finished or inactive, w goes back to pending,
+\* or a slot of the elastic Job with a reservation gets a lower count (a
+\* scale-down in place, PR #6395).
 \* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
 \* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
 \* @code: pkg/controller/core.WorkloadReconciler.handleDelete
@@ -593,7 +608,9 @@ CacheAfterEvent(w) ==
 \* @code: pkg/controller/core.WorkloadReconciler.handleCreate
 RequeuesInadmissible(w) ==
     /\ seen[w].created
-    /\ gone[w] \/ finished[w] \/ ~active[w] \/ (CopyCharged(seen[w]) /\ Pending(w))
+    /\ \/ gone[w] \/ finished[w] \/ ~active[w]
+       \/ CopyCharged(seen[w]) /\ Pending(w)
+       \/ ScaledDownWhileReserved(w)
 
 \* The queue entry of w after the event handler handles the update from
 \* seen[w] to Obj(w). The queue does not push a Workload that the

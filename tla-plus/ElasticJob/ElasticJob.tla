@@ -80,6 +80,14 @@
 (*   https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/              *)
 (*   elastic-jobs.md                                                       *)
 (***************************************************************************)
+\* The Kueue code below writes a fact of this spec, and the spec has no
+\* step for it on purpose (see Controllers).
+\* @not-modeled: pkg/controller/elasticjobs.elasticPodHandler.queueReconcileForPod:
+\*       it marks a Pod as observed in the expectations store of the
+\*       ungater, not in the store of the preemptor (preemptExpected). The
+\*       drift tool cannot tell the two stores apart. The ungater
+\*       expectations are not modeled (model limit 4).
+
 EXTENDS Controllers, Sequences
 
 ASSUME Len(ElasticSlices) > 0
@@ -556,9 +564,9 @@ ElasticSpec == ElasticInit /\ [][ElasticNext]_allVars
 \* the API server (Lifecycle!JobCharge). The cache charges one slot of the
 \* Job, the one that covers the others. With SnapshotQuotaSafety and
 \* CacheCoversReservations, this gives the contract QuotaSafety.
-\* Origin: upstream intent (Scheduler.admit assumes the new slot in the
-\* cache before it sends the patch, and the slice tracker of the cache
-\* charges the slot with the larger usage).
+\* Origin: upstream intent (PR #18397, which fixes issue #18396: the
+\* cache charges an elastic Job once while a slice is replaced, and it
+\* charges the larger of the two slices).
 CacheCoversJobs == Contract!JobCharge(EJ) <= SumOver(CacheCharge, Slots)
 
 ElasticTypeOK ==
