@@ -5,9 +5,12 @@ algorithm. Since 2026-12-21, the tool reads all its input from the
 annotation fields of the model (`docs/annotations.md`): `@code`, `@env`,
 `@writes` and `@not-modeled` replace the `Code:` lines, `sinks.yaml` and
 `baseline.yaml`. The sections below keep the first design for its
-reasons; where they name those files, read the fields. Milestones 1 (the strict format), 4 (the validation) and 6 (the
-PR mode and CI) are not done. See "The prototype". This is the detailed
-design of layer 1 in `docs/conformance.md`.
+reasons; where they name those files, read the fields. Milestones 1 to 3
+and 5 are done: the annotation fields are the strict format, and
+`make check` runs `make lint` in strict mode. Milestones 4 (the
+validation) and 6 (the PR mode and CI) are not done. See "The
+prototype". This is the detailed design of layer 1 in
+`docs/conformance.md`.
 
 ## The problem
 

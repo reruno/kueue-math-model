@@ -1,7 +1,8 @@
 # Conformance: keep the model in sync with Kueue
 
-Status: a plan. Nothing in this file is built yet, except the finding
-configurations (layer 2). The open decisions are at the end.
+Status: layers 1 (the drift of the code references) and 2 (the finding
+configurations) are built. Layers 3 to 5 are a plan. The open decisions
+are at the end.
 
 ## The problem
 

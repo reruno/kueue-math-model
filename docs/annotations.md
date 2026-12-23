@@ -1,6 +1,7 @@
 # Annotations: the link between the model and the Kueue code
 
-Status: in use. `Controllers` has the fields, and `Lifecycle` has none.
+Status: in use. `Controllers` and `ElasticJob` have the fields, and
+`Lifecycle` (the contract) has none.
 `make check` runs `make lint` in strict mode. The drift tool reads all its
 input from the fields: it has no configuration file.
 
