@@ -30,9 +30,16 @@ not decide what Kueue must do.
    the model, so that it matches the code (errata).
 4. If upstream says that a finding is the intended behavior, the contract
    is wrong. Fix `Lifecycle` (errata), and remove the finding.
-5. Do not commit a behavior that is not in upstream main: not an open PR,
-   a KEP or a design idea. You can check a proposed fix in a scratch copy
-   of the model. Commit it only after the PR merges.
+5. Do not commit a behavior that is not in upstream main to `main`: not an
+   open PR, a KEP or a design idea. Commit it to `main` only after the PR
+   merges.
+6. To check an open PR, a KEP or a design idea, use a design branch
+   (`design/<n>-<short-name>`), not `main`. Model the design as if it
+   merged: change the spec of the subsystem directly (for example
+   `ElasticJob.tla`), and do not make a separate module for it. Mark the
+   changed operators with the PR or KEP links. Never merge a design branch
+   into `main`. When the PR merges, port its logic to `main` again from
+   the merged code.
 
 ## Rules for the model
 
