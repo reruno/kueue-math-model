@@ -277,8 +277,9 @@ step in the report.
 ## Layout
 
 The layout follows the MongoDB TLA+ specs: one folder for each subsystem,
-and a separate module for model checking. A spec that extends the main spec
-of a subsystem is in the folder of that subsystem.
+and a separate module for model checking. The folders follow the
+subsystems, not the features or the PRs: a change of a subsystem goes into
+the spec of that subsystem.
 
 ```text
 tla-plus/                       TLA+ models.

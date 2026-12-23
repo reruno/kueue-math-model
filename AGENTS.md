@@ -35,20 +35,24 @@ not decide what Kueue must do.
    merges.
 6. To check an open PR, a KEP or a design idea, use a design branch
    (`design/<n>-<short-name>`), not `main`. Model the design as if it
-   merged: change the spec of the subsystem directly (for example
-   `ElasticJob.tla`), and do not make a separate module for it. Mark the
-   changed operators with the PR or KEP links. Never merge a design branch
-   into `main`. When the PR merges, port its logic to `main` again from
-   the merged code.
+   merged: put the new code in the spec of the subsystem that it changes
+   (rule 1 of "Rules for the model"). For example, if a PR changes elastic
+   jobs, change `ElasticJob.tla` and `MCElasticJob.tla`. Do not make a
+   separate module or folder for the PR. Mark the changed operators with
+   the PR or KEP links. Never merge a design branch into `main`. When the
+   PR merges, port its logic to `main` again from the merged code.
 
 ## Rules for the model
 
-1. Follow the layout in `README.md`. Put each subsystem in its own folder
+1. Follow the layout in `README.md`. Divide the model by subsystem, not by
+   feature, PR or KEP. Put each subsystem in its own folder
    `tla-plus/<Subsystem>/`, for example `Lifecycle/`, `Controllers/` or
-   `ElasticJob/`. The folder has the name of the main spec of the
-   subsystem. If a spec extends the main spec with more behavior of the
-   same subsystem, put it in the same folder as `<Spec>.tla` and
-   `MC<Spec>.tla`. Do not make a new folder for it.
+   `ElasticJob/`. The folder has the name of the spec of the subsystem
+   (`<Subsystem>.tla` and `MC<Subsystem>.tla`). If new code changes the
+   behavior of a subsystem (a merged PR on `main`, or a design on a design
+   branch), change the spec of that subsystem. Do not make a new spec or
+   folder for one feature, PR or KEP of a subsystem. Make a new folder only
+   for a new subsystem.
 2. Keep the protocol and its properties in `<Spec>.tla`. Put everything that
    only TLC needs in `MC<Spec>.tla`: contract overrides, broken variants,
    witnesses, the inductive start state, state constraints, symmetry.
