@@ -47,6 +47,7 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 
 	// The functions on the paths of the @code fields. The graph also has
 	// the paths of the @not-modeled functions, but they cover nothing.
+	absent := map[string]bool{} // the entries at neither ref
 	covered := map[string]bool{}
 	if head.Graph != nil {
 		for _, e := range ents.Entries {
@@ -79,6 +80,12 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 			}
 			bf, hf := base.Funcs[e.Key], head.Funcs[e.Key]
 			switch {
+			case bf == nil && hf == nil:
+				// The function is at the pinned ref, but at neither ref of
+				// a range before or after it (for example, a run on past
+				// data, or a PR on an older main).
+				absent[e.Key] = true
+				continue
 			case hf == nil:
 				add(item{"HIGH", fmt.Sprintf("entry `%s` is missing at head", display(e.Key)), ""})
 			case bf == nil:
@@ -185,6 +192,9 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 
 	fmt.Fprintf(w, "# Drift report\n\n")
 	fmt.Fprintf(w, "- Base: `%s`\n- Head: `%s`\n- Links of the model resolved at: `%s`\n", base.Ref, head.Ref, ents.Ref)
+	if len(absent) > 0 {
+		fmt.Fprintf(w, "- `@code` functions at neither ref (not compared): %d\n", len(absent))
+	}
 	if head.Graph != nil {
 		fmt.Fprintf(w, "- Call graph (head): %s\n", head.Graph.Stats)
 	}

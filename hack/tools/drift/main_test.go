@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -111,5 +112,26 @@ func TestReachesSink(t *testing.T) {
 		if got := reachesSink(g, key); got != want {
 			t.Errorf("reachesSink(%q) = %v, want %v", key, got, want)
 		}
+	}
+}
+
+func TestReportEntryAtNeitherRef(t *testing.T) {
+	ents := &Entries{
+		Actions: []Action{{ID: "C!A"}},
+		Entries: []Entry{
+			{Action: "C!A", Key: "k.Moved", Status: statusOK}, // at neither ref
+			{Action: "C!A", Key: "k.Gone", Status: statusOK},  // at base only
+			{Action: "C!A", Key: "k.Same", Status: statusOK},  // unchanged
+		},
+		Scope: &Scope{},
+	}
+	base := &Index{Funcs: map[string]*Func{"k.Gone": {Hash: "1"}, "k.Same": {Hash: "2"}}}
+	head := &Index{Funcs: map[string]*Func{"k.Same": {Hash: "2"}}}
+	var out strings.Builder
+	if got := Report(&out, ents, base, head, ""); got != 1 {
+		t.Errorf("Report found %d HIGH items, want 1 (k.Gone)\n%s", got, out.String())
+	}
+	if !strings.Contains(out.String(), "at neither ref (not compared): 1") {
+		t.Errorf("the report does not count k.Moved:\n%s", out.String())
 	}
 }
