@@ -244,8 +244,13 @@ WithObjFields(c, o) ==
 \* records without the informer copy first (ObjInv), then adds each copy
 \* and filters again. A copy that is not stale is the object (a lemma of
 \* CopyLemmas). This is much smaller than all typed states of all
-\* Workloads. TLC computes this set once, at the start of each run.
-LocalStates ==
+\* Workloads.
+\* The dummy argument stops TLC from computing the set at the start of each
+\* run: TLC computes each constant definition without arguments at the
+\* start, also when the configuration does not use it. This took about
+\* 20 seconds in each configuration of Controllers and ElasticJob. IndInit
+\* computes the set one time and gives it to PickLocal.
+LocalStates(unused) ==
     {r \in {o @@ [seen |-> WithObjFields(c, o), stale |-> s] :
                o \in {x \in ObjType : ObjInv(x)},
                c \in CopyStatusType,
@@ -287,20 +292,20 @@ AssignLocal(f) ==
     \* TypeOK and the local lemmas hold by the construction of f.
     /\ IndInvGlobal
 
-\* Picks a record of LocalStates for each Workload in S, one at a time.
-\* This is the same as \E f \in [Workloads -> LocalStates], but TLC does
+\* Picks a record of states (LocalStates) for each Workload in S, one at a
+\* time. This is the same as \E f \in [Workloads -> states], but TLC does
 \* not build the set of all functions, which has more than 1,000,000
 \* elements (the limit of TLC).
-RECURSIVE PickLocal(_, _)
-PickLocal(S, f) ==
+RECURSIVE PickLocal(_, _, _)
+PickLocal(S, f, states) ==
     IF S = {} THEN AssignLocal(f)
     ELSE LET w == CHOOSE x \in S : TRUE
-         IN  \E r \in LocalStates : PickLocal(S \ {w}, f @@ (w :> r))
+         IN  \E r \in states : PickLocal(S \ {w}, f @@ (w :> r), states)
 
 \* All states that satisfy IndInv. With NoCacheLemma as CacheLemma (or
 \* NoStoppingLemma as StoppingLemma), also the states that break only that
 \* lemma.
-IndInit == PickLocal(Workloads, [x \in {} |-> 0])
+IndInit == PickLocal(Workloads, [x \in {} |-> 0], LocalStates(0))
 
 \* The Workloads are symmetric: each one has its own Job, and no step
 \* depends on the name of a Workload. Only the configurations that check

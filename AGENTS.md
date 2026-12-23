@@ -156,8 +156,11 @@ not decide what Kueue must do.
    the Go functions of the PR.
 2. If the PR changes observable behavior or a rule, update the spec, its
    comments and the `.cfg` files. A pure refactor needs no model change.
-3. Run `make check-quick` for a fast result. Then run `make check`. Before
-   a push, run `make check-full`.
+3. Run `make check-quick` for a fast result. While you work on one
+   subsystem, add `SPEC=<Subsystem>`. Then run `make check`. Before a
+   push, run `make check-full`. The cache of results skips the
+   configurations whose inputs did not change
+   (`docs/check-performance.md`).
 4. If TLC finds a violation, write a finding (see "Reports: errata and
    findings"). Classify it: model mistake, open requirement, or behavior of
    the code.
@@ -237,6 +240,8 @@ events.
 | Run only the correct configurations | `make tla-correct` |
 | Run only the broken, witness and finding configurations | `make tla-broken` |
 | Run one configuration and show the full TLC output and trace | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` |
+| Run the checks of one subsystem only | `make check-quick SPEC=<Subsystem>` (also `check`) |
+| Run all configurations again, without the cache of results | `make check CACHE=0` |
 | Change the memory limit of the checks (default `7G`; see `README.md`) | `make check TLC_MEM=5G` |
 | Change the Java heap or the TLC threads of `make tlc` (defaults `3g` and `16`) | `make tlc CFG=<file> TLC_HEAP=6g TLC_WORKERS=8` |
 | Download the pinned tools | `make tools` |

@@ -20,10 +20,13 @@ TLA_LIBRARY := $(subst $(space),:,$(CURDIR)/tla-plus $(addprefix $(CURDIR)/tla-p
 # TLC_WORKERS sets the threads. More threads do not use more heap. flock
 # lets only one TLC run or pool at a time. "-lncheck final" checks the
 # liveness properties one time, after the state search: by default, TLC
-# checks them again and again during the search.
+# checks them again and again during the search. TLC_LOCK is the lock
+# file: give the same file to all worktrees on one machine, so that their
+# runs also wait for each other.
+TLC_LOCK    ?= $(CURDIR)/states.lock
 TLC_HEAP    ?= 3g
 TLC_WORKERS ?= 16
-TLC := flock $(CURDIR)/states.lock java -Xmx$(TLC_HEAP) -XX:+UseParallelGC \
+TLC := flock $(TLC_LOCK) java -Xmx$(TLC_HEAP) -XX:+UseParallelGC \
 	-DTLA-Library=$(TLA_LIBRARY) -cp $(TLA_JAR) \
 	tlc2.TLC -workers $(TLC_WORKERS) -lncheck final -cleanup \
 	-metadir $(CURDIR)/states
@@ -45,17 +48,27 @@ LIVE_HEAP   ?= 2800m
 JOB_WORKERS ?= 6
 TLC_MEM     ?= 7G
 SIM_SECONDS ?= 120
-TLC_CFGS    := $(wildcard $(addprefix tla-plus/,$(addsuffix /MC*.cfg,$(TLA_SPECS))))
+# SPEC=<Subsystem> runs only the configurations of tla-plus/<Subsystem>/,
+# for example "make check-quick SPEC=ElasticJob". CFGS=<files> runs only
+# these configurations. CACHE=0 runs each configuration again, also if a
+# run with the same inputs passed before (see "The cache of results" in
+# hack/tlc.sh).
+SPEC        ?=
+CFGS        ?=
+CACHE       ?= 1
+TLC_CFGS    := $(or $(CFGS),$(wildcard $(addprefix tla-plus/,$(addsuffix /MC*.cfg,$(or $(SPEC),$(TLA_SPECS))))))
 TLC_EXPECT  := $(filter %.broken-% %.witness-% %.finding-%,$(TLC_CFGS))
 TLC_CORRECT := $(filter-out $(TLC_EXPECT),$(TLC_CFGS))
-TLC_POOL = flock $(CURDIR)/states.lock \
-	$(if $(shell command -v systemd-run),systemd-run --user --scope -q -p MemoryMax=$(TLC_MEM) -p MemorySwapMax=0 --) \
+# MEM_SCOPE is the memory limit of the pool. CI has no systemd session of
+# the user, so it sets MEM_SCOPE to empty.
+MEM_SCOPE ?= $(if $(shell command -v systemd-run),systemd-run --user --scope -q -p MemoryMax=$(TLC_MEM) -p MemorySwapMax=0 --)
+TLC_POOL = flock $(TLC_LOCK) $(MEM_SCOPE) \
 	env TLA_JAR=$(TLA_JAR) TLA_LIBRARY=$(TLA_LIBRARY) STATES=$(CURDIR)/states \
 	JOBS=$(JOBS) JOB_HEAP=$(JOB_HEAP) LIVE_HEAP=$(LIVE_HEAP) JOB_WORKERS=$(JOB_WORKERS) \
-	TLC_MEM=$(TLC_MEM) SIM_SECONDS=$(SIM_SECONDS) \
+	TLC_MEM=$(TLC_MEM) SIM_SECONDS=$(SIM_SECONDS) CACHE=$(CACHE) \
 	hack/tlc.sh pool
 
-.PHONY: check check-quick check-full findings tla tla-correct tla-broken tlc tools clean
+.PHONY: check check-quick check-full findings tla tla-correct tla-broken tlc pool list-cfgs tools clean
 
 # The checks. The lint runs first, because it takes a second. Each lint
 # problem fails. The modes of hack/tlc.sh:
@@ -105,6 +118,17 @@ tla-correct: $(TLA_JAR)
 # in the module Lifecycle.
 tla-broken: $(TLA_JAR)
 	@$(TLC_POOL) full $(TLC_EXPECT)
+
+# Run the configurations in one mode of hack/tlc.sh (quick, check or
+# full), without the lint. CI runs one configuration in each job:
+#   make pool MODE=check CFGS=tla-plus/Lifecycle/MCLifecycle.cfg
+MODE ?= check
+pool: $(TLA_JAR)
+	@$(TLC_POOL) $(MODE) $(TLC_CFGS)
+
+# Print the configurations as a JSON list (the CI matrix).
+list-cfgs:
+	@printf '%s\n' $(TLC_CFGS) | sed 's/.*/"&"/' | paste -sd, | sed 's/.*/[&]/'
 
 # Run one configuration and show the full TLC output, for example
 # make tlc CFG=tla-plus/Lifecycle/MCLifecycle.cfg

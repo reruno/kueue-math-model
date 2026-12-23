@@ -64,8 +64,20 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
 | `make tla-broken` | Run each broken, witness and finding configuration. TLC must find a violation of the property in its first line. |
 | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` | Run one configuration, and show the full TLC output and the trace. |
+| `make pool MODE=<quick\|check\|full> CFGS=<files>` | Run some configurations in one mode, without the lint. CI uses it. |
+| `make list-cfgs` | Print the configurations as a JSON list (the CI matrix). |
 | `make tools` | Download the pinned tools only. |
-| `make clean` | Delete the TLC output. |
+| `make clean` | Delete the TLC output and the cache of results. |
+
+Two variables make the checks shorter while you work on one part of the
+model (see `docs/check-performance.md`):
+
+- `SPEC=<Subsystem>` runs only the configurations of
+  `tla-plus/<Subsystem>/`, for example `make check-quick SPEC=ElasticJob`.
+- The cache of results is on by default. A configuration that passed with
+  the same inputs (the configuration, the modules that it uses, the TLC
+  version and `hack/tlc.sh`) does not run again, and the pool prints its
+  old result with `(cached)`. `CACHE=0` runs all configurations again.
 
 The checks run up to `JOBS` configurations at the same time
 (`hack/tlc.sh`). These `Makefile` variables control the resources:

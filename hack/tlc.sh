@@ -20,7 +20,7 @@
 # ("\* expect: <Prop>"), with exit code 12 or 13.
 #
 # The Makefile sets these variables: TLA_JAR, TLA_LIBRARY, STATES, JOBS,
-# JOB_HEAP, LIVE_HEAP, JOB_WORKERS, TLC_MEM, SIM_SECONDS.
+# JOB_HEAP, LIVE_HEAP, JOB_WORKERS, TLC_MEM, SIM_SECONDS, CACHE.
 #
 # The heap of a run: a "\* heap: <size>" line in the configuration, else
 # LIVE_HEAP if TLC checks liveness properties (the liveness check needs
@@ -82,6 +82,61 @@ strip_liveness() {
 	' "$1"
 }
 
+# The cache of results. A run that passed writes its result line to
+# $STATES/cache/<name>.<key>, where the key is a hash of its inputs. The
+# next run with the same key prints the result line and does not start
+# TLC. The key is a hash of:
+# - the configuration that TLC reads (in quick mode, without liveness);
+# - each module that the configuration uses, through EXTENDS and INSTANCE;
+# - the extra TLC arguments (for example, the simulation);
+# - the TLC version and this script.
+# TLC is deterministic, so the same inputs give the same result. CACHE=0
+# turns the cache off. "make clean" deletes it.
+
+# The file of a module: the folder of the configuration first, then the
+# folders of TLA_LIBRARY. A standard module of TLC has no file.
+module_file() {
+	local dir=$1 m=$2 d
+	local -a dirs
+	IFS=: read -ra dirs <<< "$TLA_LIBRARY"
+	for d in "$dir" "${dirs[@]}"; do
+		[ -f "$d/$m.tla" ] && { echo "$d/$m.tla"; return 0; }
+	done
+	return 1
+}
+
+# The files of a module and of all modules that it uses, sorted.
+module_deps() {
+	local dir=$1 f m
+	local -a todo=("$2")
+	local -A seen=()
+	while [ ${#todo[@]} -gt 0 ]; do
+		m=${todo[0]}; todo=("${todo[@]:1}")
+		f=$(module_file "$dir" "$m") || continue
+		[ -n "${seen[$f]:-}" ] && continue
+		seen[$f]=1
+		while read -r m; do todo+=("$m"); done < <(
+			{
+				sed 's/\\\*.*//' "$f" | grep -E '^EXTENDS ' | sed 's/^EXTENDS //' | tr ',' '\n'
+				sed 's/\\\*.*//' "$f" | grep -oE '\bINSTANCE +[A-Za-z0-9_]+' | sed 's/INSTANCE *//'
+			} | tr -d ' \t' | grep -v '^$')
+	done
+	printf '%s\n' "${!seen[@]}" | LC_ALL=C sort
+}
+
+cache_key() {
+	local dir=$1 module=$2 runcfg=$3; shift 3
+	{
+		echo "args: $*"
+		echo "tlc: $(basename "$TLA_JAR")"
+		sha256sum "$0" | cut -d' ' -f1
+		sha256sum "$runcfg" | cut -d' ' -f1
+		module_deps "$dir" "${module%.tla}" | while read -r f; do
+			echo "$(sha256sum "$f" | cut -d' ' -f1) $(basename "$f")"
+		done
+	} | sha256sum | cut -d' ' -f1
+}
+
 run_one() {
 	local mode=$1 cfg=$2
 	local name dir module heap work log extra=() how=""
@@ -106,6 +161,18 @@ run_one() {
 			runcfg="$work/$(basename "$cfg")"
 			strip_liveness "$cfg" > "$runcfg"
 			how=" (safety only)"
+		fi
+	fi
+
+	# If a run with the same inputs passed before, do not run it again.
+	local key="" stamp=""
+	if [ "${CACHE:-1}" = 1 ]; then
+		key=$(cache_key "$dir" "$module" "$runcfg" "${extra[@]}")
+		stamp="$STATES/cache/$name.$key"
+		if [ -f "$stamp" ]; then
+			printf '%s (cached)\n' "$(cat "$stamp")"
+			rm -rf "$work"
+			return 0
 		fi
 	fi
 
@@ -143,8 +210,14 @@ run_one() {
 		result=FAIL why="exit code $rc"
 	fi
 
-	printf '%s  %-9s %s%s  [%s states, %s MB]\n' "$result" "$(fmt_time $secs)" "$cfg" "$how" \
-		"${states:-?}" "$(( ${rss:-0} / 1024 ))"
+	local line
+	line=$(printf '%s  %-9s %s%s  [%s states, %s MB]' "$result" "$(fmt_time $secs)" "$cfg" "$how" \
+		"${states:-?}" "$(( ${rss:-0} / 1024 ))")
+	echo "$line"
+	if [ $result = PASS ] && [ -n "$key" ]; then
+		mkdir -p "$STATES/cache"
+		echo "$line" > "$stamp"
+	fi
 	if [ $result = FAIL ]; then
 		echo "      $why. Log: $log"
 		grep -E '^Error|violated|OutOfMemory|Exception' "$log" | head -5 | sed 's/^/      /'
