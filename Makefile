@@ -126,9 +126,12 @@ MODE ?= check
 pool: $(TLA_JAR)
 	@$(TLC_POOL) $(MODE) $(TLC_CFGS)
 
-# Print the configurations as a JSON list (the CI matrix).
+# Print the configurations of MODE as a JSON list (the CI matrix). The
+# check mode skips the long configurations, so CI starts no job for them.
+TLC_LONG = $(shell grep -l '^\\\* long:' /dev/null $(TLC_CORRECT))
 list-cfgs:
-	@printf '%s\n' $(TLC_CFGS) | sed 's/.*/"&"/' | paste -sd, | sed 's/.*/[&]/'
+	@printf '%s\n' $(if $(filter check,$(MODE)),$(filter-out $(TLC_LONG),$(TLC_CFGS)),$(TLC_CFGS)) \
+	  | sed 's/.*/"&"/' | paste -sd, | sed 's/.*/[&]/'
 
 # Run one configuration and show the full TLC output, for example
 # make tlc CFG=tla-plus/Lifecycle/MCLifecycle.cfg
