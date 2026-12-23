@@ -36,8 +36,12 @@ not decide what Kueue must do.
 
 ## Rules for the model
 
-1. Follow the layout in `README.md`. Put each spec in its own folder
-   `tla-plus/<Spec>/`. The folder name and the module name are the same.
+1. Follow the layout in `README.md`. Put each subsystem in its own folder
+   `tla-plus/<Subsystem>/`, for example `Lifecycle/`, `Controllers/` or
+   `ElasticJob/`. The folder has the name of the main spec of the
+   subsystem. If a spec extends the main spec with more behavior of the
+   same subsystem, put it in the same folder as `<Spec>.tla` and
+   `MC<Spec>.tla`. Do not make a new folder for it.
 2. Keep the protocol and its properties in `<Spec>.tla`. Put everything that
    only TLC needs in `MC<Spec>.tla`: contract overrides, broken variants,
    witnesses, the inductive start state, state constraints, symmetry.

@@ -5,11 +5,12 @@ TLA_VERSION := v1.8.0
 TLA_SHA256  := b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
 TLA_JAR     := $(CURDIR)/tools/tla2tools-$(TLA_VERSION).jar
 
-# Each folder tla-plus/<Spec>/ holds <Spec>.tla, MC<Spec>.tla and the
-# configurations MC<Spec>*.cfg.
+# Each folder tla-plus/<Subsystem>/ holds one or more specs: <Spec>.tla,
+# MC<Spec>.tla and the configurations MC<Spec>*.cfg.
 TLA_SPECS := $(notdir $(patsubst %/,%,$(wildcard tla-plus/*/)))
 
-# TLC runs in the folder of each spec, so that it finds the spec modules.
+# TLC runs in the folder of each configuration, so that it finds the spec
+# modules.
 # TLA-Library lets it also find the shared modules in tla-plus/ and the
 # modules of the other specs (a lower level instantiates a higher level).
 empty :=

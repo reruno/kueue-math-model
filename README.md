@@ -276,13 +276,14 @@ step in the report.
 
 ## Layout
 
-The layout follows the MongoDB TLA+ specs: one folder for each spec, and a
-separate module for model checking.
+The layout follows the MongoDB TLA+ specs: one folder for each subsystem,
+and a separate module for model checking. A spec that extends the main spec
+of a subsystem is in the folder of that subsystem.
 
 ```text
 tla-plus/                       TLA+ models.
   KueueUtils.tla                Shared modules: generic operators for all specs.
-  <Spec>/                       One folder for each spec, for example Lifecycle/.
+  <Subsystem>/                  One folder for each subsystem, for example Lifecycle/ or ElasticJob/.
     <Spec>.tla                  The protocol and its properties, with @code and Origin: comments.
     MC<Spec>.tla                For TLC only: contract overrides, broken variants, witnesses, the inductive start.
     MC<Spec>.cfg                A correct configuration. More: MC<Spec>.<name>.cfg.
