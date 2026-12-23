@@ -25,7 +25,7 @@ the Kueue code and to the
 |---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
 | 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
-| 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater and the finish of the replaced slot. Refines the contract. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | In progress: 5 open findings of `ElasticJob`, 6 model limits (see `docs/roadmap.md`). |
+| 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater and the finish of the replaced slot. Refines the contract. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | In progress: 5 open findings of `ElasticJob` (E1 to E4, E6), 6 model limits (see `docs/roadmap.md`). |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Planned. |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
@@ -57,8 +57,8 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 
 | Target | Action |
 |---|---|
-| `make check-quick` | Run the quick checks for a review (about 20 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
-| `make check` | Run the checks for each change: all checks except the long configurations (about 40 minutes). |
+| `make check-quick` | Run the quick checks for a review (about 13 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
+| `make check` | Run the checks for each change: all checks except the long configurations (about 35 minutes). |
 | `make check-full` | Run all checks, also the long configurations (more than 2 hours). Run it before each push. |
 | `make tla` | Run all TLA+ checks. |
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
@@ -120,19 +120,21 @@ only in the progress configurations. In `Spec` and `FairSpec`, a user can
 always deactivate or reactivate a Workload, so every state has a
 successor. The liveness properties check that nothing waits for good.
 
-Results at the current commit (2026-12-22), on a machine with 24 threads
-and the default variables. `make check-full` runs 93 configurations. A
+Results at the current commit (2026-12-23), on a machine with 24 threads
+and the default variables. `make check-full` runs 98 configurations. A
 correct configuration with a `\* long:` line is a long configuration, and
-`make check` skips it. There are 7 long configurations:
+`make check` skips it. There are 8 long configurations:
 `MCControllers.three.cfg` (about 33 minutes), the liveness
 configurations of `WorkloadDeletion` and `WaitForPodsReady` (11 to 28
-minutes each, almost all of it the liveness check), and
-`MCElasticJob.errors.cfg` (no full run yet). Of the other runs,
-`MCControllers.cfg`, `MCControllers.checks.cfg` and `MCElasticJob.cfg`
-take the most time (14 to 17 minutes each). The liveness check is the
-limit: it needs a large heap, so only 2 liveness runs fit in `TLC_MEM` at
-the same time. `make check-quick` took 20 min 0 s, and `make check` took
-40 min 38 s. Before `ElasticJob`, they took 5 min 37 s and 23 min 22 s.
+minutes each, almost all of it the liveness check), `MCElasticJob.cfg`
+(about 15 minutes before the fixes of 2026-12-23) and
+`MCElasticJob.errors.cfg` (no full run yet). `MCElasticJob.small.cfg`
+checks the same bounds in the runs of at most 20 states. Of the other
+runs, `MCControllers.cfg` and `MCControllers.checks.cfg` take the most
+time (14 to 17 minutes each). The liveness check is the limit: it needs a
+large heap, so only 2 liveness runs fit in `TLC_MEM` at the same time.
+`make check-quick` took 13 min 45 s, and `make check` took 33 min 51 s. Before
+`ElasticJob`, they took 5 min 37 s and 23 min 22 s.
 `docs/informer-copy.md` has the numbers before and after the informer
 copy.
 
@@ -147,10 +149,10 @@ copy.
 | `MCLifecycle.inductive-nochecks.cfg` | the same, no AdmissionChecks | 22,400 start states | No error. |
 | `MCLifecycle.deletion.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, Workload deletion | 24,656 | No error: all invariants and properties, and `DeletionFreesQuota`. With 3 Workloads, the liveness check takes more than 10 minutes. |
 | `MCLifecycle.inductive-deletion.cfg` | 2 Workloads, quota 2, with AdmissionChecks, Workload deletion | 105,616 start states | No error. |
-| `MCLifecycle.elastic.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, with AdmissionChecks | 94,428 | No error: all invariants and properties, also `SliceChainSound` and `SafeRetirement`. |
-| `MCLifecycle.inductive-elastic.cfg` | the same | 128,818 start states | No error: `IndInv` with `ElasticJobLemma` is inductive. |
-| 15 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
-| 10 witness configurations | 2 Workloads, quota 2 | small | Each scenario is reachable, as expected. |
+| `MCLifecycle.elastic.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, with AdmissionChecks | 99,176 | No error: all invariants and properties, also `SliceChainSound` and `SafeRetirement`. |
+| `MCLifecycle.inductive-elastic.cfg` | the same | 136,702 start states | No error: `IndInv` with `ElasticJobLemma` is inductive. |
+| 17 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
+| 11 witness configurations | 2 or 3 Workloads, quota 2 | small to about 230,000 | Each scenario is reachable, as expected. |
 
 `Controllers` (all open findings turned off in the correct configurations):
 
@@ -178,11 +180,13 @@ copy.
 
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
-| `MCElasticJob.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, no AdmissionChecks, no patch failures, 1 change of `parallelism` | 2,474,009 | No error: the refinement `ContractSpec`, 11 invariants (also `CacheCoversJobs` and `ContractSliceChainSound`), 4 step properties of the contract. |
-| `MCElasticJob.errors.cfg` (long) | the same, with patch failures and 2 changes of `parallelism` | more than 4.7 million | Not finished. `make check-quick` runs a simulation of it. |
-| 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,600 | Fails on `CacheCoversJobs`, as expected. |
-| 2 witness configurations | the same as `MCElasticJob.cfg` | about 150 to 2,700 | Each scenario is reachable, as expected. |
-| 5 finding configurations | the same, with 2 changes of `parallelism` | about 800 to 520,000 | Each open finding breaks its rule, as expected. |
+| `MCElasticJob.small.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, no AdmissionChecks, no patch failures, 1 change of `parallelism`; the runs of at most 20 states (`CONSTRAINT ShortRun`) | 259,790 | No error: the refinement `ContractSpec`, 11 invariants (also `CacheCoversJobs` and `ContractSliceChainSound`), 4 step properties of the contract. |
+| `MCElasticJob.cfg` (long) | the same, all runs | 2,474,009 at commit `ac86981` | No error at `ac86981`. Not run in full after the fixes of 2026-12-23. `make check-quick` runs a simulation of it. |
+| `MCElasticJob.progress.cfg` | the same, no disruptions (`ElasticProgressSpec`) | 730 | No error: `ContractJobCompletionFreesQuota`, `ContractProgress` and no deadlock. |
+| `MCElasticJob.errors.cfg` (long) | the same as `MCElasticJob.cfg`, with patch failures and 2 changes of `parallelism` | more than 4.7 million | Not finished. `make check-quick` runs a simulation of it. |
+| 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
+| 2 witness configurations | the same as `MCElasticJob.cfg` | about 2,600 to 3,100 | Each scenario is reachable, as expected. |
+| 5 finding configurations | the same, with 2 changes of `parallelism`, or `ElasticProgressSpec` for E6 | about 650 to 550,000 | Each open finding breaks its rule, as expected. |
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
@@ -242,7 +246,15 @@ Job, with quota 2.
 | E2 | `finding-finished-slot-revived` | s2 replaces s1. Kueue evicts s1, and the scheduler pops s1 again. The job reconciler finishes s1 (`normalizeActiveSlices`). The loose admission patch from the older copy of s1 removes `Finished`, and s1 has a reservation again. The NoFit write has the same problem. | `ContractSpec` |
 | E3 | `finding-late-finish-replaced` | s2 replaces s1, and its admission patch commits. The preemptor evicts s2, and the job reconciler finishes s2. The user scales back, and the Job starts on s1. Then the goroutine of the admission finishes s1. The Job runs with no admitted slot. | `ContractRunOnlyWhenAdmitted` |
 | E4 | `finding-ungate-stale-copy` | s1 is admitted. The preemptor evicts s1. Before the informer delivers the eviction, the ungater reads the older copy of s1 and removes the gate of a new Pod. | `ContractSpec` |
-| E5 | `finding-scale-down-frees-quota` | s1 is admitted with count 2, and 2 Pods run. The user changes `parallelism` to 1. The job reconciler changes the count of s1 in place, and the charge drops to 1 while 2 Pods run. | `ContractRunOnlyWithinAdmission` |
+| E6 | `finding-done-job-keeps-slot` | s1 is admitted with an admission below its count, and the job reconciler creates s2 to replace it. The Job runs on s1 and completes. The job reconciler finishes s2, the slot that `EnsureWorkloadSlices` returns. Then it returns no slot, so it finishes nothing, and s1 keeps its quota for good. | `ContractJobCompletionFreesQuota` |
+
+E5 is not a finding: a scale-down frees the quota at once, before the Job
+controller deletes the extra Pods. This is the intent upstream (KEP-77,
+Story 1; https://github.com/kubernetes-sigs/kueue/pull/6395). The contract
+allows it: `CapacitySafety` adds the freed quota (`ScaleDownFreed`), and
+`RunOnlyWithinAdmission` bounds the running Pods by the admitted count,
+not by the charge. `MCLifecycle.witness-scale-down-overcommit.cfg` shows
+that another Workload can use the freed quota while the extra Pods run.
 
 ## What the models represent
 
