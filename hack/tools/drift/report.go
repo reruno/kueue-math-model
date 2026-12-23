@@ -2,6 +2,9 @@ package main
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os/exec"
 	"sort"
@@ -48,6 +51,9 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 	// The functions on the paths of the @code fields. The graph also has
 	// the paths of the @not-modeled functions, but they cover nothing.
 	absent := map[string]bool{} // the entries at neither ref
+	// The steps of the HIGH and MEDIUM items of each commit. A person
+	// triages each commit one time, not each item.
+	steps := map[string]map[string]bool{}
 	covered := map[string]bool{}
 	if head.Graph != nil {
 		for _, e := range ents.Entries {
@@ -153,8 +159,14 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 			}
 			fmt.Fprintf(&body, "- **%s** %s\n", it.level, strings.ReplaceAll(it.text, "\n", "\n  "))
 			if it.key != "" {
-				if c := commits(gitDir, base.Ref, head.Ref, head.Funcs[it.key]); c != "" {
-					fmt.Fprintf(&body, "  commits: %s\n", c)
+				if cs := commits(gitDir, base.Ref, head.Ref, it.key, head.Funcs[it.key]); len(cs) > 0 {
+					fmt.Fprintf(&body, "  commits: %s\n", strings.Join(cs, "; "))
+					for _, c := range cs {
+						if steps[c] == nil {
+							steps[c] = map[string]bool{}
+						}
+						steps[c][a.ID] = true
+					}
 				}
 			}
 		}
@@ -205,6 +217,14 @@ func Report(w io.Writer, ents *Entries, base, head *Index, gitDir string) int {
 			n = counts[l]
 		}
 		fmt.Fprintf(w, "| %s | %d | %d |\n", l, counts[l], n)
+	}
+	if len(steps) > 0 {
+		cs := sortedKeys(steps)
+		sort.SliceStable(cs, func(i, j int) bool { return len(steps[cs[i]]) > len(steps[cs[j]]) })
+		fmt.Fprintf(w, "\n## Commits\n\nThe commits that changed the functions of the HIGH and MEDIUM items. Triage each commit one time.\n\n| Commit | Steps |\n|---|---|\n")
+		for _, c := range cs {
+			fmt.Fprintf(w, "| %s | %d |\n", strings.ReplaceAll(c, "|", "\\|"), len(steps[c]))
+		}
 	}
 	if len(errs) > 0 {
 		fmt.Fprintf(w, "\n## Errors in @code fields\n\n%s\n", strings.Join(errs, "\n"))
@@ -298,22 +318,66 @@ func loc(f *Func) string {
 	return fmt.Sprintf("%s:%d", f.File, f.Line)
 }
 
-// commits lists the commits between base and head that changed the lines
-// of the function at head.
-func commits(gitDir, base, head string, f *Func) string {
+// commits lists the commits between base and head that changed the hash
+// of the function key, as "<short hash> <subject>". git log -L finds the
+// commits that changed the lines of the function at head. A commit stays
+// in the list only if it changed the hash, so a commit that changed only
+// a log line or a comment of the function is not in the list.
+func commits(gitDir, base, head, key string, f *Func) []string {
 	if gitDir == "" || f == nil {
-		return ""
+		return nil
 	}
 	out, err := exec.Command("git", "-C", gitDir, "log", "-s", "--format=%h %s",
 		base+".."+head, fmt.Sprintf("-L%d,%d:%s", f.Line, f.End, f.File)).Output()
 	if err != nil {
-		return ""
+		return nil
 	}
+	recv, name := splitKey(key)
 	var lines []string
 	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if l != "" {
+		if l != "" && changedHash(gitDir, strings.Fields(l)[0], f.File, recv, name) {
 			lines = append(lines, l)
 		}
 	}
-	return strings.Join(lines, "; ")
+	return lines
+}
+
+// changedHash tells if commit c changed the hash of the function recv.name
+// in file. If the file is not at c or at its parent, the answer is true.
+func changedHash(gitDir, c, file, recv, name string) bool {
+	before, err1 := exec.Command("git", "-C", gitDir, "show", c+"^:"+file).Output()
+	after, err2 := exec.Command("git", "-C", gitDir, "show", c+":"+file).Output()
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return funcHash(before, recv, name) != funcHash(after, recv, name)
+}
+
+// funcHash returns the hash of the function recv.name in the Go source, or
+// "" if the source has no such function.
+func funcHash(src []byte, recv, name string) string {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "", src, parser.SkipObjectResolution)
+	if err != nil {
+		return ""
+	}
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == name {
+			if r, _ := recvName(fd); r == recv {
+				return hashFunc(fset, fd)
+			}
+		}
+	}
+	return ""
+}
+
+// splitKey returns the receiver type and the name of a function key:
+// "Scheduler", "admit" for (*sigs.k8s.io/kueue/pkg/scheduler.Scheduler).admit.
+func splitKey(key string) (recv, name string) {
+	if strings.HasPrefix(key, "(") {
+		i := strings.Index(key, ")")
+		t := key[1:i]
+		return t[strings.LastIndex(t, ".")+1:], key[i+2:]
+	}
+	return "", key[strings.LastIndex(key, ".")+1:]
 }

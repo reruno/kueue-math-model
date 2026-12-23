@@ -186,3 +186,36 @@ func TestReportEntryAtNeitherRef(t *testing.T) {
 		t.Errorf("the report does not count k.Moved:\n%s", out.String())
 	}
 }
+
+func TestSplitKey(t *testing.T) {
+	for key, want := range map[string][2]string{
+		"(*sigs.k8s.io/kueue/pkg/scheduler.Scheduler).admit":       {"Scheduler", "admit"},
+		"(sigs.k8s.io/kueue/pkg/controller/jobs/job.Job).IsActive": {"Job", "IsActive"},
+		"sigs.k8s.io/kueue/pkg/workload.Evict":                     {"", "Evict"},
+	} {
+		if r, n := splitKey(key); r != want[0] || n != want[1] {
+			t.Errorf("splitKey(%q) = %q, %q, want %q, %q", key, r, n, want[0], want[1])
+		}
+	}
+}
+
+func TestFuncHash(t *testing.T) {
+	src := func(body string) []byte {
+		return []byte("package p\n\ntype S struct{}\n\nfunc (s *S) F() int {\n" + body + "\n}\n\nfunc F() int { return 0 }\n")
+	}
+	a := funcHash(src("\tlog.V(3).Info(\"a\")\n\treturn 1"), "S", "F")
+	b := funcHash(src("\tlog.V(3).Info(\"b\")\n\treturn 1"), "S", "F")
+	c := funcHash(src("\treturn 2"), "S", "F")
+	if a == "" || a != b {
+		t.Errorf("a change of a log line changed the hash of S.F: %q, %q", a, b)
+	}
+	if a == c {
+		t.Errorf("a change of the code did not change the hash of S.F")
+	}
+	if funcHash(src("\treturn 1"), "", "F") == a {
+		t.Errorf("the function F has the hash of the method S.F")
+	}
+	if funcHash(src("\treturn 1"), "S", "G") != "" {
+		t.Errorf("a missing function has a hash")
+	}
+}
