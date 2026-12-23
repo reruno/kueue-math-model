@@ -30,6 +30,57 @@ func TestHashIgnoresComments(t *testing.T) {
 	}
 }
 
+func TestHashIgnoresLogsMetricsEvents(t *testing.T) {
+	hash := func(body string) string {
+		src := "package p\n\nfunc F(ctx context.Context) error {\n" + body + "\n}\n"
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "x.go", src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hashFunc(fset, f.Decls[0].(*ast.FuncDecl))
+	}
+	base := hash(`if err := r.client.Status().Update(ctx, wl); err != nil {
+	return err
+}
+return nil`)
+	for name, body := range map[string]string{
+		"log": `log := ctrl.LoggerFrom(ctx).WithValues("workload", wl.Name)
+ctx = ctrl.LoggerInto(ctx, log)
+if err := r.client.Status().Update(ctx, wl); err != nil {
+	log.Error(err, "Failed")
+	s.log.V(3).Info("failed", "err", err)
+	return err
+}
+log.V(2).Info("Updated")
+return nil`,
+		"metrics": `if err := r.client.Status().Update(ctx, wl); err != nil {
+	metrics.ReportEvictedWorkloads(cq, reason)
+	return err
+}
+metrics.AdmittedWorkloadsTotal.WithLabelValues(cq).Inc()
+return nil`,
+		"event": `if err := r.client.Status().Update(ctx, wl); err != nil {
+	r.recorder.Eventf(wl, corev1.EventTypeWarning, "Failed", "%v", err)
+	return err
+}
+return nil`,
+	} {
+		if got := hash(body); got != base {
+			t.Errorf("%s: a change of %s statements changed the hash", name, name)
+		}
+	}
+	for name, body := range map[string]string{
+		"write":     "if err := r.client.Status().Patch(ctx, wl); err != nil {\n\treturn err\n}\nreturn nil",
+		"condition": "if err := r.client.Status().Update(ctx, wl); err == nil {\n\treturn err\n}\nreturn nil",
+		"argument":  "if err := r.client.Status().Update(ctx, wl, log); err != nil {\n\treturn err\n}\nreturn nil",
+	} {
+		if got := hash(body); got == base {
+			t.Errorf("%s: a change of the code did not change the hash", name)
+		}
+	}
+}
+
 func TestResolve(t *testing.T) {
 	funcs := map[string]*Func{
 		"(*k/pkg/scheduler.Scheduler).admit": {File: "pkg/scheduler/scheduler.go", Line: 1290, End: 1350, pkg: "scheduler", recv: "Scheduler", name: "admit"},
