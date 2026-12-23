@@ -49,6 +49,13 @@
 (*       than an eviction, and removes the gate of a Pod (as finding 11 of *)
 (*       Controllers for the job reconciler). Override:                    *)
 (*       UngaterReadsCurrent. Configuration: finding-ungate-stale-copy.    *)
+(*   E6. DoneFinishSlots: for a done Job, the job reconciler finishes only *)
+(*       the slot that EnsureWorkloadSlices returns                        *)
+(*       (reconcileFinishedJob). If a scale-up of a slot with a            *)
+(*       reservation waits (a pending new slot, or no new slot yet), the   *)
+(*       reserved slot is never finished, and it keeps its quota until the *)
+(*       Job is deleted. Override: DoneFinishesListed. Configuration:      *)
+(*       finding-done-job-keeps-slot (ElasticProgressSpec).                *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors):                              *)
 (*   1. One elastic Job. Its slots are finite: when all slots exist, the   *)
@@ -66,6 +73,13 @@
 (*   5. The scheduler pops a slot again only after the goroutine of its   *)
 (*      last admission finished the replaced slot (ElasticPop).            *)
 (*   6. The user changes spec.parallelism at most ScaleBudget times.       *)
+(*                                                                         *)
+(* Deadlock check: in ElasticSpec, every state has a successor, as in      *)
+(* Controllers: Deactivate or Reactivate of a created slot is always       *)
+(* enabled. So TLC cannot report a stuck state there, for example the      *)
+(* state of finding E6. ElasticProgressSpec has no disruption steps. Its   *)
+(* configurations check the liveness properties JobCompletionFreesQuota   *)
+(* and Progress, and MCElasticJob.progress.cfg also checks for a deadlock. *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe (main, 2026-12-21).          *)
@@ -273,6 +287,14 @@ UngateAllowed == TRUE
 \* FinishReplacedIfCharged.
 FinishReplacedAllowed(w) == TRUE
 
+\* The slots that the job reconciler finishes for a done Job: only the
+\* slot that EnsureWorkloadSlices returns, after the finish of the slots
+\* of NormFinish and the resize. Open finding E6: if EnsureWorkloadSlices
+\* returns no slot (Kind = "create"), the job reconciler finishes no slot,
+\* and a listed slot keeps its quota. Override: DoneFinishesListed.
+\* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
+DoneFinishSlots == IF Sel # NoSlice /\ Proceeds THEN {Sel} ELSE {}
+
 -----------------------------------------------------------------------------
 (* Initial state                                                           *)
 
@@ -421,16 +443,33 @@ CreateSlice ==
         /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, replTarget, finishing, scales>>
         /\ MarkWrite(w)
 
-\* The steps of Controllers for the selected slot: finish it for a done
-\* Job, stop the Job and release the quota after an eviction, or start the
-\* Job (for StartTarget). The steps of Controllers have the @code fields.
+\* The job reconciler finishes a slot of the done Job (DoneFinishSlots).
+\* MarkFinished of Controllers has the @code fields.
+\* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
+FinishDoneJob ==
+    /\ \E w \in DoneFinishSlots : MarkFinished(w)
+    /\ UNCHANGED elasticVars
+
+\* The job reconciler continues with the selected slot of a Job that is
+\* not done.
+Selects == Sel # NoSlice /\ Proceeds /\ ~jobDone[EJ]
+
+\* The steps of Controllers for the selected slot: stop the Job and
+\* release the quota after an eviction, or start the Job (for
+\* StartTarget). The steps of Controllers have the @code fields.
 \* @code: pkg/controller/jobframework.JobReconciler.ReconcileGenericJob
 SelectedStep ==
-    /\ Sel # NoSlice /\ Proceeds
+    /\ Selects
     /\ \E w \in {Sel}, t \in {StartTarget} :
-       \/ MarkFinished(w)
-       \/ ~jobDone[EJ] /\ (StopJob(w) \/ ReleaseAfterEviction(w))
-       \/ ~jobDone[EJ] /\ ~JobCopy(w).evicted /\ (StartJob(t) \/ FailToStart(t))
+       \/ StopJob(w) \/ ReleaseAfterEviction(w)
+       \/ ~JobCopy(w).evicted /\ (StartJob(t) \/ FailToStart(t))
+    /\ UNCHANGED elasticVars
+
+\* The start of the Job in SelectedStep, for ElasticProgressSpec.
+\* @code: pkg/controller/jobframework.JobReconciler.ReconcileGenericJob
+SelectedStart ==
+    /\ Selects
+    /\ \E w \in {Sel}, t \in {StartTarget} : ~JobCopy(w).evicted /\ StartJob(t)
     /\ UNCHANGED elasticVars
 
 -----------------------------------------------------------------------------
@@ -534,7 +573,7 @@ OtherJobStep(w) ==
 \* The steps of the elastic Job.
 ElasticJobStep ==
     \/ \E w \in Slots : NormalizeFinish(w)
-    \/ ResizeSlice \/ CreateSlice \/ SelectedStep
+    \/ ResizeSlice \/ CreateSlice \/ SelectedStep \/ FinishDoneJob
     \/ Scale \/ PodCreate \/ Ungate \/ PodStopE \/ JobCompleteE
 
 \* @env: model: all Workloads are finished, gone or not created (see
@@ -548,6 +587,41 @@ ElasticNext ==
     \/ ElasticTerminate
 
 ElasticSpec == ElasticInit /\ [][ElasticNext]_allVars
+
+\* The runs without disruptions, as Controllers!ProgressSpec: no eviction,
+\* no deactivation, no patch failure and no failure to start. The user
+\* can still scale the Job (Scale has no fairness). Every state that is
+\* not Done has a step of a component, so a deadlock is a stuck state.
+\* The steps of the scheduler, the cache and the event handler, and the
+\* progress steps of a Job that is not elastic. The job reconciler can
+\* finish a slot while its admission patch is in flight. Then the patch
+\* fails with a conflict (EndWithoutFinish). This is not a disruption.
+\* @env: model: the steps of Controllers and of this spec (the steps have
+\*       their own fields).
+ElasticProgressWorkloadStep(w) ==
+    \/ ElasticPop(w) \/ ElasticPatchSucceeds(w) \/ EndWithoutFinish(w)
+    \/ FinishReplaced(w) \/ FinishReplacedFails(w)
+    \/ /\ \/ Assume(w) \/ DropAccounted(w) \/ RejectNoFit(w) \/ HandleEvent(w)
+          \/ AdmitAfterChecks(w)
+          \/ ~IsSlice(w) /\ (StartJob(w) \/ PodStart(w) \/ SyncJobStatus(w)
+                            \/ JobComplete(w) \/ MarkFinished(w))
+       /\ UNCHANGED elasticVars
+
+\* The steps of the job reconciler, the Job controller and the ungater.
+ElasticProgressJobStep ==
+    \/ \E w \in Slots : NormalizeFinish(w)
+    \/ ResizeSlice \/ CreateSlice \/ SelectedStart \/ FinishDoneJob
+    \/ PodCreate \/ Ungate \/ PodStopE \/ JobCompleteE
+
+ElasticProgressNext ==
+    \/ \E w \in Workloads : ElasticProgressWorkloadStep(w)
+    \/ ElasticProgressJobStep \/ Scale
+    \/ ElasticTerminate
+
+ElasticProgressSpec ==
+    /\ ElasticInit /\ [][ElasticProgressNext]_allVars
+    /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
+    /\ WF_allVars(ElasticProgressJobStep)
 
 -----------------------------------------------------------------------------
 (* Invariants                                                              *)

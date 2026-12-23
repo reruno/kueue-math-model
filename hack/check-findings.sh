@@ -38,14 +38,15 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
       if (ov["JobCopy"] != "JobReadsCurrent") f = f " 11"
       if (ov["PreemptApplies"] != "PreemptAppliesIfNotFinished") f = f " 12"
       if (ov["PreemptAdmitted"] != "PreemptKeepsAdmitted") f = f " 13"
-      # The findings of ElasticJob (E1 to E4). The override of E2 for the
-      # admission patch also turns finding 2 off.
+      # The findings of ElasticJob (E1 to E4, E6). The override of E2 for
+      # the admission patch also turns finding 2 off.
       if (FILENAME ~ /MCElasticJob/) {
         if (ov["UngateAllowed"] != "UngateWhenJobRuns") f = f " E1"
         if (p != "PatchAppliesIfActiveNotFinished" ||
             ov["NoFitWriteApplies"] != "NoFitWriteAppliesIfNotFinished") f = f " E2"
         if (ov["FinishReplacedAllowed"] != "FinishReplacedIfCharged") f = f " E3"
         if (ov["UngaterCopy"] != "UngaterReadsCurrent") f = f " E4"
+        if (ov["DoneFinishSlots"] != "DoneFinishesListed") f = f " E6"
       }
       print f
     }' "$cfg")

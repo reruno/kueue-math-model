@@ -41,6 +41,13 @@ FinishReplacedIfCharged(w) == reserved[w] /\ ~evicted[w] /\ ~finished[w]
 \* The ungater removes the gate only while the Job runs.
 UngateWhenJobRuns == ~suspended[EJ]
 
+\* For a done Job, the job reconciler also finishes the listed slots when
+\* EnsureWorkloadSlices returns no slot (open finding E6 off). This
+\* differs from DoneFinishSlots only for Kind = "create".
+DoneFinishesListed ==
+    IF Kind = "create" THEN Listed
+    ELSE IF Sel # NoSlice /\ Proceeds THEN {Sel} ELSE {}
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 

@@ -36,7 +36,7 @@ LIVENESS='CacheReleasesQuota|ContractDeactivationFreesQuota|ContractDeletionFree
 
 is_expect() { case $1 in *.broken-*|*.witness-*|*.finding-*) return 0;; esac; return 1; }
 is_long() { grep -q '^\\\* long:' "$1"; }
-is_fair() { grep -qE '^SPECIFICATION +(FairSpec|ProgressSpec)' "$1"; }
+is_fair() { grep -qE '^SPECIFICATION +[A-Za-z]*(FairSpec|ProgressSpec)' "$1"; }
 
 # The order of the runs: the longest first, so that the pool ends early.
 weight() {
