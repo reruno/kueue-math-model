@@ -197,6 +197,26 @@ JobCharge(j) ==
 JobChargeWithout(w) ==
     MaxOf({Charge(v) : v \in SlicesOf(JobOf(w)) \ {w}})
 
+\* The admitted Pod count of w while its quota is charged: the count in
+\* status.admission. For a slot of the elastic Job, it can be above the
+\* charge after a scale-down in place. For another Workload, it is the
+\* charge.
+AdmittedCount(w) == IF Charged(w) THEN admission[w] ELSE 0
+
+\* The admitted Pod count of the Job j: the largest one of its Workloads.
+\* It bounds the running Pods of the Job (RunOnlyWithinAdmission).
+JobAdmittedCount(j) ==
+    IF IsSlice(j) THEN MaxOf({AdmittedCount(w) : w \in Slices}) ELSE AdmittedCount(j)
+
+\* The admitted Pod count of the Job of w without w: after w is finished.
+JobAdmittedCountWithout(w) ==
+    MaxOf({AdmittedCount(v) : v \in SlicesOf(JobOf(w)) \ {w}})
+
+\* The quota of the Job j that a scale-down in place freed while its Pods
+\* can still run: the admitted count above the charge. It is 0 for a Job
+\* that is not elastic.
+ScaleDownFreed(j) == JobAdmittedCount(j) - JobCharge(j)
+
 \* The quota that the ClusterQueue uses, derived from the reservations:
 \* the Workloads that are not slots, plus the charge of the elastic Job.
 Usage == SumOver(admission, {w \in NonSlices : Charged(w)})
@@ -277,22 +297,18 @@ SliceMayStart(w) ==
 JobNotDone(w) == ~jobDone[JobOf(w)]
 
 \* Kueue changes the count of the slot w in place only if w has no
-\* reservation, or for a scale-down that keeps the running Pods of the Job
-\* within its charge. For a scale-up of a slot with a reservation, Kueue
-\* creates a new slot (CreateSlice).
-CanResize(w) ==
-    LET j == JobOf(w)
-        n == parallelism[j]
-    IN  \/ ~reserved[w]
-        \/ /\ n < count[w]
-           /\ running[j] <= Max(JobChargeWithout(w), Min(admission[w], n))
+\* reservation, or for a scale-down. A scale-down lowers the charge at
+\* once, before the Job controller deletes the extra Pods (KEP-77, Story
+\* 1). For a scale-up of a slot with a reservation, Kueue creates a new
+\* slot (CreateSlice).
+CanResize(w) == ~reserved[w] \/ parallelism[JobOf(w)] < count[w]
 
 \* Kueue finishes the slot w, because another slot took over, only if the
-\* running Pods of the Job stay within its charge, and a running Job keeps
-\* a slot with a charge that is admitted or evicted.
+\* running Pods of the Job stay within its admitted count, and a running
+\* Job keeps a slot with a charge that is admitted or evicted.
 CanRetire(w) ==
     LET j == JobOf(w)
-    IN  /\ running[j] <= JobChargeWithout(w)
+    IN  /\ running[j] <= JobAdmittedCountWithout(w)
         /\ ~suspended[j] /\ ~jobDone[j] =>
                \E v \in SlicesOf(j) \ {w} : Charged(v) /\ (admitted[v] \/ evicted[v])
 
@@ -436,11 +452,11 @@ StartJob(w) ==
 \* reconciler sets Finished (reason FailedToStart) on the admitted
 \* Workload. The Job stays suspended and gets no terminal condition. The
 \* cache drops the finished Workload, so its quota is free. For a slot of
-\* the elastic Job, the running Pods of the Job stay within the charge of
-\* its other slots.
+\* the elastic Job, the running Pods of the Job stay within the admitted
+\* count of its other slots.
 FailToStart(w) ==
     /\ TriesToStart(w)
-    /\ IsSlice(w) => running[JobOf(w)] <= JobChargeWithout(w)
+    /\ IsSlice(w) => running[JobOf(w)] <= JobAdmittedCountWithout(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, created, replFor, jobVars>>
@@ -704,25 +720,36 @@ TypeOK ==
 \* quota release. See the Controllers finding deactivation-frees-cache.
 QuotaSafety == Usage <= Quota
 
-\* The running Pods never exceed the nominal quota. This is stronger than
-\* QuotaSafety: it needs the release to wait until the Job has no active
-\* Pods. Terminating Pods do not count (see the scope above).
+\* The running Pods never exceed the nominal quota, plus the quota that a
+\* scale-down of the elastic Job freed while its extra Pods still run
+\* (ScaleDownFreed). This is stronger than QuotaSafety: it needs the release
+\* to wait until the Job has no active Pods. Terminating Pods do not count
+\* (see the scope above). Without an elastic Job, the rule is "the running
+\* Pods never exceed the nominal quota".
 \* Origin: upstream intent for eviction and preemption: reconcileEvicted
 \* keeps the quota until the Job stops, and PR #15661 fixed a violation
 \* for elastic jobs. For deactivation: a model requirement, for the same
 \* reason as QuotaSafety (addOrUpdateWorkloadWithoutLock, issue #7480). For deletion: a
 \* model requirement by analogy with eviction. No upstream text says that a
-\* deleted Workload keeps its quota until the Job stops.
-CapacitySafety == RunningPods <= Quota
+\* deleted Workload keeps its quota until the Job stops. For a scale-down:
+\* upstream intent, the quota is free before the extra Pods stop (KEP-77,
+\* Story 1: "The local queue's capacity is updated accordingly", and then
+\* "One running Job pod is terminated"; PR #6395, issue #6384: the
+\* inadmissible Workloads move back to the heap at the scale-down, so that
+\* they can use the freed quota at once).
+CapacitySafety ==
+    RunningPods <= Quota + SumOver([j \in Jobs |-> ScaleDownFreed(j)], Jobs)
 
 \* Pods run only while the quota of their Workload is charged, and only up
-\* to the admitted count.
-\* Origin: upstream intent.
-\* For the elastic Job, the charge of the Job covers its running Pods.
-\* A scale-down that lowers the charge before the Pods stop breaks it.
+\* to the admitted count. For a Job that is not elastic, the admitted
+\* count is the charge. For the elastic Job, it is the largest admitted
+\* count of its charged slots: after a scale-down in place, the charge is
+\* lower, and the extra Pods run until the Job controller deletes them.
+\* Origin: upstream intent. For the scale-down of the elastic Job: KEP-77,
+\* Story 1, and PR #6395 (see CapacitySafety).
 RunOnlyWithinAdmission ==
     \A j \in Jobs :
-        running[j] > 0 => running[j] <= JobCharge(j)
+        running[j] > 0 => running[j] <= JobAdmittedCount(j)
 
 \* A Job runs only for an admitted Workload, or while Kueue stops it after
 \* an eviction.
@@ -840,15 +867,19 @@ InactiveNeverAdmitted ==
 
 \* The quota of w is uncharged only when its Job has no running Pods.
 \* Origin: upstream intent (reconcileEvicted).
-\* For the elastic Job: the charge of the Job drops only to a value that
-\* still covers its running Pods. Without an elastic Job, this is "the
-\* quota of w is uncharged only when its Job has no running Pods".
+\* For the elastic Job: the admitted count of the Job drops only to a value
+\* that still covers its running Pods. A scale-down in place lowers the
+\* charge, but not the admitted count (KEP-77, Story 1, see
+\* CapacitySafety). Without an elastic Job, this is "the quota of w is
+\* uncharged only when its Job has no running Pods".
 UnchargeOnlyWhenDrained ==
-    [][\A j \in Jobs : JobCharge(j)' < JobCharge(j) => running[j] <= JobCharge(j)']_vars
+    [][\A j \in Jobs :
+          JobAdmittedCount(j)' < JobAdmittedCount(j) => running[j] <= JobAdmittedCount(j)']_vars
 
 \* A Workload becomes finished only when its Job is done, or when the
-\* charge of the other Workloads of its Job still covers the running Pods
-\* (for a Workload that is not a slot: the Job has no running Pods).
+\* admitted count of the other Workloads of its Job still covers the
+\* running Pods (for a Workload that is not a slot: the Job has no running
+\* Pods).
 \* Origin: upstream intent: Kueue finishes the old slice only after the
 \* admission patch of the new slice
 \* (https://github.com/kubernetes-sigs/kueue/pull/11195), and an evicted
@@ -857,7 +888,7 @@ UnchargeOnlyWhenDrained ==
 SafeRetirement ==
     [][\A w \in Workloads :
           ~finished[w] /\ finished'[w] =>
-              jobDone[JobOf(w)] \/ running[JobOf(w)] <= JobCharge(JobOf(w))']_vars
+              jobDone[JobOf(w)] \/ running[JobOf(w)] <= JobAdmittedCount(JobOf(w))']_vars
 
 -----------------------------------------------------------------------------
 (* Temporal properties                                                     *)

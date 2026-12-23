@@ -98,6 +98,12 @@ FitsCreditTwice(w, n) ==
 \* MCLifecycle.broken-chain-any.cfg: SliceChainSound must fail.
 ReplacementTargetsAny(w) == {NoSlice} \cup Workloads
 
+\* Kueue removes the scheduling gate of the Pods of the elastic Job up to
+\* spec.parallelism, not up to the granted count.
+\* MCLifecycle.broken-pods-above-grant.cfg: RunOnlyWithinAdmission must
+\* fail.
+PodLimitParallelism(j) == parallelism[j]
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -139,6 +145,11 @@ NoScaleUp ==
     ~\E w \in Workloads :
         /\ IsSlice(w) /\ replFor[w] # NoSlice /\ reserved[w] /\ ~finished[w]
         /\ reserved[replFor[w]] /\ finished[replFor[w]]
+
+\* A scale-down of the elastic Job freed quota, and the running Pods of all
+\* Jobs exceed the nominal quota while the extra Pods still run (KEP-77,
+\* Story 1; see Lifecycle!CapacitySafety).
+NoScaleDownOvercommit == RunningPods <= Quota
 
 \* Kueue finished a slot of the elastic Job while the Job runs Pods.
 NoRetireWhileRunning ==

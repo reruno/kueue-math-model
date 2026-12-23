@@ -49,11 +49,6 @@
 (*       than an eviction, and removes the gate of a Pod (as finding 11 of *)
 (*       Controllers for the job reconciler). Override:                    *)
 (*       UngaterReadsCurrent. Configuration: finding-ungate-stale-copy.    *)
-(*   E5. ResizeAllowed: a scale-down changes the count of a slot with a    *)
-(*       reservation in place. The charge (the admission, capped at the    *)
-(*       count) drops before the Job controller deletes the extra Pods.    *)
-(*       Override: ResizeWaitsForPods. Configuration:                      *)
-(*       finding-scale-down-frees-quota.                                   *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors):                              *)
 (*   1. One elastic Job. Its slots are finite: when all slots exist, the   *)
@@ -278,11 +273,6 @@ UngateAllowed == TRUE
 \* FinishReplacedIfCharged.
 FinishReplacedAllowed(w) == TRUE
 
-\* The guard of the resize in place. Kueue does not wait for the Pods: a
-\* scale-down lowers the charge at once. Open finding E5. Override:
-\* ResizeWaitsForPods.
-ResizeAllowed(w) == TRUE
-
 -----------------------------------------------------------------------------
 (* Initial state                                                           *)
 
@@ -386,7 +376,10 @@ NormalizeFinish(w) ==
     /\ MarkWrite(w)
 
 \* The job reconciler changes the count of the selected slot in place to
-\* spec.parallelism (a strict update).
+\* spec.parallelism (a strict update). For a scale-down of a slot with a
+\* reservation, the charge drops at once, before the Job controller
+\* deletes the extra Pods (PodStopE). This is the intent of KEP-77, Story
+\* 1 (see Lifecycle!CanResize).
 \* @code: pkg/workloadslicing.Manager.resizeExistingSlice
 \* @code: pkg/workload.ApplyPodSetCounts
 ResizeSlice ==
@@ -395,7 +388,6 @@ ResizeSlice ==
     /\ \A v \in NormFinish : finished[v]
     /\ count[w] # parallelism[EJ]
     /\ StrictWrite(w)
-    /\ ResizeAllowed(w)
     /\ count' = [count EXCEPT ![w] = parallelism[EJ]]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
                    deleting, gone, dt, created, replFor>>

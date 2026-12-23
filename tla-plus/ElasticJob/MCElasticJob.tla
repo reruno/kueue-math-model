@@ -41,10 +41,6 @@ FinishReplacedIfCharged(w) == reserved[w] /\ ~evicted[w] /\ ~finished[w]
 \* The ungater removes the gate only while the Job runs.
 UngateWhenJobRuns == ~suspended[EJ]
 
-\* The job reconciler changes the count in place only if the running Pods
-\* stay within the charge after the change (Lifecycle!CanResize).
-ResizeWaitsForPods(w) == Contract!CanResize(w)
-
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -69,8 +65,11 @@ NoReplacementAdmitted ==
         /\ reserved[replFor[w]] /\ finished[replFor[w]]
 
 \* A scale-down changed the count of a slot with a reservation in place:
-\* the count is lower than the admission.
+\* the count is lower than the admission, and the extra Pods still run
+\* above the charge of the Job (the order of KEP-77, Story 1).
 NoScaleDownInPlace ==
-    ~\E w \in Slots : reserved[w] /\ ~finished[w] /\ count[w] < admission[w]
+    ~\E w \in Slots :
+        /\ reserved[w] /\ ~finished[w] /\ count[w] < admission[w]
+        /\ running[EJ] > Contract!JobCharge(EJ)
 
 =============================================================================
