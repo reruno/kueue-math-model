@@ -110,6 +110,11 @@
 (*      Admitted, which the Workload reconciler wrote after the copy.      *)
 (*      Override: PreemptKeepsAdmitted. Configuration:                     *)
 (*      finding-preempt-drops-admitted.                                    *)
+(*  14. PreemptAppliesToReleased: the eviction from an older cache copy    *)
+(*      writes the reservation again, after the Workload reconciler        *)
+(*      removed it because the queue stopped (UnreserveOnQueueStop).       *)
+(*      Override: PreemptAppliesIfReserved. Configuration:                 *)
+(*      finding-preempt-after-queue-stop.                                  *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors, so TLC can miss an issue):    *)
 (*   1. One admission patch per Workload is in flight at a time. In Kueue, *)
@@ -120,19 +125,20 @@
 (*      an extension (WorkloadDeletion, CQDeletion, WaitForPodsReady,      *)
 (*      TerminatingPods). The safety properties also use three Workloads   *)
 (*      (MCControllers.three.cfg), with the symmetry of the Workloads.     *)
-(*   3. The queue: BestEffortFIFO only. Only the Workload event handler    *)
-(*      moves inadmissible Workloads back (finished, inactive, back to     *)
-(*      pending, and a scale-down in place of an elastic slot). In Kueue,  *)
-(*      a worker moves them some time after the request; the model moves   *)
-(*      them at once. The other triggers (changes of a ClusterQueue, a     *)
-(*      ResourceFlavor, an AdmissionCheck, the retry time of the           *)
-(*      configurable preemption) and the requeue backoff are out of scope. *)
-(*      No periodic timer moves them back (see RequeueOnPatchFail).        *)
-(*      SchedulingEquivalenceHashing (Beta, on by default) is out of       *)
-(*      scope: a NoFit does not move the Workloads with the same           *)
-(*      scheduling hash to the inadmissible list. In this scope, two       *)
-(*      Workloads with the same count have the same hash, so the model     *)
-(*      misses some waits in the inadmissible list.                        *)
+(*   3. The queue: BestEffortFIFO only. Two kinds of events move the       *)
+(*      inadmissible Workloads back: the Workload event handler (finished, *)
+(*      inactive, back to pending, a scale-down in place of an elastic     *)
+(*      slot) and RetryInadmissible (a user changes the ClusterQueue, the  *)
+(*      ResourceFlavor, a Namespace or a LimitRange). In Kueue, a worker   *)
+(*      moves them some time after the request; the model moves them at    *)
+(*      once, and the pop cycle of a NoFit is one step (RejectNoFit). The  *)
+(*      triggers that need state that the model does not have are out of   *)
+(*      scope (see RetryInadmissible). The requeue backoff is out of       *)
+(*      scope: the model has no requeueState. No periodic timer moves them *)
+(*      back (see RequeueOnPatchFail). SchedulingEquivalenceHashing (Beta, *)
+(*      on by default): the scheduling hash of a Workload is its count and *)
+(*      its annotation replacement-for (Hash). The other fields of the     *)
+(*      hash are the same for all Workloads in this scope.                 *)
 (*   4. The model does not track the AdmissionCheck states. See            *)
 (*      WriteReservation.                                                  *)
 (*   5. With TerminatingPods, the Pods that a suspended Job deletes in the *)
@@ -148,7 +154,11 @@
 (*      does not help other integrations (JobSet, Pod groups) on any       *)
 (*      version.                                                           *)
 (*   7. ClusterQueue deletion: one ClusterQueue. It is not created again.  *)
-(*      The stop policy (Hold, HoldAndDrain) is out of scope.              *)
+(*      The stop policy (Hold, HoldAndDrain) is not a variable: a stop can *)
+(*      happen at any time. The model has its writes to a Workload         *)
+(*      (UnreserveOnQueueStop, and Evict for HoldAndDrain), but the queue  *)
+(*      manager still gives the Workloads of a stopped queue to the        *)
+(*      scheduler.                                                         *)
 (*   8. WaitForPodsReady: backoffLimitCount = 0 only, so a PodsReady       *)
 (*      timeout sets DeactivationTarget and never evicts. The model does   *)
 (*      not track PodsReady (a timeout can happen at any time for an       *)
@@ -325,6 +335,8 @@ VARIABLES
     \* @writes: call pkg/cache/queue.Manager.RemoveUnadmittedWorkload
     \* @writes: call pkg/cache/queue.Manager.Heads
     \* @writes: call pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
+    \* @writes: call pkg/cache/queue.Manager.UpdateClusterQueue
+    \* @writes: call pkg/cache/queue.workqueueRequeuer.reconcile
     queue,         \* queue[w]: "heap": the scheduler can pop w.
                    \*   "nom": the scheduler popped w in this cycle and
                    \*   did not assume it yet.
@@ -334,6 +346,14 @@ VARIABLES
                    \*   "out": the scheduler popped w, and the queue keeps
                    \*   the checkout until the patch result or the event.
                    \*   "none": w is not in the queue.
+    \* The bulk-move map of the ClusterQueue in the queue manager
+    \* (hashToBulkMoveReason, SchedulingEquivalenceHashing):
+    \* @writes: call pkg/cache/queue.ClusterQueue.handleInadmissibleHash
+    \* @writes: call pkg/cache/queue.workqueueRequeuer.reconcile
+    bulkMoved,     \* bulkMoved: the scheduling hashes (Hash) of the NoFit
+                   \* Workloads since the inadmissible Workloads last moved
+                   \* back to the heap. The queue puts a Workload with such
+                   \* a hash in the inadmissible list, not in the heap.
     \* The scheduler cache:
     \* @writes: call pkg/cache/scheduler.Cache.AddOrUpdateWorkload
     \* @writes: call pkg/cache/scheduler.Cache.UpdateWorkloadIfUnchanged
@@ -396,7 +416,7 @@ wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt, created, replFor>>
 jobVars   == <<suspended, running, jobDone, statusActive, terminating,
               parallelism>>
-schedVars == <<queue, cache, inflight, copyDT, copyCount, preemptExpected>>
+schedVars == <<queue, bulkMoved, cache, inflight, copyDT, copyCount, preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, cqVars>>
 
@@ -612,6 +632,20 @@ RequeuesInadmissible(w) ==
        \/ CopyCharged(seen[w]) /\ Pending(w)
        \/ ScaledDownWhileReserved(w)
 
+\* The scheduling hash of w in the copy c (SchedulingEquivalenceHashing,
+\* Beta, on by default). The hash has the priority, the Pod template, the
+\* count and the requests of the PodSet, and the annotation
+\* replacement-for of a slot. Model assumption: all Workloads have the
+\* same priority and the same Pod template, and one Pod uses one unit of
+\* the one resource. So two Workloads with the same count have the same
+\* hash, except a slot with replacement-for. With different counts, the
+\* hashes differ: the configurations with counts 1..2 check both cases.
+\* @code: pkg/workload.computeSchedulingHash
+Hash(c, w) == <<c.count, replFor[w]>>
+
+\* All hashes.
+Hashes == (0..MaxCount) \X (Workloads \cup {NoSlice})
+
 \* The queue entry of w after the event handler handles the update from
 \* seen[w] to Obj(w). The queue does not push a Workload that the
 \* scheduler checked out. An inadmissible Workload stays inadmissible if
@@ -619,11 +653,13 @@ RequeuesInadmissible(w) ==
 \* scheduler popped in this cycle ("nom") stays with the scheduler. The
 \* queue manager adds no Workload to a ClusterQueue that it removed. An
 \* update from a finished copy takes the default branch of handleUpdate,
-\* which does not change the queue.
+\* which does not change the queue. A Workload that is not in the heap,
+\* and whose hash a NoFit moved to the inadmissible list (bulkMoved), goes
+\* to the inadmissible list (BestEffortFIFO).
 \* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
 \* @code: pkg/cache/queue.ClusterQueue.PushOrUpdate
-\* Note: PushOrUpdate examines HasInflight, admissibilityStatusChanged and
-\*       UpdateInadmissible.
+\* Note: PushOrUpdate examines HasInflight, admissibilityStatusChanged,
+\*       UpdateInadmissible and hashToBulkMoveReason.
 QueueAfterEvent(w) ==
     IF queue[w] = "nom" THEN "nom"
     ELSE IF gone[w] \/ finished[w] \/ ~active[w] \/ cqMem = "none" THEN "none"
@@ -632,6 +668,7 @@ QueueAfterEvent(w) ==
     ELSE IF queue[w] = "out" THEN "out"
     ELSE IF queue[w] = "inadm" /\ CopyPending(seen[w])
             /\ seen[w].evicted = evicted[w] THEN "inadm"
+    ELSE IF queue[w] # "heap" /\ Hash(Obj(w), w) \in bulkMoved THEN "inadm"
     ELSE "heap"
 
 \* An SSA of the scheduler from its copy of w applies to the current
@@ -714,18 +751,27 @@ RequeueAfterFail(w) ==
 RequeueOnPatchFail(w) == FALSE
 
 \* The queue after a step of w: q for w. If move, the queue moves the
-\* inadmissible Workloads back to the heap.
+\* inadmissible Workloads back to the heap, also w if q is "inadm" (the
+\* worker runs after the step of w).
 QueueMove(w, q, move) ==
     [v \in Workloads |->
-        IF v = w THEN q
-        ELSE IF move /\ queue[v] = "inadm" THEN "heap"
-        ELSE queue[v]]
+        LET x == IF v = w THEN q ELSE queue[v]
+        IN  IF move /\ x = "inadm" THEN "heap" ELSE x]
+
+\* The bulk-move map after a step: a move back to the heap clears it.
+\* @code: pkg/cache/queue.queueInadmissibleWorkloadsWithRetry
+\* Note: queueInadmissibleWorkloadsWithRetry clears hashToBulkMoveReason
+\*       before it moves the Workloads.
+BulkAfter(move) == IF move THEN {} ELSE bulkMoved
 
 \* The queue after a failed patch of w: q for w, and the inadmissible
 \* Workloads move back if RequeueOnPatchFail(w) and the scheduler removes
 \* the assumed entry of w.
 QueueAfterFail(w, q) ==
     QueueMove(w, q, RequeueOnPatchFail(w) /\ cache[w] = "assumed")
+
+\* The bulk-move map after a failed patch of w (see QueueAfterFail).
+BulkAfterFail(w) == BulkAfter(RequeueOnPatchFail(w) /\ cache[w] = "assumed")
 
 \* The queue entry of w after a pop that does not fit. NoFit is not an
 \* immediate requeue for BestEffortFIFO, so w goes to the inadmissible
@@ -734,6 +780,28 @@ QueueAfterFail(w, q) ==
 \* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
 \* Note: requeueAndUpdate calls RequeueWorkload.
 RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) THEN "inadm" ELSE "none"
+
+\* The queue after a pop of w that does not fit. If w goes to the
+\* inadmissible list, the queue also moves the Workloads in the heap with
+\* the same hash there (SchedulingEquivalenceHashing, BestEffortFIFO). The
+\* heap holds the copy of the last event (seen).
+\* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
+\* @code: pkg/cache/queue.ClusterQueue.handleInadmissibleHash
+\* Note: requeueIfNotPresent calls handleInadmissibleHash for the reason
+\*       NoFit, after InsertInadmissible.
+QueueAfterNoFit(w) ==
+    LET q == RequeueAfterNoFit(w)
+        h == Hash(seen[w], w)
+    IN  [v \in Workloads |->
+            IF v = w THEN q
+            ELSE IF q = "inadm" /\ queue[v] = "heap" /\ Hash(seen[v], v) = h
+            THEN "inadm"
+            ELSE queue[v]]
+
+\* The bulk-move map after a pop of w that does not fit.
+BulkAfterNoFit(w) ==
+    IF RequeueAfterNoFit(w) = "inadm" THEN bulkMoved \cup {Hash(seen[w], w)}
+    ELSE bulkMoved
 
 \* The job reconciler removes the finalizer of a deleted Workload when the
 \* Job is suspended (or done). It does not examine status.active:
@@ -850,6 +918,23 @@ PreemptDT(w) == CacheCopy(w).dt
 \* finished Workload is free. Override: PreemptAppliesIfNotFinished.
 PreemptApplies(w) == TRUE
 
+\* The eviction write of the preemptor applies to the current Workload,
+\* also when the Workload reconciler removed its reservation after the
+\* copy, because its queue stopped (UnreserveOnQueueStop). The apply has
+\* status.admission and QuotaReserved=True of the copy. The field manager
+\* kueue-admission owns them (markUnadmitted wrote them with the same
+\* manager), so the apply writes the reservation again, with Evicted.
+\* @code: pkg/scheduler/preemption.Preemptor.IssuePreemptions
+\* @code: pkg/controller/core.WorkloadReconciler.markUnadmitted
+\* @code: pkg/workload/patching.admissionStatusPatch
+\* Note: markUnadmitted calls PatchAdmissionStatus, which uses the field
+\*       manager constants.AdmissionName, as Evict does.
+\*       admissionStatusPatch copies status.admission and the
+\*       admissionManagedConditions of the copy.
+\* Open finding 14: in the contract, only the scheduler reserves quota.
+\* Override: PreemptAppliesIfReserved.
+PreemptAppliesToReleased(w) == TRUE
+
 \* The Admitted value that the eviction write of the preemptor gives w:
 \* the value of its cache copy. The field manager kueue-admission owns
 \* Admitted (syncAdmittedCondition wrote it with the same manager), so the
@@ -928,6 +1013,7 @@ Init ==
     /\ terminating  = [j \in Jobs |-> 0]
     /\ parallelism  = [j \in Jobs |-> count[j]]
     /\ queue        = [w \in Workloads |-> IF created[w] THEN "heap" ELSE "none"]
+    /\ bulkMoved    = {}
     /\ cache        = [w \in Workloads |-> "none"]
     /\ inflight     = [w \in Workloads |-> FALSE]
     /\ copyDT       = [w \in Workloads |-> FALSE]
@@ -955,8 +1041,8 @@ Pop(w) ==
     /\ queue'     = [queue     EXCEPT ![w] = "nom"]
     /\ copyDT'    = [copyDT    EXCEPT ![w] = seen[w].dt]
     /\ copyCount' = [copyCount EXCEPT ![w] = seen[w].count]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, preemptExpected, seen, stale,
-                   cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, preemptExpected, seen,
+                   stale, cqVars>>
 
 \* The scheduler assumes the popped w in the cache, if the cache accepts it
 \* (CQAcceptsAssume). It starts the admission patch in a goroutine. The
@@ -971,7 +1057,8 @@ Assume(w) ==
     /\ queue'    = [queue    EXCEPT ![w] = "out"]
     /\ cache'    = [cache    EXCEPT ![w] = "assumed"]
     /\ inflight' = [inflight EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<wlVars, jobVars, copyDT, copyCount, preemptExpected, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, copyDT, copyCount, preemptExpected, seen, stale,
+                   cqVars>>
 
 \* The cache does not accept the popped w, because the ClusterQueue is
 \* gone from the cache (or, with the override, terminating). The admission
@@ -987,7 +1074,7 @@ AssumeFails(w) ==
     /\ queue[w] = "nom" /\ ~CQAcceptsAssume
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterFail(w)]
     /\ copyDT' = [copyDT EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyCount, preemptExpected,
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyCount, preemptExpected,
                    seen, stale, cqVars>>
 
 \* The scheduler pops w, but the cache already charges w. The scheduler
@@ -996,8 +1083,8 @@ AssumeFails(w) ==
 DropAccounted(w) ==
     /\ HeadOfActiveCQ(w) /\ cache[w] # "none"
     /\ queue' = [queue EXCEPT ![w] = "none"]
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, copyCount, preemptExpected, seen,
-                   stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyDT, copyCount,
+                   preemptExpected, seen, stale, cqVars>>
 
 \* The NoFit write applies if the Workload exists. It has no
 \* resourceVersion, so it also applies to a Workload that changed after
@@ -1040,7 +1127,8 @@ NoFitWriteApplies(w) == ~gone[w]
 RejectNoFit(w) ==
     /\ NewHead(w)
     /\ ~FitsSnapshot(w)
-    /\ queue' = [queue EXCEPT ![w] = RequeueAfterNoFit(w)]
+    /\ queue' = QueueAfterNoFit(w)
+    /\ bulkMoved' = BulkAfterNoFit(w)
     /\ IF ~NoFitWriteApplies(w)
        THEN UNCHANGED wlVars
        ELSE /\ Contract!ClearReservation(w)
@@ -1094,6 +1182,7 @@ EndPatch(w) ==
 AfterPatchError(w) ==
     /\ cache' = [cache EXCEPT ![w] = IF @ = "assumed" THEN "none" ELSE @]
     /\ queue' = QueueAfterFail(w, RequeueAfterFail(w))
+    /\ bulkMoved' = BulkAfterFail(w)
 
 \* The admission patch succeeds. The assumed entry stays in the cache until
 \* the event handler replaces it. The goroutine marks an eviction of w by
@@ -1112,7 +1201,7 @@ PatchSucceeds(w) ==
     /\ PatchCommits(w)
     /\ EndPatch(w)
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<jobVars, queue, cache, seen, cqVars>>
+    /\ UNCHANGED <<jobVars, queue, bulkMoved, cache, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The admission patch fails, and the API server did not commit it. The
@@ -1183,7 +1272,7 @@ Preempt(w) ==
     /\ cache[w] # "none" /\ ~Covered(w) /\ ~gone[w]
     /\ cache[w] = "assumed" => EvictInFlight
     /\ PreemptionObserved(w)
-    /\ PreemptApplies(w)
+    /\ PreemptApplies(w) /\ PreemptAppliesToReleased(w)
     /\ c.reserved /\ ~c.evicted /\ ~c.finished
     /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
     /\ admission' = [admission EXCEPT ![w] = c.admission]
@@ -1192,8 +1281,8 @@ Preempt(w) ==
     /\ finished'  = [finished  EXCEPT ![w] = c.finished]
     /\ dt'        = [dt        EXCEPT ![w] = PreemptDT(w)]
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<count, active, created, replFor, deleting, gone, jobVars, queue, cache,
-                   inflight, copyDT, copyCount, seen, cqVars>>
+    /\ UNCHANGED <<count, active, created, replFor, deleting, gone, jobVars, queue,
+                   bulkMoved, cache, inflight, copyDT, copyCount, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The preemptor selects w as a target again, and the cache copy of w is
@@ -1206,8 +1295,8 @@ ObservePreemption(w) ==
     /\ preemptExpected[w]
     /\ cache[w] # "none" /\ ~Covered(w) /\ CacheCopy(w).evicted
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, queue, cache, inflight, copyDT, copyCount, seen, stale,
-                   cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, queue, bulkMoved, cache, inflight, copyDT, copyCount,
+                   seen, stale, cqVars>>
 
 -----------------------------------------------------------------------------
 (* The Workload event handler                                              *)
@@ -1244,9 +1333,55 @@ HandleEvent(w) ==
     /\ stale' = [stale EXCEPT ![w] = FALSE]
     /\ cache' = [cache EXCEPT ![w] = CacheAfterEvent(w)]
     /\ queue' = QueueMove(w, QueueAfterEvent(w), RequeuesInadmissible(w))
+    /\ bulkMoved' = BulkAfter(RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
     /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, copyCount, cqVars>>
+
+-----------------------------------------------------------------------------
+(* The requeue triggers outside the Workloads                              *)
+
+\* A user changes an object other than a Workload, and Kueue moves the
+\* inadmissible Workloads of the ClusterQueue back to the heap. The
+\* change does not change a fact of the model:
+\*   - the spec of the ClusterQueue, with the same nominal quota (for
+\*     example its preemption policy);
+\*   - the nodeLabels, nodeTaints or tolerations of the ResourceFlavor;
+\*   - the labels of a namespace that starts to match the
+\*     namespaceSelector of the ClusterQueue;
+\*   - a LimitRange in a namespace with pending Workloads.
+\* The worker of the requeue moves all inadmissible Workloads and clears
+\* the bulk-move map. The model moves them at once (see "Model limits" in
+\* the header). The update event of a deleted ClusterQueue does not
+\* requeue, but the other triggers can come while the ClusterQueue is
+\* terminating. The queue manager has no ClusterQueue after its delete
+\* event, so then nothing moves.
+\* Not in scope (the triggers need state that the model does not have): a
+\* ClusterQueue that becomes active (a ResourceFlavor, an AdmissionCheck
+\* or a Topology that a user creates or deletes), a Cohort, a
+\* PreemptionConfig and the retry time of the configurable preemption
+\* (ConfigurablePreemptions, Alpha, off by default), DRA and TAS.
+\* @env: user: the user changes the ClusterQueue, the ResourceFlavor, a
+\*       Namespace or a LimitRange.
+\* @code: pkg/controller/core.ClusterQueueReconciler.Update
+\* @code: pkg/cache/queue.Manager.UpdateClusterQueue
+\* @code: pkg/controller/core.ResourceFlavorReconciler.Update
+\* @code: pkg/controller/core.cqNamespaceHandler.Update
+\* @code: pkg/controller/core.resourceUpdatesHandler.retryInadmissibleForNamespace
+\* @code: pkg/cache/queue.NotifyRetryInadmissible
+\* @code: pkg/cache/queue.workqueueRequeuer.reconcile
+\* @code: pkg/cache/queue.requeueWorkloadsCQWithRetry
+\* @code: pkg/cache/queue.queueInadmissibleWorkloadsWithRetry
+\* Note: ClusterQueueReconciler.Update requeues if
+\*       clusterQueueSpecOrQuotaUpdated. ResourceFlavorReconciler.Update
+\*       requeues if flavorSchedulingFieldsChanged.
+RetryInadmissible ==
+    /\ cqMem # "none"
+    /\ (\E v \in Workloads : queue[v] = "inadm") \/ bulkMoved # {}
+    /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
+    /\ bulkMoved' = {}
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, copyCount, preemptExpected,
+                   seen, stale, cqVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors. They are the    *)
@@ -1277,6 +1412,37 @@ Evict(w) ==
     /\ Contract!Evict(w)
     /\ StrictWrite(w)
     /\ UNCHANGED codeVars
+    /\ MarkWrite(w)
+
+\* The Workload reconciler examines only w when it removes the reservation
+\* of w for a stopped queue. It does not examine the other slots of an
+\* elastic Job. Open finding E7 of ElasticJob: the Job of a new slot that
+\* is not admitted still runs the Pods of the older slot, which Kueue
+\* finished after the reservation of the new slot. The release frees the
+\* quota of the running Pods. Override: UnreserveIfCovered.
+UnreserveAllowed(w) == TRUE
+
+\* The Workload reconciler removes the reservation of a Workload that is
+\* not admitted, because its LocalQueue or ClusterQueue is stopped,
+\* terminating or missing. It reads seen[w] and writes with a strict
+\* patch. The queue state is not modeled, so the step can happen at any
+\* time: a user can stop or delete a queue at any time. It is the step
+\* Lifecycle!UnreserveOnQueueStop, without the guard CanUnreserve
+\* (UnreserveAllowed).
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileOnLocalQueueActiveState
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileOnClusterQueueActiveState
+\* @code: pkg/controller/core.WorkloadReconciler.markUnadmitted
+\* @code: pkg/workload.UnsetQuotaReservationWithCondition
+\* Note: reconcileQuotaReserved calls the two queue checks.
+\*       markUnadmitted calls PatchAdmissionStatus with the default
+\*       options (strict).
+UnreserveOnQueueStop(w) ==
+    /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
+    /\ UnreserveAllowed(w)
+    /\ StrictWrite(w)
+    /\ Contract!ClearReservation(w)
+    /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, gone, dt,
+                   jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The Workload reconciler evicts an inactive Workload. In the same write,
@@ -1493,6 +1659,7 @@ HandleCQDelete ==
     /\ cache' = [w \in Workloads |-> "none"]
     /\ queue' = [w \in Workloads |->
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
+    /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, copyCount, preemptExpected, seen, stale,
                    cqObj>>
 
@@ -1581,7 +1748,7 @@ ProgressStep(w) ==
 DisruptionStep(w) ==
     \/ PatchFails(w) \/ PatchCommitsWithError(w) \/ Preempt(w)
     \/ ObservePreemption(w)
-    \/ Evict(w) \/ EvictInactive(w)
+    \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
     \/ StopJob(w) \/ PodStop(w) \/ PodGone(w) \/ ReleaseAfterEviction(w)
     \/ AssumeFails(w) \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
@@ -1590,9 +1757,15 @@ DisruptionStep(w) ==
 \* The deletion of the ClusterQueue and its cleanup steps.
 CQStep == DeleteCQ \/ ReconcileDeletedCQ \/ HandleCQDelete
 
+\* The requeue triggers outside the Workloads. ProgressSpec does not have
+\* them, so MCControllers.broken-no-requeue-trigger.cfg still shows that
+\* Progress depends on the triggers of the Workload event handler.
+QueueStep == RetryInadmissible
+
 Next ==
     \/ \E w \in Workloads : ProgressStep(w) \/ DisruptionStep(w)
     \/ CQStep
+    \/ QueueStep
     \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -1692,6 +1865,7 @@ TypeOK ==
     /\ statusActive \in [Jobs -> 0..MaxCount]
     /\ terminating  \in [Jobs -> Nat]
     /\ queue        \in [Workloads -> QueueStates]
+    /\ bulkMoved    \subseteq Hashes
     /\ cache        \in [Workloads -> CacheStates]
     /\ inflight     \in [Workloads -> BOOLEAN]
     /\ copyDT       \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
@@ -1804,9 +1978,10 @@ LocalLemmas(r) ==
     /\ r.admitted => r.reserved
     /\ r.reserved <=> r.admission # 0
     /\ r.reserved => r.admission = r.count
-    /\ pending => /\ r.running = 0
-                  /\ r.suspended \/ r.jobDone
-                  /\ r.jobDone => r.deleting
+    /\ ~r.admitted /\ ~r.finished =>
+           /\ r.running = 0
+           /\ r.suspended \/ r.jobDone
+           /\ r.jobDone => r.deleting
     /\ r.running > 0 => charged /\ r.running <= r.admission
     /\ ~r.suspended /\ ~r.jobDone => charged /\ (r.admitted \/ r.evicted)
     \* status.active and the terminating Pods.
@@ -1823,8 +1998,9 @@ LocalLemmas(r) ==
     /\ r.queue = "nom" => pending /\ r.cache = "none" /\ ~r.inflight
     /\ r.cache = "assumed" => r.inflight \/ r.reserved
     /\ r.queue = "out" => r.inflight \/ r.reserved
-    /\ r.queue = "heap" => pending \/ (charged /\ r.cache # "none")
-    /\ r.queue = "inadm" => pending /\ ~r.inflight
+    \* The bulk move of a NoFit (QueueAfterNoFit) also moves a Workload of
+    \* the heap with a patch in flight to the inadmissible list.
+    /\ r.queue \in {"heap", "inadm"} => pending \/ (charged /\ r.cache # "none")
     \* The preemptor.
     /\ r.preemptExpected => r.evicted
 
@@ -1854,13 +2030,15 @@ CopyLemmas(r) ==
            /\ ~r.reserved /\ r.evicted # r.seen.evicted =>
                   r.evicted /\ ~r.seen.active
     \* A copy with a reservation: the cache charges it. Only a strict write
-    \* (the release after an eviction) or the removal of the finalizer
+    \* (the release after an eviction, or the release of a Workload that is
+    \* not admitted when its queue stops) or the removal of the finalizer
     \* removes the reservation.
     /\ CopyCharged(r.seen) =>
            /\ ~r.inflight
            /\ r.seen.evicted => r.evicted
            /\ r.reserved => (r.seen.admitted => r.admitted)
-           /\ ~r.reserved => (r.seen.evicted /\ ~r.finished) \/ r.gone
+           /\ ~r.reserved =>
+                  (~r.finished /\ (r.seen.evicted \/ ~r.seen.admitted)) \/ r.gone
            /\ r.finished => /\ r.reserved /\ r.evicted = r.seen.evicted
                             /\ r.admitted = r.seen.admitted
     \* The scheduler and the queue read seen.
@@ -1877,6 +2055,23 @@ CopyLemmas(r) ==
 \* filter the records before it adds the copy.
 ObjInv(r)   == LocalLemmas(r) /\ StoppingLemma(r)
 LocalInv(r) == ObjInv(r) /\ CopyLemmas(r) /\ CacheLemma(r)
+
+\* The Workloads that can keep a hash in the bulk-move map: a Workload in
+\* the inadmissible list (a NoFit put it there, or the hash keeps it
+\* there), a deleted Workload (the event of the deletion takes it out of
+\* the queue without a move back to the heap), or a Workload in the cache
+\* (the event of its reservation takes it out of the inadmissible list
+\* without a move back to the heap; the bulk move of a NoFit can put a
+\* Workload with a patch in flight in the list). Without an elastic Job,
+\* the count of a copy never changes.
+BulkHolders ==
+    {v \in Workloads : queue[v] = "inadm" \/ deleting[v] \/ cache[v] # "none"}
+
+\* Each hash in the bulk-move map is the hash of a Workload of
+\* BulkHolders: every other step that takes the last such Workload out of
+\* this set also moves the inadmissible Workloads back to the heap, which
+\* clears the map.
+BulkLemma == bulkMoved \subseteq {Hash(seen[v], v) : v \in BulkHolders}
 
 \* The lemmas about all Workloads and about the ClusterQueue.
 IndInvGlobal ==
@@ -1897,6 +2092,7 @@ IndInvGlobal ==
     \* Pop checks the quota in the snapshot. Until Assume, no step adds
     \* usage to the cache.
     /\ \A v \in Workloads : queue[v] = "nom" => FitsSnapshot(v)
+    /\ BulkLemma
 
 \* An inductive invariant: it holds in Init, and every step from a state
 \* that satisfies it reaches a state that satisfies it. It holds for the

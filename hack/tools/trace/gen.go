@@ -32,8 +32,10 @@ var (
 		"DeleteWorkload": "deleting",
 	}
 	// A test cannot make these steps: FailToStart needs a permanent API
-	// error, and Terminate is the stutter at the end.
-	droppedActions = map[string]bool{"FailToStart": true, "Terminate": true}
+	// error, UnreserveOnQueueStop needs a stopped queue (the model has no
+	// queue state, so it cannot tell when the test starts the queue
+	// again), and Terminate is the stutter at the end.
+	droppedActions = map[string]bool{"FailToStart": true, "UnreserveOnQueueStop": true, "Terminate": true}
 )
 
 // genStep is one step of a generated test: the test does action for the

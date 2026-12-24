@@ -81,6 +81,19 @@ PreemptAppliesIfNotFinished(w) == ~finished[w]
 \* condition of the API server.
 PreemptKeepsAdmitted(w) == admitted[w]
 
+\* Open finding 14 off: the eviction of the preemptor from a synced cache
+\* entry does not apply to a Workload without a reservation (for example,
+\* a strict apply that fails with a conflict, and a retry that reads the
+\* released Workload). The eviction of an assumed entry is finding 5
+\* (EvictInFlight).
+PreemptAppliesIfReserved(w) == reserved[w] \/ cache[w] = "assumed"
+
+\* Open finding E7 of ElasticJob off: the Workload reconciler removes the
+\* reservation of a slot for a stopped queue only if the other slots still
+\* cover the Job (Lifecycle!CanUnreserve). For a Workload that is not a
+\* slot, it changes nothing.
+UnreserveIfCovered(w) == Contract!CanUnreserve(w)
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -170,6 +183,19 @@ NoDeactivationDuringPatch ==
 
 \* A Workload that did not fit waits in the inadmissible list.
 NoInadmissibleWait == ~\E w \in Workloads : queue[w] = "inadm"
+
+\* The bulk move of a NoFit (SchedulingEquivalenceHashing) moves another
+\* Workload with the same hash from the heap to the inadmissible list,
+\* while its admission patch is in flight (the queue holds it again after
+\* a deactivation and a reactivation).
+NoBulkMoveDuringPatch == ~\E w \in Workloads : queue[w] = "inadm" /\ inflight[w]
+
+\* A user changes the ClusterQueue, the ResourceFlavor, a Namespace or a
+\* LimitRange, and the queue moves a Workload from the inadmissible list
+\* back to the heap (RetryInadmissible). It is an action property, because
+\* other steps reach the same state.
+NoRetryOfInadmissible ==
+    [][RetryInadmissible => \A w \in Workloads : queue[w] # "inadm"]_vars
 
 \* All Workloads finish.
 NotAllFinished == ~Done
@@ -364,6 +390,11 @@ AssignLocal(f) ==
     /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
     /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]
+    \* Every set that satisfies BulkLemma.
+    /\ bulkMoved    \in SUBSET {Hash(f[v].seen, v) :
+                                 v \in {x \in Workloads :
+                                          f[x].queue = "inadm" \/ f[x].deleting
+                                                 \/ f[x].cache # "none"}}
     \* Without CQDeletion, only one value is possible (IndInvGlobal). The
     \* sets are small, so that TLC does not test the other values.
     /\ cqObj        \in IF CQDeletion THEN CQObjStates ELSE {"live"}

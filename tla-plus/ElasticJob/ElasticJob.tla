@@ -56,6 +56,12 @@
 (*       reserved slot is never finished, and it keeps its quota until the *)
 (*       Job is deleted. Override: DoneFinishesListed. Configuration:      *)
 (*       finding-done-job-keeps-slot (ElasticProgressSpec).                *)
+(*   E7. UnreserveAllowed (see Controllers): with AdmissionChecks, the     *)
+(*       Workload reconciler removes the reservation of a new slot that is *)
+(*       not admitted when its queue stops. The Job still runs the Pods of *)
+(*       the older slot, which Kueue finished after the reservation of the *)
+(*       new slot. The Job runs with no charged slot. Override:            *)
+(*       UnreserveIfCovered. Configuration: finding-unreserve-new-slot.    *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors):                              *)
 (*   1. One elastic Job. Its slots are finite: when all slots exist, the   *)
@@ -572,8 +578,9 @@ WorkloadStep(w) ==
     \/ FinishReplaced(w) \/ FinishReplacedFails(w)
     \/ /\ \/ Assume(w) \/ DropAccounted(w) \/ RejectNoFit(w) \/ HandleEvent(w)
           \/ AdmitAfterChecks(w) \/ Preempt(w) \/ ObservePreemption(w)
-          \/ Evict(w) \/ EvictInactive(w) \/ Deactivate(w) \/ Reactivate(w)
-          \/ TriggerDeactivation(w) \/ DeactivateByTarget(w) \/ DeleteWorkload(w)
+          \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
+          \/ Deactivate(w) \/ Reactivate(w) \/ TriggerDeactivation(w)
+          \/ DeactivateByTarget(w) \/ DeleteWorkload(w)
        /\ UNCHANGED elasticVars
 
 \* The steps of the job reconciler and of the Pods of a Job that is not
@@ -601,6 +608,7 @@ ElasticNext ==
     \/ \E w \in Workloads : WorkloadStep(w) \/ OtherJobStep(w)
     \/ ElasticJobStep
     \/ CQStep /\ UNCHANGED elasticVars
+    \/ QueueStep /\ UNCHANGED elasticVars
     \/ ElasticTerminate
 
 ElasticSpec == ElasticInit /\ [][ElasticNext]_allVars

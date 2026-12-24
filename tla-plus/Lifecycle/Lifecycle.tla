@@ -312,6 +312,14 @@ CanRetire(w) ==
         /\ ~suspended[j] /\ ~jobDone[j] =>
                \E v \in SlicesOf(j) \ {w} : Charged(v) /\ (admitted[v] \/ evicted[v])
 
+\* Kueue removes the reservation of the slot w that is not admitted
+\* (UnreserveOnQueueStop) only if the other slots still cover the Job, as
+\* for a finish (CanRetire): the Job of a slot that is not admitted can
+\* run with the Pods of an older slot that Kueue finished after the
+\* reservation of w. A Workload that is not a slot and is not admitted has
+\* no running Job.
+CanUnreserve(w) == IsSlice(w) => CanRetire(w)
+
 -----------------------------------------------------------------------------
 (* Initial state: the job reconciler created a Workload for each suspended *)
 (* Job. The webhook creates the Job suspended.                             *)
@@ -388,7 +396,9 @@ AdmitAfterChecks(w) ==
                    deleting, created, replFor, jobVars>>
 
 \* A component evicts a reserved w for any reason: preemption, PodsReady
-\* timeout, a Retry check, or a stopped queue. Evicted=True, the checks go
+\* timeout, a Retry check, or a stopped queue with HoldAndDrain (only for
+\* an admitted w; UnreserveOnQueueStop is the step for a w that is not
+\* admitted). Evicted=True, the checks go
 \* back to Pending, the quota stays reserved. Admitted does not change: it
 \* becomes False only in the release write (ReleaseAfterEviction). The
 \* preemption policy is not modeled, so an eviction can happen at any time.
@@ -411,6 +421,21 @@ EvictInactive(w) ==
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
                    deleting, created, replFor, jobVars>>
+
+\* The Workload reconciler removes the reservation of a w that is not
+\* admitted, because its LocalQueue or ClusterQueue is stopped,
+\* terminating or missing. It does not set Evicted, and it does not wait
+\* for the Job to stop: the Job of a w that is not admitted does not run.
+\* Kueue does not examine Evicted here, so an evicted w gets the same
+\* step, and Evicted stays True until the next reservation. The queue
+\* state is not modeled, so the step can happen at any time, as Evict
+\* can. For a slot of the elastic Job, see CanUnreserve.
+UnreserveOnQueueStop(w) ==
+    /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
+    /\ CanUnreserve(w)
+    /\ ClearReservation(w)
+    /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
+                   replFor, jobVars>>
 
 \* A user, or Kueue for a DeactivationTarget, sets spec.active=false. A
 \* user can also do it for a finished Workload. Then Kueue does nothing,
@@ -627,7 +652,7 @@ ProgressStep(w) ==
 
 \* The events that disrupt a Workload, and their cleanup steps.
 DisruptionStep(w) ==
-    \/ Evict(w) \/ EvictInactive(w)
+    \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
     \/ StopJob(w) \/ PodStop(w) \/ ReleaseAfterEviction(w)
     \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
@@ -821,7 +846,10 @@ ElasticJobLemma(j) ==
 \* The part of IndInv after TypeOK. The extra conjuncts are lemmas that
 \* the proof needs. A deleted Workload without a reservation can have a
 \* done Job: Kueue removes the finalizer before it examines the Job
-\* (reconcileDeletedWorkload comes before reconcileFinishedJob).
+\* (reconcileDeletedWorkload comes before reconcileFinishedJob). The lemma
+\* about a Workload that is not admitted covers a pending Workload, and a
+\* reserved Workload whose Job did not start in this reservation (the
+\* release of UnreserveOnQueueStop does not wait for the Job).
 IndBody ==
     /\ QuotaSafety
     /\ RunOnlyWithinAdmission
@@ -830,7 +858,7 @@ IndBody ==
     /\ SliceChainSound
     /\ \A w \in Workloads :
         /\ AdmissionLemma(w)
-        /\ ~IsSlice(w) /\ Pending(w) =>
+        /\ ~IsSlice(w) /\ ~admitted[w] /\ ~finished[w] =>
                /\ running[w] = 0
                /\ suspended[w] \/ jobDone[w]
                /\ jobDone[w] => deleting[w]

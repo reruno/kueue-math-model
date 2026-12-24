@@ -112,7 +112,7 @@ reconciler write this way. A loose write has no resourceVersion: the
 admission patch, the NoFit write and the eviction of the preemptor. A
 loose write applies also when the Workload changed after the copy, and it
 sets all admission conditions to the values of the copy. Findings 2, 3
-(second outcome), 5, 6, 10, 12 and 13 come from this. Finding 11 comes
+(second outcome), 5, 6, 10, 12, 13 and 14 come from this. Finding 11 comes
 from a read of the copy before a write to another object (the Job).
 
 The refinement check (`PROPERTY ContractSpec`, with
@@ -177,7 +177,7 @@ invariant of the reachable states.
 
 #### Open findings
 
-The spec models the code. In 13 cases the code breaks the contract or
+The spec models the code. In 14 cases the code breaks the contract or
 a model requirement. The correct configurations turn each case off, with a
 contract override in `MCControllers.tla` or with a constant set to
 `FALSE`. Each case has a finding configuration that keeps the code
@@ -185,8 +185,10 @@ behavior of that case only, and must fail. The reports are drafts in
 `findings/` (gitignored). On 2026-12-21, a review confirmed cases 1 to 10
 against the code at `228b26ad`, the pin before the current one. The index
 of the evidence is `findings/evidence/INDEX.md`. Cases 11 to 13 came from
-the informer copy (`docs/informer-copy.md`). They have TLC traces and a
-check against the code at the pin, but no envtest trace yet.
+the informer copy (`docs/informer-copy.md`). Case 14 came from the fix of
+the errata about the release for a stopped queue (`UnreserveOnQueueStop`,
+2026-12-24). They have TLC traces and a check against the code at the
+pin, but no envtest trace yet.
 
 | # | Finding | Code | Turned off by | Finding configuration | Rule that fails |
 |---|---|---|---|---|---|
@@ -203,6 +205,7 @@ check against the code at the pin, but no envtest trace yet.
 | 11 | The preemptor evicts an admitted Workload. Before the informer delivers the eviction, the job reconciler reads the older copy (admitted, not evicted) and starts the Job. The Job write is strict on the Job only, so the API server accepts it. The next event stops the Job again. | `reconcileSuspendedJob`, `pkg/controller/jobframework/reconciler.go:820`; `startJob`, `reconciler.go:822` | `JobReadsCurrent` | `finding-job-reads-stale-copy` | `ContractSpec` (`CanStart`) |
 | 12 | The job reconciler finishes a Workload (after a permanent start error, or after the Job completes). Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy. The loose SSA of the same field manager removes `Finished` and sets `Evicted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `Finish`, `pkg/workload/finish.go:46` | `PreemptAppliesIfNotFinished` | `finding-preempt-finished` | `ContractSpec` (`Finished` is final) |
 | 13 | With AdmissionChecks, the Workload reconciler admits a Workload after its checks are Ready. Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy (not admitted). The loose SSA of the same field manager removes `Admitted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `syncAdmittedCondition`, `pkg/controller/core/workload_controller.go:837` | `PreemptKeepsAdmitted` | `finding-preempt-drops-admitted` | `ContractSpec` (`Evict` keeps `Admitted`) |
+| 14 | With AdmissionChecks, a Workload has a reservation and is not admitted. A user stops its queue, and the Workload reconciler removes the reservation without an eviction. Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy. The loose SSA of the same field manager writes `status.admission` and `QuotaReserved=True` again, with `Evicted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:584`; `markUnadmitted`, `pkg/controller/core/workload_controller.go:1459` | `PreemptAppliesIfReserved` | `finding-preempt-after-queue-stop` | `ContractSpec` (only `Reserve` reserves quota) |
 
 The override of finding 6 has two parts. A fix that keeps the assumed
 entry of an inactive Workload until the patch result must also requeue the
@@ -249,16 +252,32 @@ a time, from the top:
    refinement also use three Workloads (`MCControllers.three.cfg`, quota
    3), with the symmetry of the Workloads (about 27 minutes). All
    configurations have the informer lag.
-3. The queue models BestEffortFIFO only. Only the Workload event handler
-   moves inadmissible Workloads back. In Kueue, a worker moves them some
-   time after the request; the model moves them at once. Other triggers
-   (changes of a ClusterQueue, a ResourceFlavor or an AdmissionCheck, the
-   retry time of the configurable preemption) and the requeue backoff are
-   out of scope. No periodic timer moves them back at the ref.
-   `SchedulingEquivalenceHashing` (Beta, on by default) is out of scope: a
-   NoFit does not move the Workloads with the same scheduling hash to the
-   inadmissible list. `MCControllers.broken-no-requeue-trigger.cfg` shows
-   that `Progress` depends on the triggers.
+3. The queue models BestEffortFIFO only. Two kinds of events move the
+   inadmissible Workloads back to the heap: the Workload event handler,
+   and `RetryInadmissible` (2026-12-24): a user changes the ClusterQueue
+   (`clusterQueueSpecOrQuotaUpdated`), a ResourceFlavor
+   (`flavorSchedulingFieldsChanged`), a Namespace or a LimitRange. In
+   Kueue, a worker moves them some time after the request
+   (`NotifyRetryInadmissible`, `workqueueRequeuer`); the model moves them
+   at once. `SchedulingEquivalenceHashing` (Beta, on by default) is in the
+   model since 2026-12-24: a NoFit moves the Workloads in the heap with
+   the same scheduling hash to the inadmissible list (`bulkMoved`), and
+   the queue puts a Workload with such a hash there until the next move
+   back. In this scope, the hash is the count and the annotation
+   `replacement-for` (`Hash`). Still out of scope:
+   - The triggers that need state that the model does not have: a
+     ClusterQueue that becomes active (a ResourceFlavor, an AdmissionCheck
+     or a Topology that a user creates or deletes), Cohorts, the
+     configurable preemption (`ConfigurablePreemptions`, Alpha, off), DRA
+     and TAS.
+   - The requeue backoff (`backoffWaitingTimeExpired`, `requeueState`),
+     the namespace selector of the ClusterQueue, and the delay of the
+     worker. The pop cycle of a NoFit is one step (`RejectNoFit`), so a
+     move back during the cycle of the NoFit is not modeled.
+   No periodic timer moves the Workloads back at the ref.
+   `MCControllers.broken-no-requeue-trigger.cfg` shows that `Progress`
+   depends on the event handler triggers: `RetryInadmissible` is a user
+   step, so it has no fairness and is not in `ProgressNext`.
 4. The model does not track the AdmissionCheck states. Kueue writes
    `Admitted=True` in the reservation write when all checks of its pending
    copy are Ready. The model takes the checks of a pending copy as not all
@@ -272,12 +291,16 @@ a time, from the top:
    is on, the restore write of `Job.Stop` for a `batch/v1` Job fails while
    `status.active > 0`, so the finalizer stays until the Pods stop.
 7. ClusterQueue deletion: one ClusterQueue, and it is not created again.
-   The stop policy (`Hold`, `HoldAndDrain`) is out of scope. A scratch
-   copy of the model checked the stop policy with the same Pop and Assume
-   split. It found no violation (about 20 minutes of TLC). With a
+   The stop policy (`Hold`, `HoldAndDrain`) is not a variable. Since
+   2026-12-24 the model has the writes of a stop to a Workload at any
+   time: `UnreserveOnQueueStop` for a Workload that is not admitted, and
+   `Evict` for an admitted Workload with `HoldAndDrain`. The queue manager
+   still gives the Workloads of a stopped queue to the scheduler. A
+   scratch copy of the model checked the stop policy with the same Pop and
+   Assume split. It found no violation (about 20 minutes of TLC). With a
    held ClusterQueue, it found only a short race that breaks no rule: a
    Workload that the scheduler popped before the hold can still get a
-   reservation. To add the stop policy, port that copy.
+   reservation. To add the stop state, port that copy.
 8. WaitForPodsReady: `backoffLimitCount = 0` only, so a PodsReady timeout
    sets `DeactivationTarget` and never evicts. The model does not track
    `PodsReady` (a timeout can happen at any time for an admitted

@@ -169,38 +169,38 @@ copy.
 | `MCLifecycle.cfg` | 3 Workloads, quota 3, counts 1..2, no AdmissionChecks | 204,992 | No error: 7 invariants, 4 step properties, 3 liveness properties. |
 | `MCLifecycle.checks.cfg` | the same, with AdmissionChecks | 266,112 | No error. |
 | `MCLifecycle.progress.cfg` | the same, with AdmissionChecks, no disruptions | 1,737 | No error: `Progress`. |
-| `MCLifecycle.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 22,400 start states | No error: `IndInv` is inductive. |
-| `MCLifecycle.inductive-nochecks.cfg` | the same, no AdmissionChecks | 22,400 start states | No error. |
+| `MCLifecycle.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 16,356 start states | No error: `IndInv` is inductive. |
+| `MCLifecycle.inductive-nochecks.cfg` | the same, no AdmissionChecks | 16,356 start states | No error. |
 | `MCLifecycle.deletion.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, Workload deletion | 24,656 | No error: all invariants and properties, and `DeletionFreesQuota`. With 3 Workloads, the liveness check takes more than 10 minutes. |
-| `MCLifecycle.inductive-deletion.cfg` | 2 Workloads, quota 2, with AdmissionChecks, Workload deletion | 105,616 start states | No error. |
-| `MCLifecycle.elastic.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, with AdmissionChecks | 99,176 | No error: all invariants and properties, also `SliceChainSound` and `SafeRetirement`. |
+| `MCLifecycle.inductive-deletion.cfg` | 2 Workloads, quota 2, with AdmissionChecks, Workload deletion | 83,396 start states | No error. |
+| `MCLifecycle.elastic.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, with AdmissionChecks | 100,968 | No error: all invariants and properties, also `SliceChainSound` and `SafeRetirement`. |
 | `MCLifecycle.inductive-elastic.cfg` | the same | 136,702 start states | No error: `IndInv` with `ElasticJobLemma` is inductive. |
 | 17 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
-| 11 witness configurations | 2 or 3 Workloads, quota 2 | small to about 230,000 | Each scenario is reachable, as expected. |
+| 12 witness configurations | 2 or 3 Workloads, quota 2 | small to about 230,000 | Each scenario is reachable, as expected. |
 
 `Controllers` (all open findings turned off in the correct configurations):
 
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
 | `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures, `SYMMETRY` | 129,382 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties. |
-| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 124,541 | No error. |
+| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 126,663 | No error. |
 | `MCControllers.liveness.cfg` | the same as `MCControllers.cfg`, no symmetry | 258,368 | No error: 5 liveness properties of the contract and of the controllers, each with only the fairness that it needs (`...IfFair`). |
-| `MCControllers.checks-liveness.cfg` | the same as `MCControllers.checks.cfg`, no symmetry | 248,692 | No error. |
-| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 945,260 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
+| `MCControllers.checks-liveness.cfg` | the same as `MCControllers.checks.cfg`, no symmetry | 252,932 | No error. |
+| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 473,013 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
 | `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 75,874 | No error: the liveness properties. |
 | `MCControllers.three.cfg` (long) | 3 Workloads, quota 3, no AdmissionChecks, `SYMMETRY` | 27,268,012 | No error: the safety properties and `ContractSpec`. |
 | `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 488 | No error: `Progress` of the contract. |
-| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 1,105,671 | No error: `IndInv` is inductive. |
-| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 1,258,991 | No error. |
-| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 1,603,436 | No error: the safety properties, `IndInv` and `ContractSpec`. |
-| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 206,621 | No error: the liveness properties and `ContractDeletionFreesQuotaIfFair`. |
-| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 806,640 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
+| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 1,595,074 | No error: `IndInv` is inductive. |
+| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 2,261,602 | No error. |
+| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 824,397 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 219,293 | No error: the liveness properties and `ContractDeletionFreesQuotaIfFair`. |
+| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 404,023 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
 | `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 123,052 | No error: the liveness properties. |
-| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 1,152,792 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
+| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 576,822 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
 | `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 159,972 | No error: the liveness properties. |
 | 12 broken configurations | 2 Workloads, quota 2 | small to about 51,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
-| 7 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
-| 14 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
+| 9 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
+| 15 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
 
 `ElasticJob` (all open findings turned off in the correct configurations):
 
@@ -212,7 +212,7 @@ copy.
 | `MCElasticJob.errors.cfg` (long) | the same as `MCElasticJob.cfg`, with patch failures and 2 changes of `parallelism` | more than 4.7 million | Not finished. `make check-quick` runs a simulation of it. |
 | 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
 | 2 witness configurations | the same as `MCElasticJob.cfg` | about 2,600 to 3,100 | Each scenario is reachable, as expected. |
-| 5 finding configurations | the same, with 2 changes of `parallelism`, or `ElasticProgressSpec` for E6 | about 650 to 550,000 | Each open finding breaks its rule, as expected. |
+| 6 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7, or `ElasticProgressSpec` for E6 | about 650 to 550,000 | Each open finding breaks its rule, as expected. |
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
@@ -226,7 +226,7 @@ code needs separate evidence, for example a Go integration test.
 
 ### Open findings
 
-`Controllers` models the code. In 13 cases, the code breaks the
+`Controllers` models the code. In 14 cases, the code breaks the
 contract or a model requirement. `docs/roadmap.md` explains each case. The
 reports are local drafts in `findings/`. Each trace below is the one that
 TLC reports (quota 2).
@@ -247,6 +247,7 @@ TLC reports (quota 2).
 | 11 | `finding-job-reads-stale-copy` | w1 is admitted. The preemptor evicts w1. Before the informer delivers the eviction, the job reconciler reads the older copy of w1 (admitted, not evicted) and starts the Job. | `ContractSpec` |
 | 12 | `finding-preempt-finished` | w1 is admitted. Its Job cannot start, and Kueue finishes w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply removes `Finished`. | `ContractSpec` |
 | 13 | `finding-preempt-drops-admitted` | w1 is reserved, and its AdmissionChecks become Ready. Kueue admits w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply removes `Admitted`. | `ContractSpec` |
+| 14 | `finding-preempt-after-queue-stop` | w1 has a reservation, and its AdmissionChecks are not Ready. A user stops the LocalQueue, and the Workload reconciler removes the reservation of w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply writes the reservation again. | `ContractSpec` |
 
 The override of finding 6 has two parts: `DropFromCacheKeepAssumed` and
 `RequeueOnPatchFailAlways`. A fix that keeps the assumed entry must also
@@ -260,7 +261,7 @@ details.
 
 ### Open findings of `ElasticJob`
 
-`ElasticJob` models the code of the elastic jobs. In 5 cases, the code
+`ElasticJob` models the code of the elastic jobs. In 6 cases, the code
 breaks the contract or a model requirement. The header of
 `tla-plus/ElasticJob/ElasticJob.tla` explains each case. The reports are
 local drafts in `findings/`. Each trace uses the slots s1 and s2 of one
@@ -273,6 +274,7 @@ Job, with quota 2.
 | E3 | `finding-late-finish-replaced` | s2 replaces s1, and its admission patch commits. The preemptor evicts s2, and the job reconciler finishes s2. The user scales back, and the Job starts on s1. Then the goroutine of the admission finishes s1. The Job runs with no admitted slot. | `ContractRunOnlyWhenAdmitted` |
 | E4 | `finding-ungate-stale-copy` | s1 is admitted. The preemptor evicts s1. Before the informer delivers the eviction, the ungater reads the older copy of s1 and removes the gate of a new Pod. | `ContractSpec` |
 | E6 | `finding-done-job-keeps-slot` | s1 is admitted with an admission below its count, and the job reconciler creates s2 to replace it. The Job runs on s1 and completes. The job reconciler finishes s2, the slot that `EnsureWorkloadSlices` returns. Then it returns no slot, so it finishes nothing, and s1 keeps its quota for good. | `ContractJobCompletionFreesQuota` |
+| E7 | `finding-unreserve-new-slot` | s1 is admitted, and the Job runs one Pod. s2 replaces s1 and gets a reservation, but its AdmissionChecks are not Ready. Kueue finishes s1. A user stops the LocalQueue, and the Workload reconciler removes the reservation of s2. The Pod still runs with no charged slot. | `ContractRunOnlyWithinAdmission` |
 
 E5 is not a finding: a scale-down frees the quota at once, before the Job
 controller deletes the extra Pods. This is the intent upstream (KEP-77,

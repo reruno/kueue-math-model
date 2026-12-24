@@ -275,6 +275,7 @@ does not have, except `stale`).
 | `MarkFinished` | reuses the contract step, plus the guard `~deleting[w]` | The job reconciler takes the branch of `ReleaseDeleted` first. |
 | `AdmitAfterChecks` | keeps its own logic | `broken-admit-inactive` replaces the guard `AdmitsOnlyActive`. The override does not reach the contract step. |
 | `EvictInactive` | keeps its own logic | It also removes `DeactivationTarget`, and it runs again on an evicted Workload with `DeactivationTarget`. |
+| `UnreserveOnQueueStop` (2026-12-24) | keeps its own logic, with `Contract!ClearReservation` | The code has no guard `CanUnreserve` for a slot of the elastic Job (open finding E7, override `UnreserveIfCovered`). |
 | `ReleaseAfterEviction` | keeps its own logic | The guard is `JobInactive` (`status.active`), not `CanRelease` (the Pods). |
 
 `make check` gives the same state counts as before the change.

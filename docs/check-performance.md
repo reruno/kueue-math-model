@@ -242,6 +242,19 @@ much shorter. The large runs were 40 to 70% slower than in the logs of
 now 4 min 0 s), because the machine used almost 10 GB of swap. So
 compare the single runs, not only the total.
 
+## The extensions of 2026-12-24 (limits 3, 1 and 9)
+
+The work on the model limits 3, 1 and 9 of `Controllers` adds steps and
+lemmas. Each step makes the checks longer. This section records the
+times after each commit.
+
+| Commit | `make check` | Changed runs |
+|---|---|---|
+| Limit 3 and the queue stop (`UnreserveOnQueueStop`) | 15 min 8 s, 100 passed, 3 skipped (long). The 37 runs of `Lifecycle` came from the cache. | `MCControllers.inductive`: 1,595,074 start states (was 1,105,671), 6 min 31 s in the pool, 3 min 0 s alone. `MCControllers.inductive-nochecks`: 2,261,602 start states (was 1,258,991), 10 min 24 s in the pool, 4 min 29 s alone. It is now the longest run. |
+
+The inductive start states grow because the new variable `bulkMoved` and
+the weaker lemmas of the inadmissible list allow more start states.
+
 ## Tested and rejected
 
 - **More threads for the liveness check.** The temporal check runs its

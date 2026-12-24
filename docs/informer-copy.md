@@ -142,6 +142,7 @@ write. Each write kind is checked against the code at the ref.
 | `HandleEvent` | `seen[w]` and current | none (memory) | `pkg/controller/core.WorkloadReconciler.handleUpdate`, `handleDelete` | yes |
 | `AdmitAfterChecks` | copy = current | strict | `pkg/controller/core.WorkloadReconciler.syncAdmittedCondition`: `PatchAdmissionStatus` with the default options | yes |
 | `Evict` | copy = current | strict | `pkg/controller/core.WorkloadReconciler.reconcileQuotaReserved`: `workload.Evict` with the default options (`StrictApply: true` in `defaultEvictOptions`) | yes |
+| `UnreserveOnQueueStop` | copy = current | strict | `pkg/controller/core.WorkloadReconciler.markUnadmitted`: `PatchAdmissionStatus` with the default options | yes |
 | `EvictInactive` | copy = current | strict | `pkg/controller/core.WorkloadReconciler.reconcileInactive`: `workload.Evict` with the default options, or `clientutil.PatchStatus` (strict by default) | yes |
 | `TriggerDeactivation` | copy = current | strict | `pkg/controller/core.WorkloadReconciler.triggerDeactivation`: `PatchAdmissionStatus` with the default options | yes |
 | `DeactivateByTarget` | copy = current | strict | `pkg/controller/core.WorkloadReconciler.reconcileActive`: `clientutil.Patch` (strict by default) | yes |

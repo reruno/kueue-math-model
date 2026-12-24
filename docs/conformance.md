@@ -213,7 +213,8 @@ The generation has six parts:
    - Test steps: `Deactivate`, `Reactivate`, `Evict`, `PodStart`,
      `JobComplete`, `DeleteWorkload`.
    - Steps that a test cannot make: `FailToStart` (it needs a permanent
-     API error) and `Terminate`.
+     API error), `UnreserveOnQueueStop` (it needs a stopped queue, and
+     the model has no queue state) and `Terminate`.
    An unknown action stops the generator, so that a new action of the spec
    gets a group. `Reserve` of a deleted Workload is not a Kueue step for
    the generator: `Lifecycle` allows it for an admission patch in flight,

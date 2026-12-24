@@ -156,6 +156,14 @@ NoRetireWhileRunning ==
     ~\E w \in Workloads :
         IsSlice(w) /\ finished[w] /\ ~jobDone[JobOf(w)] /\ running[JobOf(w)] > 0
 
+\* The Workload reconciler removes a reservation without an eviction and
+\* without a deletion (UnreserveOnQueueStop). It is an action property:
+\* the state after the step is also reachable by other steps.
+NoReleaseWithoutEviction ==
+    [][\A w \in Workloads :
+          reserved[w] /\ ~reserved'[w] /\ ~finished'[w] =>
+              evicted[w] \/ deleting[w]]_vars
+
 -----------------------------------------------------------------------------
 (* Inductive check *)
 
