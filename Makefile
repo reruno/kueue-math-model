@@ -97,7 +97,8 @@ check: lint findings $(TLA_JAR)
 check-full: LINT_FLAGS := -strict
 check-full: lint findings tla
 
-# Check the open findings that each Controllers configuration keeps on.
+# Check the open findings that each Controllers, ElasticJob and Scheduler
+# configuration keeps on.
 findings:
 	@hack/check-findings.sh
 
