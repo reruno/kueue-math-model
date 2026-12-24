@@ -48,7 +48,9 @@
 (* configurations turn each one off with an override from MCTAS.tla:       *)
 (*   T1. UnreserveUnhealthy: the Workload reconciler removes the           *)
 (*       reservation of a Workload that is not admitted (a stopped queue), *)
-(*       and keeps status.unhealthyNodes. Override: UnreserveClearsNodes.  *)
+(*       and keeps status.unhealthyNodes. The node controller finds such a *)
+(*       Workload through an old Pod on the node. The entry stays until    *)
+(*       the next reservation. Override: UnreserveClearsNodes.             *)
 (*       Configuration: finding-stale-unhealthy-node.                      *)
 (*   T2. SecondPassPicksAnyNode: the second pass of the scheduler does not *)
 (*       examine the Pods of the Workload. If the failed node is Ready     *)
@@ -95,7 +97,9 @@
 (*   7. A run has at most FailBudget node failures.                        *)
 (*   8. The model has no Failed Pods. In Kueue, a Failed Pod with the node *)
 (*      in its nodeSelector also lets the node controller find the         *)
-(*      Workload for the node (ClearUnhealthy).                            *)
+(*      Workload for the node (FindsOn). A terminating Pod does the same   *)
+(*      in the model, so the model keeps these paths, but only while the   *)
+(*      old Pod uses a Pod slot.                                           *)
 (*                                                                         *)
 (* Deadlock check: in Spec, Deactivate or Reactivate is always enabled,    *)
 (* as in Lifecycle. ProgressSpec has no disruptions, and                   *)
@@ -364,14 +368,18 @@ Placements(w) ==
 
 \* The scheduler reserves quota for w and writes the topology assignment
 \* in the same status write. If no assignment fits, w stays pending
-\* (TopologyPlacementFailed).
+\* (TopologyPlacementFailed). The same write clears status.unhealthyNodes
+\* (TASReplaceMultipleFailedNodes is off).
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.AssignTopology
 \* @code: pkg/scheduler.Scheduler.admit
 \* @code: pkg/scheduler.Scheduler.assumeWorkload
+\* @code: pkg/scheduler.Scheduler.patchWorkloadAdmission
+\* @code: pkg/scheduler.updateUnhealthyNodesAfterTASReplacement
 Reserve(w) ==
     /\ \E A \in Placements(w) : assign' = [assign EXCEPT ![w] = A]
-    /\ UNCHANGED <<unhealthy, podVars, envVars>>
+    /\ unhealthy' = [unhealthy EXCEPT ![w] = NoNode]
+    /\ UNCHANGED <<podVars, envVars>>
     /\ Contract!Reserve(w)
 
 \* The second pass needs w: it is admitted, and its assignment names its
@@ -577,15 +585,27 @@ Ungate(w, n) ==
 -----------------------------------------------------------------------------
 (* Actions of the node failure controller                                  *)
 
-\* The node controller examines w for the NotReady node n: w has an
-\* assignment on n and is not finished or evicted (the index
-\* AdmittedWorkloadNodesKey), and w has no progressing Pod bound to n
-\* (TASReplaceNodeOnPodTermination).
+\* The node controller finds w for the node n in two ways. The index
+\* AdmittedWorkloadNodesKey lists the admitted Workloads with an
+\* assignment on n. The index of the Pods by the nodeSelector gives the
+\* Workloads with a Pod that has n in its nodeSelector (a late Pod): a
+\* pending, a running or a terminating Pod in the model (model limit 8).
+\* @code: pkg/controller/tas.nodeReconciler.getWorkloadsOnNodeFromTASAssignment
+\* @code: pkg/workload.TASAssignedNodeNames
+\* @code: pkg/controller/tas.nodeReconciler.getWorkloadsFromPodsOnNode
+FindsOn(w, n) ==
+    \/ admitted[w] /\ assign[w][n] > 0
+    \/ pend[w][n] + Bound(w, n) > 0
+
+\* The node controller examines w for the NotReady node n: it finds w
+\* (FindsOn), w is not finished or evicted, w has an assignment on n, and
+\* w has no progressing Pod bound to n (TASReplaceNodeOnPodTermination).
 \* @code: pkg/controller/tas.nodeReconciler.Reconcile
 \* @code: pkg/controller/tas.nodeReconciler.getWorkloadStatus
 \* @code: pkg/controller/tas.nodeReconciler.checkPodsOnNode
 UnhealthyOn(w, n) ==
     /\ ~ready[n]
+    /\ FindsOn(w, n)
     /\ reserved[w] /\ ~finished[w] /\ ~evicted[w]
     /\ assign[w][n] > 0
     /\ run[w][n] = 0
@@ -612,17 +632,14 @@ EvictOnSecondFailure(w, n) ==
     /\ Contract!Evict(w)
 
 \* The node of the unhealthy entry of w is Ready, and the node controller
-\* finds w for the node: the assignment of w names the node, or a Pod of w
-\* has the node in its nodeSelector (a late Pod). The node controller
-\* removes the entry.
-\* @code: pkg/controller/tas.nodeReconciler.getWorkloadsFromPodsOnNode
+\* finds w for the node (FindsOn). The node controller removes the entry.
 \* @code: pkg/controller/tas.nodeReconciler.handleHealthyNode
 \* @code: pkg/controller/tas.nodeReconciler.removeUnhealthyNodes
 ClearUnhealthy(w) ==
     /\ unhealthy[w] # NoNode
     /\ ~finished[w] /\ ~evicted[w]
     /\ ready[unhealthy[w]]
-    /\ assign[w][unhealthy[w]] > 0 \/ pend[w][unhealthy[w]] + Bound(w, unhealthy[w]) > 0
+    /\ FindsOn(w, unhealthy[w])
     /\ unhealthy' = [unhealthy EXCEPT ![w] = NoNode]
     /\ UNCHANGED <<wlVars, assign, jobVars, podVars, envVars>>
 
@@ -852,10 +869,15 @@ PodsWithinAssignment ==
 
 \* An unhealthy node entry exists only for a Workload with a reservation:
 \* each release of the reservation also resets it.
-\* Origin: upstream intent in the code. Each eviction resets
+\* Origin: upstream intent in the code. The entry names a node of the
+\* assignment of the reservation. Each eviction resets
 \* status.unhealthyNodes (workload.prepareForEviction calls
-\* resetUnhealthyNodes in pkg/workload/evict.go). A stale entry makes the
-\* next admission on that node need a second pass.
+\* resetUnhealthyNodes in pkg/workload/evict.go), and each admission write
+\* of the scheduler clears it (updateUnhealthyNodesAfterTASReplacement in
+\* pkg/scheduler/scheduler.go). So a stale entry stays only until the next
+\* reservation. While the Workload is pending, the entry makes
+\* AssignTopology skip the topology check of the preemption mode
+\* (pkg/scheduler/flavorassigner/flavorassigner.go).
 NoStaleUnhealthyNode ==
     \A w \in Workloads : unhealthy[w] # NoNode /\ ~finished[w] => reserved[w]
 
