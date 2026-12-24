@@ -899,14 +899,17 @@ ContractUnchargeOnlyWhenDrained == Contract!UnchargeOnlyWhenDrained
 -----------------------------------------------------------------------------
 (* The inductive invariant                                                 *)
 
-\* The lemmas of IndInv about the Pods of w. Without the first one, a
-\* Pod of a stopped Job can bind (MCTAS.broken-inductive-lemma.cfg).
+\* The lemmas of IndInv about the Pods of w. Without the first one, IndInv
+\* is not inductive (MCTAS.broken-inductive-lemma.cfg).
 PodLemma(w) ==
     /\ suspended[w] \/ jobDone[w] => gated[w] = 0 /\ pend[w] = Zero
     /\ Live(w) <= parallelism[w]
     /\ ~reserved[w] => pend[w] = Zero /\ gated[w] = 0
     /\ jobDone[w] => run[w] = Zero
     /\ ~Contract!Charged(w) => run[w] = Zero
+    \* The ungater sends a Pod only to a node with a free count, and the
+    \* second pass moves only a node without such Pods (the override of T2).
+    /\ \A n \in Nodes : pend[w][n] + run[w][n] <= assign[w][n]
 
 \* The lemmas of IndInv about the conditions of w. Each eviction resets
 \* status.unhealthyNodes, and the node controller skips an evicted

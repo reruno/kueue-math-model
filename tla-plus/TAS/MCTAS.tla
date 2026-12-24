@@ -77,13 +77,14 @@ BrokenNeedsSecondPass(w) == FALSE
 \* IndInv: LocalOK without the first lemma of PodLemma.
 NoLocalStopLemma(r) == TRUE
 
-\* IndInv: without the first lemma of PodLemma, a stopped Job can have
-\* Pods that do not run, and they can bind.
+\* IndInv: without the first lemma of PodLemma (a stopped Job has no
+\* gated or pending Pods), IndInv is not inductive.
 BrokenPodLemma(w) ==
     /\ Live(w) <= parallelism[w]
     /\ ~reserved[w] => pend[w] = Zero /\ gated[w] = 0
     /\ jobDone[w] => run[w] = Zero
     /\ ~Contract!Charged(w) => run[w] = Zero
+    /\ \A n \in Nodes : pend[w][n] + run[w][n] <= assign[w][n]
 
 -----------------------------------------------------------------------------
 (* Witnesses: each one must fail, to show that TLC reaches the scenario   *)
@@ -108,14 +109,16 @@ NoSpreadBan ==
 (* Liveness properties with their fairness                                 *)
 
 \* The Kueue steps that end an unhealthy node entry: the second pass, the
-\* node controller, and the steps that lead to the second pass (Admitted,
-\* or the eviction of an inactive Workload). A user can deactivate and
+\* node controller (also the step that fails the pending Pods, which the
+\* override of T2 waits for), and the steps that lead to the second pass
+\* (Admitted, or the eviction of an inactive Workload). A user can deactivate and
 \* reactivate w again and again, so the steps that need an active or an
 \* inactive Workload have strong fairness: the Workload reconciler handles
 \* each change of spec.active.
 ResolveFairness(w) ==
     /\ WF_vars(SecondPass(w))
     /\ WF_vars(ClearUnhealthy(w))
+    /\ WF_vars(\E n \in Nodes : FailLatePod(w, n))
     /\ SF_vars(AdmitAfterChecks(w))
     /\ SF_vars(EvictInactive(w))
 
@@ -156,7 +159,7 @@ LocalOK(r) ==
         /\ r.reserved => Total(r.assign) = r.admission
         /\ r.reserved /\ Required => InOneDomain(r.assign, ReqLevel)
         /\ ~r.reserved => r.assign = Zero
-        /\ \A n \in Nodes : r.run[n] <= r.assign[n]
+        /\ \A n \in Nodes : r.pend[n] + r.run[n] <= r.assign[n]
         /\ r.unhealthy # NoNode /\ ~r.finished => r.reserved
         /\ r.unhealthy # NoNode => r.assign[r.unhealthy] > 0 \/ r.finished
         /\ LocalStopLemma(r)
