@@ -24,7 +24,8 @@ ShortRun == TLCGet("level") <= ShortRunDepth
 -----------------------------------------------------------------------------
 (* Contract overrides *)
 
-\* The ungater reads the current Workload.
+\* The ungater reads the current Workloads: it selects the active slot and
+\* reads its counts from the current objects (open finding E4 off).
 UngaterReadsCurrent(w) == Obj(w)
 
 \* The admission patch applies only to an active slot that is not

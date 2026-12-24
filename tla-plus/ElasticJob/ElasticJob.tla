@@ -45,10 +45,13 @@
 (*       after the patch. The Job can run with no admitted slot.           *)
 (*       Override: FinishReplacedIfCharged. Configuration:                 *)
 (*       finding-late-finish-replaced.                                     *)
-(*   E4. UngaterCopy: the ungater reads an informer copy that is older     *)
+(*   E4. UngaterCopy: the ungater reads informer copies that are older     *)
 (*       than an eviction, and removes the gate of a Pod (as finding 11 of *)
-(*       Controllers for the job reconciler). Override:                    *)
-(*       UngaterReadsCurrent. Configuration: finding-ungate-stale-copy.    *)
+(*       Controllers for the job reconciler). An informer copy that is     *)
+(*       older than the admission of a newer slot also lets the ungater    *)
+(*       select the older slot, with a larger count after a scale-down.    *)
+(*       Override: UngaterReadsCurrent (the selection and the counts).     *)
+(*       Configuration: finding-ungate-stale-copy.                         *)
 (*   E6. DoneFinishSlots: for a done Job, the job reconciler finishes only *)
 (*       the slot that EnsureWorkloadSlices returns                        *)
 (*       (reconcileFinishedJob). If a scale-up of a slot with a            *)
@@ -277,20 +280,22 @@ StartTarget ==
            /\ Last(live) = r /\ JobCopy(r).admitted /\ ~JobCopy(r).deleting
         THEN r ELSE s
 
+\* The copy of a slot that the ungater reads: the informer copy (the cached
+\* client). Open finding E4: the copy can be older than an eviction, or
+\* older than the admission of a newer slot. Override: UngaterReadsCurrent.
+UngaterCopy(w) == seen[w]
+
 \* The active slot of the ungater: the latest admitted slot that is not
-\* finished and not evicted, in the informer. NoSlice if there is none.
+\* finished and not evicted, in the copies that the ungater reads. NoSlice
+\* if there is none. The ungater lists the slots one time: it selects the
+\* slot and reads its counts from the same copy (UngaterGrant).
 \* @code: pkg/workloadslicing.FindActiveWorkload
 \* @code: pkg/workloadslicing.FindLatestAdmittedWorkloadForSlice
 UngaterActive ==
     LET s == {w \in Slots :
-                 seen[w].created /\ seen[w].admitted /\ ~seen[w].finished
-                 /\ ~seen[w].evicted}
+                 LET c == UngaterCopy(w)
+                 IN  c.created /\ c.admitted /\ ~c.finished /\ ~c.evicted}
     IN  IF s = {} THEN NoSlice ELSE Last(s)
-
-\* The copy of the active slot that the ungater reads: the informer copy
-\* (the cached client). Open finding E4: the copy can be older than an
-\* eviction. Override: UngaterReadsCurrent.
-UngaterCopy(w) == seen[w]
 
 \* The Pod count that the ungater allows: the admitted count of the active
 \* slot, capped at its count.
@@ -298,9 +303,7 @@ UngaterCopy(w) == seen[w]
 UngaterGrant ==
     LET a == UngaterActive IN
     IF a = NoSlice THEN 0
-    ELSE LET c == UngaterCopy(a)
-         IN  IF c.admitted /\ ~c.evicted /\ ~c.finished
-             THEN Min(c.admission, c.count) ELSE 0
+    ELSE LET c == UngaterCopy(a) IN Min(c.admission, c.count)
 
 \* The ungater removes the gate also when the Job is suspended: it
 \* examines only the active slot. Open finding: a Pod of a suspended Job
