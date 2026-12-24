@@ -1,10 +1,11 @@
 #!/bin/sh
 # Check which open findings each configuration of Controllers, ElasticJob,
-# Scheduler, ConcurrentAdmission and Preemption keeps on (the headers of
-# tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla,
+# Scheduler, ConcurrentAdmission, Preemption and TAS keep on (the headers
+# of tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla,
 # tla-plus/Scheduler/Scheduler.tla,
-# tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla and
-# tla-plus/Preemption/Preemption.tla list the findings):
+# tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla,
+# tla-plus/Preemption/Preemption.tla and tla-plus/TAS/TAS.tla list the
+# findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -16,7 +17,7 @@ cd "$(dirname "$0")/../tla-plus"
 rc=0
 for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
            Scheduler/MCScheduler*.cfg ConcurrentAdmission/MCConcurrentAdmission*.cfg \
-           Preemption/MCPreemption*.cfg; do
+           Preemption/MCPreemption*.cfg TAS/MCTAS*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -36,6 +37,15 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
       # of the other findings.
       if (FILENAME ~ /MCPreemption/) {
         if (ov["ReserveFits"] != "ReserveFitsWithTargets") f = f " S1"
+        print f
+        exit
+      }
+      # The findings of TAS (T1 to T3). TAS does not extend Controllers, so
+      # the findings of Controllers do not apply.
+      if (FILENAME ~ /MCTAS/) {
+        if (ov["UnreserveUnhealthy"] != "UnreserveClearsNodes") f = f " T1"
+        if (ov["SecondPassPicksAnyNode"] != "ReplaceAfterLatePodsFail") f = f " T2"
+        if (ov["CoveredResidual"] != "CoveredResidualOverCount") f = f " T3"
         print f
         exit
       }

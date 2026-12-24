@@ -29,6 +29,7 @@ the Kueue code and to the
 | 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
 | 3. Features | `tla-plus/ConcurrentAdmission/`: Concurrent Admission (gate `ConcurrentAdmission`, Alpha): the variant controller, the Variant Workloads of each Parent Workload, the migration modes, the copy of the admission to the Parent, the eviction and the deactivation of Parents and Variants. Refines the contract (`docs/concurrent-admission.md`). | In progress: 5 open findings (CA1 to CA5), 7 model limits. |
 | 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Refines the contract (`docs/preemption.md`). Not yet: partial preemption. | In progress: 1 open finding (S1 of `Scheduler`, also here), 6 model limits. |
+| 3. Features | `tla-plus/TAS/`: Topology-Aware Scheduling: the topology assignment (required and preferred levels), the TAS cache with the residual Pods, the topology ungater, node failure and node replacement, the fail-fast eviction, and the spreading rule (`TASTopologySpreading`). Refines the contract (`docs/tas.md`). | In progress: 3 open findings (T1 to T3), 8 model limits. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. CI checks the traces of Kueue main each night (`.github/workflows/trace.yml`). |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
@@ -278,6 +279,24 @@ configurations; flavors `f1` and `f2` with quota 1 each, count 1):
 | 7 witness configurations | 2 or 3 Workloads | 85 to 4,805 | Each scenario is reachable, as expected. |
 | 1 finding configuration | the same as `MCPreemption.three.cfg` | 37,637 | S1 breaks `ContractQuotaSafety`, as expected. |
 
+`TAS` (all open findings turned off in the correct configurations;
+`docs/tas.md` explains the topologies). The counts are from a CI run on
+2026-12-24:
+
+| Configuration | Bounds | Distinct states | Result |
+|---|---|---|---|
+| `MCTAS.cfg` | 2 Workloads, counts 1..2, a required rack request, 3 nodes in 2 racks with 1 Pod slot each, 1 node failure | 317,472 | No error: `AssignmentShape`, `NodeCapacitySafety`, `PodsWithinAssignment`, `NoStaleUnhealthyNode`, `IndInv`, the contract invariants, `ContractSpec`, `SpreadingKept` and 3 step properties of the contract. |
+| `MCTAS.checks.cfg` | 2 nodes in 2 racks, count 1, with AdmissionChecks | 33,056 | No error. |
+| `MCTAS.preferred.cfg` | a preferred rack request, 2 nodes in 2 blocks, counts 1..2 | 67,984 | No error. |
+| `MCTAS.spreading.cfg` | `TASTopologySpreading` with the share 1/2 at the rack level, 2 nodes with 2 Pod slots, count 1 | 95,304 | No error. |
+| `MCTAS.liveness.cfg` | 2 nodes, count 1, with AdmissionChecks | 66,032 | No error: `NodeFailureResolvesIfFair`. |
+| `MCTAS.progress.cfg` | the bounds of `MCTAS.cfg`, no disruptions, no node failures | 672 | No error: `Progress` and no deadlock. |
+| `MCTAS.inductive.cfg` | 2 Workloads on 1 node, count 1, with AdmissionChecks | 41,644 | No error: `IndInv` is inductive. |
+| `MCTAS.inductive-replace.cfg` | 1 Workload on 2 nodes in 2 racks | 6,912 | No error: `IndInv` is inductive for the node replacement. |
+| 6 broken configurations | 2 Workloads | 11 to 199,421 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
+| 3 witness configurations | 2 Workloads | 2 to 32,261 | Each scenario is reachable, as expected. |
+| 3 finding configurations | 2 Workloads, with AdmissionChecks for T1, 3 Pod slots for T3 | 156 to 83,898 | Each open finding breaks its rule, as expected. |
+
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
 inductive checks use the default constants. With an extension on, the
@@ -380,6 +399,19 @@ p1 and the flavors f1 (preferred) and f2.
 | CA4 | `finding-two-admitted` | With AdmissionChecks, both Variants get a reservation, because the scheduler examines only the `Admitted` siblings. The checks of both become `Ready`, and the Workload reconciler admits both. | `AtMostOneAdmittedVariant` (KEP-8691) |
 | CA5 | `finding-evict-for-other-variant` | With AdmissionChecks, both Variants get a reservation. The Variant of f1 is admitted, and p1 runs on f1. The Variant of f2 is evicted. `syncVariantEvictionStatus` evicts p1, because p1 has a reservation. | `NoNeedlessParentEviction` |
 
+### Open findings of `TAS`
+
+`TAS` models Topology-Aware Scheduling. In 3 cases, the code breaks a
+rule of the spec. The header of `tla-plus/TAS/TAS.tla` explains each
+case. The reports are local drafts in `findings/`. Each trace uses the
+Workloads w1 and w2 and the nodes n1 to n3.
+
+| # | Finding configuration | Trace (sequence of events) | Rule that fails |
+|---|---|---|---|
+| T1 | `finding-stale-unhealthy-node` | With AdmissionChecks, w1 has a reservation on n1 and waits for its checks. n1 becomes NotReady, and the node controller adds n1 to `status.unhealthyNodes`. A user stops the queue, and `markUnadmitted` removes the reservation but keeps the entry. Later, a failure of the next node of w1 evicts w1 as a second failed node. | `NoStaleUnhealthyNode` |
+| T2 | `finding-late-pod-binds` | The ungater sends the Pod of w1 to n2. n2 becomes NotReady, and the node controller adds n2 to `status.unhealthyNodes` before it fails the pending Pod. The second pass moves the assignment to n1. n2 is Ready again, and kube-scheduler binds the Pod to n2, outside the assignment. | `PodsWithinAssignment` |
+| T3 | `finding-covers-extra-pods` | Each node has 3 Pod slots. w1 runs 2 Pods on n3 and is evicted. The Pods terminate, and Kueue releases the quota. The scheduler admits w1 again with 1 Pod on n1 and 1 Pod on n3. The reservation covers both terminating Pods on n3, so the TAS cache charges 1 slot for them. The scheduler admits w2 with 2 Pods on n3: the node needs 4 slots. | `NodeCapacitySafety` |
+
 ## What the models represent
 
 - **Kueue ref:** `kubernetes-sigs/kueue` at
@@ -389,8 +421,13 @@ p1 and the flavors f1 (preferred) and f2.
   is Beta and on. All other `ElasticJobsViaWorkloadSlices*` gates are off.
   `ConcurrentAdmission` is Alpha and off by default. `ConcurrentAdmission`
   (the spec) models it on, because the subsystem exists only with the gate.
+  `TopologyAwareScheduling` and the TAS gates of the node replacement and
+  the residual Pods are Beta and on. `TAS` (the spec) models
+  `TASTopologySpreading` (Alpha, off) as a constant. `docs/tas.md` lists
+  the TAS gates in and out of the model.
 - **Configuration:** one ClusterQueue, one ResourceFlavor, one resource, no
-  Cohort, no TAS, no MultiKueue. `Scheduler` has Cohorts and more than one
+  Cohort, no TAS, no MultiKueue. `TAS` has one TAS ResourceFlavor with
+  racks, blocks and nodes (`docs/tas.md`). `Scheduler` has Cohorts and more than one
   ResourceFlavor (`docs/scheduler.md`). `ConcurrentAdmission` has two
   ResourceFlavors (`docs/concurrent-admission.md`). The AdmissionChecks
   are abstract: a check can become Ready, cause an eviction, or cause a
@@ -430,6 +467,7 @@ docs/roadmap.md                 Levels, properties, scenarios and open questions
 docs/scheduler.md               The Scheduler subsystem: scope, abstraction, properties, finding S1.
 docs/concurrent-admission.md    The ConcurrentAdmission subsystem: abstraction, mapping to the code, limits.
 docs/preemption.md              The Preemption subsystem: the target search, properties, limits.
+docs/tas.md                     The TAS subsystem: abstraction, mapping to the code, gates, limits.
 docs/stack-decision.md          Why TLA+ and TLC.
 docs/conformance.md             The plan to keep the model in sync with the Kueue code.
 .github/ISSUE_TEMPLATE/         Report templates: errata.md and finding.md.
