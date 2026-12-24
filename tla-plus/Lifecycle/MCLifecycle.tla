@@ -163,6 +163,14 @@ NoPartialRun ==
     ~\E w \in NonSlices :
         ~suspended[w] /\ running[w] > 0 /\ admission[w] < count[w]
 
+\* Kueue lowers the admitted count of a slot of the elastic Job while the
+\* slot keeps its reservation (ShrinkAdmission, after a partial
+\* preemption). An action property: a reservation sets the admitted count
+\* from 0, and a release sets it to 0.
+NoShrinkAdmission ==
+    [][\A w \in Workloads :
+          admission[w] # 0 /\ admission'[w] # 0 => admission'[w] >= admission[w]]_vars
+
 \* Kueue finished a slot of the elastic Job while the Job runs Pods.
 NoRetireWhileRunning ==
     ~\E w \in Workloads :
