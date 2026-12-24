@@ -61,7 +61,8 @@ SPEC        ?=
 CFGS        ?=
 CACHE       ?= 1
 TLC_CFGS    := $(or $(CFGS),$(wildcard $(addprefix tla-plus/,$(addsuffix /MC*.cfg,$(or $(SPEC),$(TLA_SPECS))))))
-TLC_EXPECT  := $(filter %.broken-% %.witness-% %.finding-%,$(TLC_CFGS))
+# A make pattern has only one %, so filter cannot match "%.broken-%".
+TLC_EXPECT  := $(foreach c,$(TLC_CFGS),$(if $(or $(findstring .broken-,$(c)),$(findstring .witness-,$(c)),$(findstring .finding-,$(c))),$(c)))
 TLC_CORRECT := $(filter-out $(TLC_EXPECT),$(TLC_CFGS))
 # MEM_SCOPE is the memory limit of the pool. CI has no systemd session of
 # the user, so it sets MEM_SCOPE to empty.
@@ -72,7 +73,7 @@ TLC_POOL = flock $(TLC_LOCK) $(MEM_SCOPE) \
 	TLC_MEM=$(TLC_MEM) SIM_SECONDS=$(SIM_SECONDS) CACHE=$(CACHE) \
 	hack/tlc.sh pool
 
-.PHONY: check check-quick check-full check-ci findings tla tla-correct tla-broken tlc pool list-cfgs tools clean
+.PHONY: check check-quick check-full check-ci findings tla tla-correct tla-broken tlc pool list-cfgs ci-matrix tools clean
 
 # The checks. The lint runs first, because it takes a second. Each lint
 # problem fails. The modes of hack/tlc.sh:
@@ -145,6 +146,22 @@ TLC_LONG = $(shell grep -l '^\\\* long:' /dev/null $(TLC_CORRECT))
 list-cfgs:
 	@printf '%s\n' $(if $(filter check,$(MODE)),$(filter-out $(TLC_LONG),$(TLC_CFGS)),$(TLC_CFGS)) \
 	  | sed 's/.*/"&"/' | paste -sd, | sed 's/.*/[&]/'
+
+# Print the CI matrix of MODE as a JSON list of jobs {name, cfgs, jobs}.
+# Each correct configuration gets its own job. The broken, witness and
+# finding configurations are small (most take seconds), so they run in
+# groups of about CI_GROUP, several at a time in one job ("jobs" is the
+# JOBS of the pool). With one job for each configuration, a run had 104
+# jobs: most of them spent more time on the setup than on TLC, and one run
+# filled all 20 parallel jobs of the GitHub account. The groups take the
+# configurations in turn, so the slower ones go to different groups.
+CI_GROUP ?= 8
+ci-matrix:
+	@{ for c in $(if $(filter check,$(MODE)),$(filter-out $(TLC_LONG),$(TLC_CORRECT)),$(TLC_CORRECT)); do \
+	    printf '{"name":"%s","cfgs":"%s","jobs":1}\n' "$$(basename $$c .cfg)" "$$c"; \
+	  done; \
+	  printf '%s\n' $(TLC_EXPECT) | sort | awk -v n=$(CI_GROUP) -f hack/ci-groups.awk; \
+	} | paste -sd, | sed 's/.*/[&]/'
 
 # Run one configuration and show the full TLC output, for example
 # make tlc CFG=tla-plus/Lifecycle/MCLifecycle.cfg

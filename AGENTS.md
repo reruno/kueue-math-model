@@ -162,9 +162,9 @@ not decide what Kueue must do.
       did not change (`docs/check-performance.md`).
    2. Before each commit and each push, run `make check-ci`. This is the
       default check. It runs the checks of `make check` in GitHub Actions,
-      one job for each configuration, in about 12 minutes. It pushes a
-      temporary branch `ci/...` and deletes it after the run. Add each new
-      file to Git first: the check does not include untracked files.
+      in about 10 minutes. It pushes a temporary branch `ci/...` and
+      deletes it after the run. Add each new file to Git first: the check
+      does not include untracked files.
    3. Run `make check` (the same checks on this machine) only if GitHub is
       not available.
    4. Before you bump the pinned Kueue ref, run `make check-ci MODE=full`.
