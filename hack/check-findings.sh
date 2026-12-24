@@ -1,7 +1,9 @@
 #!/bin/sh
-# Check which open findings each configuration of Controllers and
-# ElasticJob keeps on (the headers of tla-plus/Controllers/Controllers.tla
-# and tla-plus/ElasticJob/ElasticJob.tla list the findings):
+# Check which open findings each configuration of Controllers, ElasticJob
+# and ConcurrentAdmission keeps on (the headers of the specs
+# tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla
+# and tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla list the
+# findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -11,7 +13,8 @@
 set -e
 cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
+    ConcurrentAdmission/MCConcurrentAdmission*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -39,6 +42,21 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
       if (ov["PreemptApplies"] != "PreemptAppliesIfNotFinished") f = f " 12"
       if (ov["PreemptAdmitted"] != "PreemptKeepsAdmitted") f = f " 13"
       if (ov["PreemptAppliesToReleased"] != "PreemptAppliesIfReserved") f = f " 14"
+      # The findings of ConcurrentAdmission (CA1 to CA5). They have their
+      # own spec, so the findings of Controllers do not apply. CA4 and CA5
+      # need AdmissionChecks. Another variant of ParentHolds is a broken
+      # variant: it turns CA5 off.
+      if (FILENAME ~ /MCConcurrentAdmission/) {
+        f = ""
+        if (ov["CopyAllowed"] != "CopyIfParentActive") f = f " CA1"
+        if (ov["CacheHolds"] != "CacheHoldsInactive") f = f " CA2"
+        if (ov["GetClears"] != "GetClearsIfParentFree") f = f " CA3"
+        if (c["AdmissionChecks"] != "FALSE" &&
+            ov["AdmitVariantAllowed"] != "AdmitIfNoAdmittedSibling") f = f " CA4"
+        if (c["AdmissionChecks"] != "FALSE" && ov["ParentHolds"] == "") f = f " CA5"
+        print f
+        exit
+      }
       # The findings of ElasticJob (E1 to E4, E6, E7). The override of E2 for
       # the admission patch also turns finding 2 off.
       if (FILENAME ~ /MCElasticJob/) {

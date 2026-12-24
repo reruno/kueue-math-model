@@ -438,6 +438,37 @@ Not done yet:
 - A full run of the long configurations `MCElasticJob.errors.cfg` and
   (after the fixes of 2026-12-23) `MCElasticJob.cfg`.
 
+### Level 3: Concurrent Admission (in progress)
+
+`tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla` models the variant
+controller, the Variant Workloads and their Parent Workloads, with the
+feature gate `ConcurrentAdmission` on (Alpha). `docs/concurrent-admission.md`
+explains the abstraction, the mapping to the code and the limits.
+
+- The spec is standalone at the level of detail of `Lifecycle`: each step
+  is one write of one component, and each component reads the current
+  state. It does not extend `Controllers`.
+- The contract did not change. The Parents are the Workloads of the
+  contract, and the quota of the contract is the sum of the quotas of the
+  flavors. The spec adds the quota of each flavor (`FlavorQuotaSafety`,
+  `FlavorCapacitySafety`, `RunsOnChargedVariant`).
+- New rules: `AtMostOneAdmittedVariant` (KEP-8691),
+  `NoNeedlessParentEviction`, and three liveness properties
+  (`VariantEvictionCompletes`, `FinishedParentFinishesVariants`,
+  `InactiveParentFreesVariants`). `ParentBackedLemma` is the new lemma of
+  `IndInv`.
+- The open findings CA1 to CA5 are in the header of the spec and in the
+  README.
+
+Not done yet:
+
+- The AdmissionCheck states (`Rejected` sets `DeactivationTarget`; the
+  variant controller can activate the Variant again).
+- A change of the flavors or of the policy of the ClusterQueue
+  (`deleteStaleVariants`, `cleanupParentAndVariants`,
+  `lastAcceptableFlavorName`), the preemption gates, and the queue order.
+- A full run of `MCConcurrentAdmission.two.cfg` (long).
+
 ## Quality checks for each spec
 
 Each spec has these configurations. `make check-full` runs all of them.
