@@ -82,16 +82,24 @@ jobs:
   tlc:
     name: tlc (${{ matrix.entry.name }})
     needs: configurations
-    runs-on: ubuntu-latest
-    # The long configurations can take hours on 4 CPUs (README.md). 360
-    # minutes is the limit of GitHub for one job.
-    timeout-minutes: 350
+    # The ARM runner was faster for TLC than ubuntu-latest in the
+    # measurements (docs/check-performance.md, step 11).
+    runs-on: ubuntu-24.04-arm
+    # Each CI job takes 15 minutes or less (README.md, "The time of a CI
+    # job"). The limit is two times that, so that a slow runner does not
+    # stop a job that keeps the rule. A configuration that grows above it
+    # fails here: split it.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         entry: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v7
+      # The time of a run depends on the CPU of the runner (Neoverse-V3 or
+      # the slower Neoverse-N2), so the log shows it.
+      - name: Show the CPU
+        run: lscpu | grep -E 'Model name|^CPU\(s\)'
       - uses: ./.github/actions/tlc
         with:
           mode: ${{ needs.configurations.outputs.mode }}

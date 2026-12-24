@@ -76,7 +76,7 @@ verifies its SHA-256.
 | `make check-quick` | Only if GitHub is not available: run the quick checks on this machine (about 13 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
 | `make check-ci` | The default check when GitHub is available, while you work and before each commit and each push: the checks of `make check` in GitHub Actions, one job for each configuration (about 10 minutes). It pushes HEAD and the changes of the tracked files to a temporary branch `ci/...`, waits for the run, and deletes the branch. Untracked files are not in the check. `MODE=full` runs all configurations, as `make check-full` does. |
 | `make check` | The checks of `make check-ci` on this machine: all checks except the long configurations (about 21 minutes from an empty cache). Use it if GitHub is not available. |
-| `make check-full` | Run all checks, also the long configurations (more than 1 hour). CI runs it each night. Run it also before a bump of the pinned Kueue ref. |
+| `make check-full` | Run all checks, also the long configurations (not measured on this machine after the split of 2026-12-24; in CI, `make check-ci MODE=full` takes about 16 minutes). CI runs it each night. Run it also before a bump of the pinned Kueue ref. |
 | `make tla` | Run all TLA+ checks. |
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
 | `make tla-broken` | Run each broken, witness and finding configuration. TLC must find a violation of the property in its first line. |
@@ -165,20 +165,54 @@ only in the progress configurations. In `Spec` and `FairSpec`, a user can
 always deactivate or reactivate a Workload, so every state has a
 successor. The liveness properties check that nothing waits for good.
 
+### The time of a CI job
+
+The rule: **each CI job takes 15 minutes or less. Split a configuration
+that takes longer.** Then `make check-ci MODE=full` takes about 15 to 20
+minutes, and the nightly run does not wait for one long job. The `tlc`
+jobs run on `ubuntu-24.04-arm` (4 CPUs, 16 GB). GitHub gives a runner
+with a Neoverse-V3 CPU or with a Neoverse-N2 CPU, which is about 1.8 times
+slower. Measure the time of a configuration on the slow runner (the CPU
+is in the job log). The job limit is 30 minutes, so a configuration that
+grows far above the rule fails in CI.
+
+Split a configuration in this order (`docs/check-performance.md`,
+step 11):
+
+1. **By a start value that no step changes.** The parts check exactly the
+   states of the configuration. Examples: `InitTwos(k)` in
+   `MCControllers.tla` (the counts of the Workloads) and `ElasticStart(n)`
+   in `MCElasticJob.tla` (the start count of the elastic Job). Each part
+   has its own `.cfg` file with `INIT` and `NEXT`.
+2. **By pairs of features.** If a part is still too long, check the
+   larger bounds without one feature, and the feature with smaller
+   bounds. Write what is not checked in the header of each part.
+   Example: the deactivation by the user makes most of the states, so
+   `MCControllers.three-active.cfg` has three Workloads at quota 3
+   without it, and `MCControllers.three-deactivation-<counts>.cfg` have
+   it at quota 2 (`AllActive` and `AtMostOneInactive` in
+   `MCControllers.tla`).
+
+Each part is a configuration, so `make list-cfgs` and `make ci-matrix`
+find it. Give a part that takes more than about 5 minutes a `\* long:`
+line with the measured time.
+
 Results at the current commit (2026-12-24), on a machine with 24 threads
-and the default variables. `make check-full` runs 115 configurations. A
-correct configuration with a `\* long:` line is a long configuration, and
-`make check` skips it. There are 5 long configurations:
-`MCControllers.three.cfg` (about 33 minutes), `MCElasticJob.cfg` (6 min
-54 s alone on 2026-12-24), `MCElasticJob.errors.cfg` (no full run
-yet), and `MCControllers.watch.cfg` and `MCControllers.watch-checks.cfg`
-(about 8 minutes each in the pool). `MCElasticJob.small.cfg` checks the
-same bounds in the runs of at most 20 states. From an empty cache, `make
+and the default variables. A correct configuration with a `\* long:` line
+is a long configuration, and `make check` skips it. There are 6 long
+configurations: `MCControllers.three-deactivation-111.cfg` and
+`MCControllers.three-deactivation-122.cfg`, `MCElasticJob.start1.cfg`,
+`MCConcurrentAdmission.two.cfg`, and `MCControllers.watch.cfg` and
+`MCControllers.watch-checks.cfg`. On the slow CI runner, the longest
+one takes about 13 minutes (see "The time of a CI job").
+`MCElasticJob.small.cfg` checks the same bounds as
+`MCElasticJob.start1.cfg` and `MCElasticJob.start2.cfg` in the runs of
+at most 20 states. From an empty cache, `make
 check` ran 110 configurations in 19 min 52 s. The longest runs were
 `MCControllers.inductive-nochecks.cfg` (9 min 14 s) and
 `MCControllers.inductive.cfg` (5 min 0 s). The counts of the long
-configurations below are from before the variable `stopping` of
-`Controllers` (2026-12-24): nobody ran them again after it.
+configurations and of the parts of the split configurations are from CI
+on 2026-12-24 (run 51647144921).
 The safety configurations of `Controllers` use `SYMMETRY`, and each
 liveness property gets only the fairness that it needs (see
 `docs/check-performance.md`). Before these changes, `make check` ran 90
@@ -215,7 +249,10 @@ copy.
 | `MCControllers.checks-liveness.cfg` | the same as `MCControllers.checks.cfg`, no symmetry | 276,824 | No error. |
 | `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 534,483 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
 | `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 82,034 | No error: the liveness properties. |
-| `MCControllers.three.cfg` (long) | 3 Workloads, quota 3, no AdmissionChecks, `SYMMETRY` | 27,268,012 | No error: the safety properties and `ContractSpec`. |
+| `MCControllers.three-active.cfg` | 3 Workloads, quota 3, counts 1..2, no AdmissionChecks, no deactivation by the user (`CONSTRAINT AllActive`), `SYMMETRY` | 132,343 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.three-deactivation-111.cfg` (long) | 3 Workloads, quota 2, counts 1, 1 and 1, at most one inactive Workload (`CONSTRAINT AtMostOneInactive`), `SYMMETRY` | 1,798,277 | No error: the safety properties and `ContractSpec`, without `IndInv`. 9 min 3 s on a slow runner. |
+| `MCControllers.three-deactivation-122.cfg` (long) | the same, counts 1, 2 and 2 | 1,005,649 | No error. 4 min 44 s on a slow runner. |
+| `MCControllers.three-deactivation-222.cfg` | the same, counts 2, 2 and 2 | 352,811 | No error. |
 | `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 488 | No error: `Progress` of the contract. |
 | `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 1,343,244 | No error: `IndInv` is inductive. |
 | `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 1,864,932 | No error. |
@@ -225,8 +262,8 @@ copy.
 | `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 130,132 | No error: the liveness properties. |
 | `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 633,647 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
 | `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 171,072 | No error: the liveness properties. |
-| `MCControllers.watch.cfg` (long) | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,233,478 | No error: the safety properties, `IndInv` and `ContractSpec`. |
-| `MCControllers.watch-checks.cfg` (long) | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,010,807 | No error. `make check-full` runs it. |
+| `MCControllers.watch.cfg` (long) | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,331,428 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.watch-checks.cfg` (long) | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,116,332 | No error. `make check-full` runs it. |
 | 13 broken configurations | 1 or 2 Workloads, quota 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
 | 11 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
 | 15 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
@@ -237,11 +274,13 @@ copy.
 |---|---|---|---|
 | `MCElasticJob.small.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, no AdmissionChecks, no patch failures, 1 change of `parallelism`; the runs of at most 20 states (`CONSTRAINT ShortRun`, one TLC worker, so that the count is the same in each run) | 265,898 | No error: the refinement `ContractSpec`, 11 invariants (also `CacheCoversJobs` and `ContractSliceChainSound`), 4 step properties of the contract. |
 | `MCElasticJob.checks.cfg` | the same, with AdmissionChecks | 206,729 | No error. |
-| `MCElasticJob.cfg` (long) | the same as `MCElasticJob.small.cfg`, all runs | 2,483,231 | No error. `make check-quick` runs a simulation of it. |
+| `MCElasticJob.start1.cfg` (long) | the same as `MCElasticJob.small.cfg`, all runs, `parallelism` 1 at the start, at most one inactive slot (`CONSTRAINT AtMostOneInactive`) | 2,046,690 | No error. 7 min 16 s on a fast runner, about 13 minutes on a slow runner. |
+| `MCElasticJob.start2.cfg` | the same as `MCElasticJob.small.cfg`, all runs, `parallelism` 2 at the start | 14,548 | No error. |
 | `MCElasticJob.progress.cfg` | the same, no disruptions (`ElasticProgressSpec`) | 730 | No error: `ContractJobCompletionFreesQuota`, `ContractProgress` and no deadlock. |
-| `MCElasticJob.errors.cfg` (long) | the same as `MCElasticJob.cfg`, with patch failures and 2 changes of `parallelism` | more than 4.7 million | Not finished. `make check-quick` runs a simulation of it. |
-| 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
-| 2 witness configurations | the same as `MCElasticJob.cfg` | about 2,600 to 3,100 | Each scenario is reachable, as expected. |
+| `MCElasticJob.errors-start1.cfg` | the same as `MCElasticJob.start1.cfg`, with patch failures and 2 changes of `parallelism`, no deactivation by the user (`CONSTRAINT AllActive`) | about 110,000 to the violation | Breaks `ContractRunOnlyWithinAdmission` at depth 31 (2026-12-24): a preemption evicts the old slot, and Kueue finishes it while its Pods run (`docs/check-performance.md`, step 11). Not classified yet. |
+| `MCElasticJob.errors-start2.cfg` | the same, `parallelism` 2 at the start | 46,707 | No error. |
+| 1 broken configuration | the bounds of `MCElasticJob.small.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
+| 3 witness configurations | the bounds of `MCElasticJob.small.cfg`, or 3 Pods for `witness-scale-down-replacement` | about 2,600 to 29,000 | Each scenario is reachable, as expected. |
 | 7 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7 and E8, or `ElasticProgressSpec` for E6 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
 
 `Scheduler` (open finding S1 turned off in the correct configurations;
@@ -267,7 +306,7 @@ configurations; flavors `f1` and `f2` with quota 1 each, count 1):
 | `MCConcurrentAdmission.checks.cfg` | the same, with AdmissionChecks | 6,948 | No error. |
 | `MCConcurrentAdmission.retain.cfg` | the same, with `RetainFirstAdmission` | 6,948 | No error. |
 | `MCConcurrentAdmission.two-short.cfg` | 2 Parents, no AdmissionChecks, `SYMMETRY`; the runs of at most 16 states (`CONSTRAINT ShortRun`) | 477,192 | No error. |
-| `MCConcurrentAdmission.two.cfg` (long) | the same, all runs | more than 2.2 million | Not finished. `make check-quick` runs a simulation of it. |
+| `MCConcurrentAdmission.two.cfg` (long) | the same, all runs | 4,862,978 | No error. 10 min 7 s on a slow runner. |
 | `MCConcurrentAdmission.liveness.cfg` | 1 Parent, with AdmissionChecks, `FairSpec` | 6,948 | No error: 3 liveness properties of Concurrent Admission and 3 of the contract. |
 | `MCConcurrentAdmission.progress.cfg` | 2 Parents, with AdmissionChecks, no disruptions | 9,327 | No error: `Progress`, `ContractJobCompletionFreesQuota` and no deadlock. |
 | `MCConcurrentAdmission.inductive.cfg` | 1 Parent, with AdmissionChecks | 51,688 start states | No error: `IndInv` is inductive. |

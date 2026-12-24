@@ -158,14 +158,17 @@ jobs:
   tlc:
     name: tlc (${{ matrix.entry.name }})
     needs: [drift, configurations]
-    runs-on: ubuntu-latest
-    timeout-minutes: 350
+    # The same runner and limit as the tlc job of check.yml.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         entry: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v7
+      - name: Show the CPU
+        run: lscpu | grep -E 'Model name|^CPU\(s\)'
       - name: Write the new pin
         env:
           PATCH: ${{ needs.drift.outputs.patch }}

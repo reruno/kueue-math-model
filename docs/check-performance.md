@@ -1,6 +1,6 @@
 # Check performance: where the time goes and how to make it shorter
 
-Status: steps 1 to 9 are done (2026-12-23 and 2026-12-24). The other
+Status: steps 1 to 11 are done (2026-12-23 and 2026-12-24). The other
 steps are proposals.
 
 The time of the TLC runs limits the work on the model. This file records
@@ -368,6 +368,161 @@ available. The standard runners are free for a public repository, so
 `make check-ci` costs nothing. If the repository becomes private, each run
 uses about 2 to 3 hours of the runner quota.
 
+## The time of a CI job (2026-12-24)
+
+The rule (`README.md`, "The time of a CI job"): each CI job takes 15
+minutes or less. Split a configuration that takes longer. Before this
+work, `make check-ci MODE=full` took more than 1 hour 49 minutes, because
+of 4 long configurations (run 51579161428, 4 CPUs, `ubuntu-latest`):
+
+| Configuration | Distinct states | Time in CI |
+|---|---|---|
+| `MCControllers.three` | more than 29 million (sum of the parts) | more than 109 min, stopped |
+| `MCElasticJob.errors` | more than 7.9 million | 36 min to a violation; 104 min to the next one |
+| `MCElasticJob` | 2,739,267 (the sum of the parts) | 23 min |
+| `MCConcurrentAdmission.two` | 4,862,978 | 20 min |
+
+### The runners
+
+GitHub gives a `ubuntu-24.04-arm` runner with a Neoverse-V3 CPU or with
+a Neoverse-N2 CPU. It gives a `ubuntu-latest` runner with one of several
+x64 CPUs (AMD EPYC 7763, 9V74 or 9V45, Intel 6975P or 8573C). The choice
+is random. Measured in the same run, before step 10 (4 TLC workers):
+
+| Configuration | ARM | x64 |
+|---|---|---|
+| `MCElasticJob.start1` without a bound (2,724,719 states, one scale step) | 12 min 42 s (Neoverse-V3) | 21 min 11 s (EPYC 7763) |
+| `MCConcurrentAdmission.two` (4,862,978 states) | 14 min 5 s | 20 min 56 s |
+
+The two ARM CPUs also differ. For `Controllers`, a V3 runner found about
+230,000 to 400,000 distinct states each minute, and an N2 runner about
+130,000 to 210,000. So the `tlc` jobs of `check.yml` and `drift.yml` use
+`ubuntu-24.04-arm`, the job log shows the CPU, and the time of a part is
+measured on N2, the slower runner.
+
+### Step 10: the refinement check with `UNCHANGED vars` first
+
+A profile with `-coverage` in CI (12 GB heap) showed where TLC spends
+its work:
+
+- In `MCControllers`, 63% of the evaluations were in the instance of
+  `Lifecycle` (`ContractSpec`): TLC evaluated `Contract!Next` on each
+  step. In `MCConcurrentAdmission.two-short`, it was 50%.
+- `UnchargeOnlyWhenDrained` computed `JobAdmittedCount` for each step:
+  about 15% of the evaluations in `MCControllers`.
+- `IndInv` was 16% in `MCControllers` and 23% in `MCConcurrentAdmission`.
+
+TLC evaluates `[A]_v` from left to right: first `A`, then `UNCHANGED v`.
+Most steps of a lower-level spec do not change the variables of the
+contract (the steps of the cache and of the queue), but TLC evaluated
+`Contract!Next` first for each of them. The change:
+
+- `Lifecycle!RefinementSpec == Init /\ [][UNCHANGED vars \/ Next]_vars`.
+  It is equal to `Spec`, because `[A]_v` is `A \/ UNCHANGED v`. Each
+  lower-level spec checks `ContractSpec == Contract!RefinementSpec`.
+- `UnchargeOnlyWhenDrained` has `UNCHANGED wlVars` as its first
+  disjunct: the admitted counts depend only on `wlVars`.
+
+The counts of states did not change. Measured in the same job, one run
+after the other:
+
+| Configuration | Before | After |
+|---|---|---|
+| `MCControllers` (140,272 states), two runners | 35 s and 48 s | 27 s and 39 s |
+| `MCConcurrentAdmission.two-short` (477,145 states) | 2 min 19 s | 1 min 41 s |
+| `MCElasticJob.small` with 4 workers (275,121 states) | 2 min 56 s | 2 min 23 s |
+
+The time of `UnchargeOnlyWhenDrained` alone was not measured. Not
+changed yet: `IndInv` and the invariants that it contains are in the
+lists of the correct configurations two times (for example `TypeOK`).
+The profile gives them about 5% in `MCControllers` and about 20% in
+`MCConcurrentAdmission`. The profile of `ElasticJob` ran out of memory
+also with a heap of 12 GB.
+
+### Step 11: the split of the long configurations
+
+The methods, in this order:
+
+1. **An exact split by a start value that no step changes.** In
+   `Controllers` without an elastic Job, no step changes `count`, so the
+   reachable states of two count vectors are disjoint. `InitTwos(k)` in
+   `MCControllers.tla` is `Init` with exactly k Workloads of count 2. In
+   `ElasticJob`, `ElasticStart(n)` is the start with
+   `spec.parallelism = n`. With `MaxCount = 2`, the start count fixes the
+   plan of the user (the counts alternate), so the parts are also
+   disjoint. Each part has its own `.cfg` file with `INIT` and `NEXT`.
+2. **Pairs of features, with the coverage that is lost written in the
+   header of each part.** The exact split was not sufficient: each part
+   of `MCControllers.three` with the counts 1, 1, 1 or 1, 1, 2 or 1, 2, 2
+   had more than 6 million states. A profile of the actions showed that
+   `Deactivate` and `Reactivate` (the user sets `spec.active`) found 52%
+   of the new states of `MCControllers`. With three Workloads at quota 2
+   and the counts 1, 1 and 2, TLC found 21,349 states without the
+   deactivation, more than 3.2 million with it, and more than 2.3 million
+   with at most one inactive Workload. So the larger bounds go without the deactivation
+   (`CONSTRAINT AllActive`), and the deactivation goes with smaller bounds
+   (`CONSTRAINT AtMostOneInactive`, quota 2, or one scale step).
+
+Measured and rejected (each part on an N2 runner):
+
+- A smaller quota alone. At quota 2, the parts of `MCControllers.three`
+  with the counts 1, 1, 1 and 1, 1, 2 have about 3.1 and 3.6 million
+  states (more than 15 minutes).
+- `PatchErrors = FALSE`. It removes about 10% of the states of
+  `MCControllers.three` at quota 2, and no state of `ElasticJob` (only
+  steps).
+- `StopWaitsForPods = FALSE`. It adds states (4,374,462 against about
+  3.6 million).
+- For `MCElasticJob.errors`: the first scale step only while a Pod runs
+  (about 2.9 million states for each part), or the second scale step only
+  while a replacement slot is pending (more than 2.6 million states).
+  Both are larger than 15 minutes on N2, also with at most one inactive
+  slot.
+
+The result (run 51647144921, all on `ubuntu-24.04-arm`; the time of TLC,
+without the setup of the job, which takes about 30 seconds):
+
+| Before | After: parts | Distinct states | Time in CI (CPU) |
+|---|---|---|---|
+| `MCControllers.three` (long) | `three-active` | 132,343 | 33 s (V3) |
+| | `three-deactivation-111` (long) | 1,798,277 | 9 min 3 s (N2) |
+| | `three-deactivation-122` (long) | 1,005,649 | 4 min 44 s (N2) |
+| | `three-deactivation-222` | 352,811 | 1 min 42 s (N2) |
+| `MCElasticJob` (long) | `start1` (long) | 2,046,690 | 7 min 16 s (V3); 12 min 46 s (N2, run 51643419101) |
+| | `start2` | 14,548 | 6 s (N2) |
+| `MCElasticJob.errors` (long) | `errors-start1` | 110,528 to the violation | 49 s (N2): `ContractRunOnlyWithinAdmission` breaks |
+| | `errors-start2` | 46,707 | 21 s (N2) |
+| `MCConcurrentAdmission.two` (long) | not split | 4,862,978 | 10 min 7 s (N2) |
+
+The longest job of the run was `MCConcurrentAdmission.two` (10 min 29 s
+with the setup). The run had 84 jobs and took 16 minutes from the push
+to the result, with 171 minutes of runner time. GitHub runs at most 20
+jobs of the account at the same time, so `make ci-matrix` now puts the
+long configurations first in the mode `full`.
+
+`MCElasticJob.errors-start1` finds a new counterexample of
+`ContractRunOnlyWithinAdmission` (depth 31): after two scale steps
+(1 to 2 to 1), a preemption evicts the old slot (count 2, 2 Pods run)
+while the smaller replacement slot waits for its admission patch. Then
+the replacement is admitted, and the job reconciler finishes the old slot
+while its 2 Pods still run.
+`KeptAdmission` (`Lifecycle`) does not cover an evicted slot. It is not
+classified yet. The runs of the old `MCElasticJob.errors` stopped at
+other counterexamples first (fixed on 2026-12-24), so they did not show
+it.
+
+Coverage that the split removes (the header of each part says it too):
+
+- `MCControllers`: with three Workloads, the deactivation with the counts
+  1, 1 and 2, the deactivation at quota 3, and two inactive Workloads at
+  the same time. `IndInv` is not checked in the parts with the
+  deactivation. The configurations with two Workloads check all of it.
+- `ElasticJob`: the deactivation together with two scale steps or with
+  patch errors. With one scale step and the start count 1, at most one
+  slot is inactive at a time. `MCElasticJob.start2.cfg` and
+  `MCElasticJob.small.cfg` (the runs of at most 20 states) check two
+  inactive slots.
+
 ## Tested and rejected
 
 - **More threads for the liveness check.** The temporal check runs its
@@ -381,7 +536,9 @@ uses about 2 to 3 hours of the runner quota.
   before the initial states of `MCElasticJob.small`, with a heap of 4 GB
   and also with 6 GB. A larger heap breaks the memory limit of the
   machine. Step 7 used measurements of the runs before and after each
-  change in its place.
+  change in its place. In CI with a heap of 12 GB, the profile of
+  `Controllers` and `ConcurrentAdmission` works (step 10), but the
+  profile of `ElasticJob` still runs out of memory.
 - **`-Dtlc2.TLC.stopAfter` to stop a run early.** TLC uses it only for a
   simulation, not for the state search.
 - **The split of safety and liveness without less fairness** (step 4

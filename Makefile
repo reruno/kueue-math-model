@@ -156,9 +156,12 @@ list-cfgs:
 # jobs: most of them spent more time on the setup than on TLC, and one run
 # filled all 20 parallel jobs of the GitHub account. The groups take the
 # configurations in turn, so the slower ones go to different groups.
+# In the mode full, the long configurations come first: GitHub starts the
+# jobs in the order of the list, and the account runs at most 20 jobs at
+# the same time, so a long job at the end makes the run longer.
 CI_GROUP ?= 8
 ci-matrix:
-	@{ for c in $(if $(filter check,$(MODE)),$(filter-out $(TLC_LONG),$(TLC_CORRECT)),$(TLC_CORRECT)); do \
+	@{ for c in $(if $(filter check,$(MODE)),,$(TLC_LONG)) $(filter-out $(TLC_LONG),$(TLC_CORRECT)); do \
 	    printf '{"name":"%s","cfgs":"%s","jobs":1}\n' "$$(basename $$c .cfg)" "$$c"; \
 	  done; \
 	  printf '%s\n' $(TLC_EXPECT) | sort | awk -v n=$(CI_GROUP) -f hack/ci-groups.awk; \

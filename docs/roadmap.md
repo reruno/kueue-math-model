@@ -277,9 +277,11 @@ a time, from the top:
 2. The liveness properties use two Workloads only, and smaller bounds
    with an extension (`WorkloadDeletion`, `CQDeletion`,
    `WaitForPodsReady`, `TerminatingPods`). The safety properties and the
-   refinement also use three Workloads (`MCControllers.three.cfg`, quota
-   3), with the symmetry of the Workloads (about 27 minutes). All
-   configurations have the informer lag.
+   refinement also use three Workloads, with the symmetry of the
+   Workloads: `MCControllers.three-active.cfg` (quota 3, no deactivation
+   by the user) and `MCControllers.three-deactivation-<counts>.cfg`
+   (quota 2, at most one inactive Workload at a time). All configurations
+   have the informer lag.
 3. The queue models BestEffortFIFO only. Two kinds of events move the
    inadmissible Workloads back to the heap: the Workload event handler,
    and `RetryInadmissible` (2026-12-24): a user changes the ClusterQueue
@@ -449,8 +451,13 @@ intended behavior, so the contract changed instead.
 The configurations:
 
 - `MCElasticJob.small.cfg` checks the safety properties and
-  `ContractSpec` in the runs of at most 20 states. `MCElasticJob.cfg`
-  (long) checks all runs with the same bounds.
+  `ContractSpec` in the runs of at most 20 states.
+  `MCElasticJob.start1.cfg` (long) and `MCElasticJob.start2.cfg` check
+  all runs with the same bounds, one part for each start count. The part
+  with the start count 1 allows at most one inactive slot at a time.
+- `MCElasticJob.errors-start1.cfg` and `MCElasticJob.errors-start2.cfg`
+  check two scale steps and patch errors, without the deactivation by the
+  user.
 - `MCElasticJob.checks.cfg` checks the same as `MCElasticJob.small.cfg`
   with AdmissionChecks, and with the overrides of E7 and E8.
 - `MCElasticJob.progress.cfg` checks `ContractJobCompletionFreesQuota`,
@@ -466,8 +473,9 @@ Not done yet:
 - A configuration with a second Job that competes for the quota.
 - The properties `FinishTargetsReplaced`, `UngateWithinGrant`,
   `SlicesConverge` and `ReplacementResolves` of the plan.
-- A full run of the long configurations `MCElasticJob.errors.cfg` and
-  (after the fixes of 2026-12-23) `MCElasticJob.cfg`.
+- A check of the deactivation together with two scale steps or with
+  patch errors. With the deactivation, each part has more than 2.2
+  million states (more than 15 minutes on a slow runner).
 
 ### Level 3: the scheduler (in progress)
 
@@ -532,7 +540,6 @@ Not done yet:
 - A change of the flavors or of the policy of the ClusterQueue
   (`deleteStaleVariants`, `cleanupParentAndVariants`,
   `lastAcceptableFlavorName`), the preemption gates, and the queue order.
-- A full run of `MCConcurrentAdmission.two.cfg` (long).
 
 ### Level 3: preemption (in progress)
 

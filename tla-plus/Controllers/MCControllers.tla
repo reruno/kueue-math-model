@@ -24,6 +24,39 @@ EXTENDS Controllers, TLC
 \* constant ElasticSlices with an override: ElasticSlices <- NoElasticSlices.
 NoElasticSlices == <<>>
 
+\* The split of a long configuration by the start counts (README.md, "The
+\* time of a CI job"). Without an elastic Job, Init chooses count
+\* (Lifecycle!InitCounts), and no step changes it: count is in the
+\* UNCHANGED part of each step. So the reachable states of two different
+\* count vectors are disjoint (count is a part of the state). InitTwos(k)
+\* is Init with exactly k Workloads of count 2. With MaxCount = 2, each
+\* count is 1 or 2, so the parts InitTwos(0) to InitTwos(n), with n the
+\* number of Workloads, check together exactly the states of Init. Each
+\* set of start states is closed under the permutations of the Workloads,
+\* so SYMMETRY Symmetry stays sound in each part. The configurations
+\* MCControllers.three-deactivation-<counts>.cfg use InitTwos0, InitTwos2
+\* and InitTwos3.
+InitTwos(k) == Init /\ Cardinality({w \in Workloads : count[w] = 2}) = k
+InitTwos0 == InitTwos(0)
+InitTwos2 == InitTwos(2)
+InitTwos3 == InitTwos(3)
+
+\* The bounds on the deactivation by the user (spec.active). The user can
+\* set spec.active to false or true at any time (Deactivate, Reactivate),
+\* and these steps make most of the states: with 3 Workloads at quota 2
+\* and the counts 1, 1 and 2, TLC found 21,349 states without them and
+\* more than 3.2 million with them (docs/check-performance.md, step 11).
+\* So the configurations with 3 Workloads, and the configurations of
+\* ElasticJob with two Scale steps, split the features in pairs: the
+\* larger bounds without the deactivation, the smaller bounds with it.
+\* Both are state constraints: TLC does not explore a state that breaks
+\* them. Both are closed under the permutations of the Workloads.
+\* AllActive: the user does not deactivate a Workload.
+AllActive == \A w \in Workloads : active[w]
+\* AtMostOneInactive: the user deactivates at most one Workload at a time.
+\* The configurations with two Workloads have no such bound.
+AtMostOneInactive == Cardinality({w \in Workloads : ~active[w]}) <= 1
+
 -----------------------------------------------------------------------------
 (* Contract overrides *)
 

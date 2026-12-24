@@ -16,9 +16,10 @@ TwoSlots == <<"s1", "s2">>
 \* State constraint of MCElasticJob.small.cfg and MCElasticJob.checks.cfg:
 \* only the runs of at most ShortRunDepth states (TLCGet("level"); an
 \* initial state has level 1). TLC checks each of these runs, but no
-\* longer run. MCElasticJob.cfg (long) checks all runs with the same
-\* bounds. The traces of the finding and witness configurations of
-\* ElasticJob have at most 20 states.
+\* longer run. MCElasticJob.start1.cfg and MCElasticJob.start2.cfg check
+\* all runs with the same bounds (start1 with AtMostOneInactive). The
+\* traces of the finding and witness configurations of ElasticJob have at
+\* most 20 states.
 \* The level of a state is the length of the run in which TLC found it
 \* first. With more than one TLC worker, a worker can find a state first
 \* in a longer run, so the count of states changed between runs. With one
@@ -30,6 +31,20 @@ TwoSlots == <<"s1", "s2">>
 \* each configuration of ElasticJob must give the variable a value.
 ShortRunDepth == 20
 ShortRun == TLCGet("level") <= ShortRunDepth
+
+\* The split of a long configuration by the start count of the elastic Job
+\* (README.md, "The time of a CI job"). ElasticStart(n) is ElasticInit
+\* with spec.parallelism = n at the start. Each behavior starts in one of
+\* these sets, so the parts ElasticStart(1) to ElasticStart(MaxCount)
+\* together check exactly the behaviors of ElasticInit.
+\* With MaxCount = 2, Scale has only one target (the other count), so the
+\* start count fixes the plan of the user: the counts alternate, and only
+\* the time of each Scale step is free. spec.parallelism is then a
+\* function of the start count and of scales, so the reachable states of
+\* the parts are also disjoint: the parts check no state twice.
+ElasticStart(n) == ElasticInit /\ parallelism[EJ] = n
+ElasticStart1 == ElasticStart(1)
+ElasticStart2 == ElasticStart(2)
 
 \* State constraint of MCElasticJob.witness-scale-down-replacement.cfg: the
 \* runs of ShortRun without an eviction and without a deactivation. The

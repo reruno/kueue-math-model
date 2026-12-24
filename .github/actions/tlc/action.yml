@@ -29,10 +29,11 @@ runs:
     # hack/tlc.sh measures the memory of each run with GNU time.
     - shell: bash
       run: sudo apt-get update -q && sudo apt-get install -y -q time
-    # A standard runner has 4 CPUs and 16 GB of memory. A job with one
-    # correct configuration gives it most of the memory and all CPUs. A
-    # group job runs its small configurations 4 at a time. The runner has
-    # no systemd session of the user, so MEM_SCOPE is empty.
+    # A standard runner (also ubuntu-24.04-arm) has 4 CPUs and 16 GB of
+    # memory. A job with one correct configuration gives it most of the
+    # memory and all CPUs. A group job runs its small configurations 4 at
+    # a time. The runner has no systemd session of the user, so MEM_SCOPE
+    # is empty.
     - name: Run TLC
       shell: bash
       env:
