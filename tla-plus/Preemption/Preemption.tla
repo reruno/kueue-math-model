@@ -55,7 +55,7 @@
 (*     (HeadSets). All Workloads exist in Init, so this also covers a      *)
 (*     Workload that a user creates later.                                 *)
 (*                                                                         *)
-(* Open findings. The code differs from the contract in the case below.   *)
+(* Open findings. The code differs from the contract in the case below.    *)
 (* The code behavior is a named operator, and the correct configurations   *)
 (* override it. A finding configuration keeps the code behavior and must   *)
 (* fail. The report is a draft in findings/.                               *)
@@ -70,7 +70,7 @@
 (*       as finding S1 of Scheduler, so it has the same name; here the     *)
 (*       preemptor reclaims quota in the Cohort.                           *)
 (*                                                                         *)
-(* Model limits (each one removes behaviors):                              *)
+(* Model limits (each one removes behaviors; 4 also adds some):            *)
 (*   1. One Cohort with one level, no borrowing limit, no lending limit,   *)
 (*      no Fair Sharing, no Admission Fair Sharing, no configurable        *)
 (*      preemption (ConfigurablePreemptions, Alpha, off), no TAS, no       *)
@@ -81,11 +81,15 @@
 (*      an entry that fits. For an entry that needs preemption, Kueue uses *)
 (*      the borrowing after the preemptions of the oracle; the model takes *)
 (*      both values (EntryOrders).                                         *)
-(*   4. The nomination and the processing of an entry see the current     *)
+(*   4. The nomination and the processing of an entry see the current      *)
 (*      state, plus the usage that the earlier entries of the cycle        *)
 (*      booked. Kueue uses one snapshot for the cycle, so it sees a        *)
 (*      release during the cycle only in the next cycle.                   *)
-(*   5. No refill pass, no second pass, no preemption gate.                *)
+(*   5. No second pass, no preemption gate. (The refill pass needs Fair    *)
+(*      Sharing.)                                                          *)
+(*   6. No partial preemption (PartialPreemption, Alpha, off): the         *)
+(*      contract has no step that shrinks an admission (docs/              *)
+(*      preemption.md).                                                    *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
@@ -93,7 +97,7 @@
 (* OrderCache (Beta, on): the candidate order of the cache iterator.       *)
 (* PrioritySortingWithinCohort (Beta, on): the priority in the entry       *)
 (* order. RecomputeAssignmentUponPreemptionTargetsOverlap (Beta, on): the  *)
-(* recompute of an entry whose targets overlap (PreemptEntry, DeferEntry).*)
+(* recompute of an entry whose targets overlap (PreemptEntry, DeferEntry). *)
 (* Wiki (background; the code is the truth):                               *)
 (*   https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/preemption.md *)
 (*                                                                         *)
@@ -114,6 +118,10 @@
 \*       preemption (model limit 1).
 \* @not-modeled: pkg/scheduler/preemption/fairsharing: no Fair Sharing
 \*       (model limit 1).
+\* @not-modeled: pkg/scheduler/preemption.Preemptor.partiallyPreempt: no
+\*       partial preemption (model limit 6).
+\* @not-modeled: pkg/controller/elasticjobs.elasticJobUngater.releaseReclaimedQuota:
+\*       no partial preemption (model limit 6).
 
 EXTENDS Naturals, FiniteSets, Sequences, KueueUtils
 
@@ -212,16 +220,17 @@ vars      == <<wlVars, jobVars, schedVars>>
 \* The contract. The quota of the contract is the nominal quota of the
 \* Cohort. The facts that this spec does not change have their initial
 \* value: all Workloads are active and exist, no Workload is deleted, and
-\* no Job is elastic.
+\* no Job is elastic. Without partial admission, spec.parallelism of each
+\* Job is the count of its Workload.
 Contract == INSTANCE Lifecycle WITH
     Quota            <- TotalNominal,
     WorkloadDeletion <- FALSE,
     ElasticSlices    <- <<>>,
-    active           <- [w \in Workloads |-> TRUE],
-    deleting         <- [w \in Workloads |-> FALSE],
-    created          <- [w \in Workloads |-> TRUE],
-    replFor          <- [w \in Workloads |-> "none"],
-    parallelism      <- [w \in Workloads |-> count[w]]
+    active           <- [x \in Workloads |-> TRUE],
+    deleting         <- [x \in Workloads |-> FALSE],
+    created          <- [x \in Workloads |-> TRUE],
+    replFor          <- [x \in Workloads |-> "none"],
+    parallelism      <- count
 
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)

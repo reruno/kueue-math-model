@@ -27,6 +27,7 @@ the Kueue code and to the
 | 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater and the finish of the replaced slot. Refines the contract. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | In progress: 5 open findings of `ElasticJob` (E1 to E4, E6), 6 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
+| 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Refines the contract (`docs/preemption.md`). Not yet: partial preemption. | In progress: 1 open finding (S1 of `Scheduler`, also here), 6 model limits. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. CI checks the traces of Kueue main each night (`.github/workflows/trace.yml`). |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
@@ -246,6 +247,19 @@ copy.
 | 6 witness configurations | `SetupFlat` or `SetupTree` | 2 to 117 | Each scenario is reachable, as expected. |
 | 1 finding configuration | `SetupThree` | 97 | S1 breaks `CohortQuotaSafety`, as expected. |
 
+`Preemption` (open finding S1 turned off in the correct configurations;
+`docs/preemption.md` explains the bounds):
+
+| Configuration | Bounds | Distinct states | Result |
+|---|---|---|---|
+| `MCPreemption.cfg` | 1 ClusterQueue, 3 Workloads with 3 priorities, counts 1..2 | 5,941 | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
+| `MCPreemption.cohort.cfg`, `MCPreemption.cohort-any.cfg` | 2 ClusterQueues in a Cohort, 3 Workloads, two sets of policies | 5,791 and 6,119 | No error. |
+| `MCPreemption.three.cfg` | 3 ClusterQueues, 4 Workloads, counts 1..3 | 830,445 | No error: the safety properties and `ContractSpec`. |
+| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads | 37,028 | No error: `IndInv` is inductive. |
+| 3 broken configurations | 2 Workloads | 70 to 82,661 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
+| 7 witness configurations | 2 or 3 Workloads | 85 to 4,805 | Each scenario is reachable, as expected. |
+| 1 finding configuration | the same as `MCPreemption.three.cfg` | 37,637 | S1 breaks `ContractQuotaSafety`, as expected. |
+
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
 inductive checks use the default constants. With an extension on, the
@@ -318,15 +332,19 @@ allows it: `CapacitySafety` adds the freed quota (`ScaleDownFreed`), and
 not by the charge. `MCLifecycle.witness-scale-down-overcommit.cfg` shows
 that another Workload can use the freed quota while the extra Pods run.
 
-### Open findings of `Scheduler`
+### Open findings of `Scheduler` and `Preemption`
 
 `Scheduler` models the quota decision of the scheduler. In 1 case, the
 code breaks a rule. The header of `tla-plus/Scheduler/Scheduler.tla`
-explains it. The report is a local draft in `findings/`.
+explains it. `Preemption` models the same fit check, so it has the same
+finding S1 (header of `tla-plus/Preemption/Preemption.tla`). The reports
+are local drafts in `findings/`. They have one root cause and need one
+upstream issue.
 
 | # | Finding configuration | Trace (sequence of events) | Rule that fails |
 |---|---|---|---|
 | S1 | `finding-fit-after-other-preemptions` | The Cohort has 4 units. The scheduler admits x (2) in cqA. In one cycle, e1 (1, cqA) preempts x and books 1. The fit checks of e0 (1, cqB) and e2 (2, cqC) remove x, so both fit, and the scheduler admits both. The cache charges 5 units while x still holds its quota. A Go unit test at the pinned ref gives the same result. | `CohortQuotaSafety` |
+| S1 | `Preemption`: `finding-fit-uses-preempted-quota` | The same code behavior, for a reclaim in the Cohort. The Cohort has 4 units. w2 (3, cqA) borrows. In one cycle, w3 (1, cqB) fits, w4 (2, cqC) reclaims w2 and books 2, and w1 (1, cqA) fits in the snapshot without w2. The Cohort charges 5 units while w2 still holds its quota. | `ContractQuotaSafety` |
 
 ## What the models represent
 
@@ -373,6 +391,7 @@ tla-plus/                       TLA+ models.
 gobra/                          Later: Gobra proofs of selected Go code.
 docs/roadmap.md                 Levels, properties, scenarios and open questions.
 docs/scheduler.md               The Scheduler subsystem: scope, abstraction, properties, finding S1.
+docs/preemption.md              The Preemption subsystem: the target search, properties, limits.
 docs/stack-decision.md          Why TLA+ and TLC.
 docs/conformance.md             The plan to keep the model in sync with the Kueue code.
 .github/ISSUE_TEMPLATE/         Report templates: errata.md and finding.md.

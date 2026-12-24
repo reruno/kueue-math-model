@@ -52,7 +52,7 @@ ClusterQueues (`WithinCQPolicy`, `ReclaimPolicy`, `BorrowPolicy` and
 
 | Step | Kueue event | Code |
 |---|---|---|
-| `StartCycle` | The scheduler takes one head of each ClusterQueue, nominates each head (the flavor assigner, then the target search for a head that does not fit), and orders the entries. | `Scheduler.schedule`, `Scheduler.nominate`, `compareEntries` |
+| `StartCycle` | The scheduler takes at most one head of each ClusterQueue (always the pending preemptor of a ClusterQueue), nominates each head (the flavor assigner, then the target search for a head that does not fit), and orders the entries. | `Scheduler.schedule`, `Scheduler.nominate`, `compareEntries` |
 | `ReserveEntry` | An entry that fits gets its quota reservation. | `Scheduler.admit` |
 | `PreemptEntry` | An entry with targets books its usage, and the queue keeps it as the preemptor. If its targets overlap the targets of an earlier entry, the scheduler searches again without those targets. | `processEntry`, `updateAssignmentIfNeeded`, `issuePreemptions` |
 | `DeferEntry` | The targets overlap, and the entry fits after the earlier preemptions. It books its usage and waits. | `deferUntilPreemptionsComplete` |
@@ -97,11 +97,45 @@ the cache iterator (`ClassicalPreemptionCandidateOrderCache`, Beta, on).
 
 ## The configurations
 
-RESULTS
+All configurations use one ResourceFlavor, counts from 1 to the largest
+count, and the open finding S1 turned off (`ReserveFits <-
+ReserveFitsWithTargets`), except the finding configuration. The numbers
+are from `make check-ci` on 2026-12-24 (GitHub Actions; a local run is
+about two times faster).
+
+| Configuration | Bounds | Distinct states | Time | Result |
+|---|---|---|---|---|
+| `MCPreemption.cfg` | 1 ClusterQueue (nominal quota 2), 3 Workloads with the priorities 1, 2, 3, counts 1..2, `LowerPriority` | 5,941 | 7 s | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
+| `MCPreemption.cohort.cfg` | 2 ClusterQueues (nominal quota 1 each), 3 Workloads, `reclaimWithinCohort` and `borrowWithinCohort` `LowerPriority` | 5,791 | 8 s | No error. |
+| `MCPreemption.cohort-any.cfg` | the same, `reclaimWithinCohort: Any`, `borrowWithinCohort: Never` | 6,119 | 7 s | No error. |
+| `MCPreemption.three.cfg` | 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..3 | 830,445 | 2 min 43 s (80 s local) | No error: the safety properties and `ContractSpec`. |
+| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads, with AdmissionChecks | 37,028 | 22 s | No error: `IndInv` is inductive. |
+| `MCPreemption.broken-policy.cfg` | 1 ClusterQueue, 2 Workloads, `SatisfiesPolicy <- SatisfiesAny` | 70 | 6 s | Fails on `PreemptsPerPolicy`, as expected. |
+| `MCPreemption.broken-loop.cfg` | the same | 680 | 5 s | Fails on `PreemptionsStop`: two Workloads preempt each other. |
+| `MCPreemption.broken-inductive-lemma.cfg` | the same as the inductive check, `CycleLemma <- NoLemma` | 82,661 | 50 s | Fails on `IndInv`, as expected. |
+| 7 witness configurations | 2 or 3 Workloads | 85 to 4,805 | 2 to 6 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish. |
+| `MCPreemption.finding-fit-uses-preempted-quota.cfg` | the same as `MCPreemption.three.cfg`, without the override | 37,637 | 55 s | Fails on `ContractQuotaSafety`: open finding S1. |
+
+The correct configurations add about 4 minutes to `make check` in one
+runner, and about 1.5 minutes on this machine.
+
+## The open finding S1
+
+The scheduler checks an entry in the mode Fit in a snapshot without the
+targets of the earlier entries of the cycle (`checkFits` with
+`simulatePreemptions`). The targets still hold their quota until the job
+reconciler releases it. A preemptor books only what it needs, so an entry
+in the mode Fit can take the rest of the quota of a target, and the
+Cohort is overcommitted while the target stops. The Scheduler spec has
+the same finding (S1), with a Go unit test that fails at the pinned ref.
+`Preemption` shows it for a reclaim in the Cohort: "w4" in "c" reclaims
+"w2" (count 3) from "a", needs 2, and "w1" in "a" takes the last unit
+before "w2" stops.
 
 ## Model limits
 
-Each limit removes behaviors, so TLC can miss an issue:
+Each limit removes behaviors, so TLC can miss an issue. Limit 4 also adds
+behaviors: a release can count earlier than in Kueue.
 
 1. One Cohort with one level, no borrowing limit, no lending limit, no
    Fair Sharing, no Admission Fair Sharing, no configurable preemption
@@ -115,7 +149,8 @@ Each limit removes behaviors, so TLC can miss an issue:
    plus the usage that the earlier entries of the cycle booked. Kueue uses
    one snapshot for the cycle, so it sees a release during the cycle only
    in the next cycle.
-5. No refill pass, no second pass, no preemption gate.
+5. No second pass, no preemption gate. (The refill pass needs Fair
+   Sharing.)
 6. No partial preemption. See the next section.
 
 ## Partial preemption: not modeled yet
