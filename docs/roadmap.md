@@ -331,9 +331,10 @@ a time, from the top:
    after a relist. `WatchRelist` drops all older objects, as a relist
    after a watch error does. `MCControllers.watch.cfg` and
    `MCControllers.watch-checks.cfg` check the safety properties, `IndInv`
-   and `ContractSpec` with `WatchHistory = 1`, and
-   `MCControllers.witness-event-from-history.cfg` shows an update from an
-   older object. Still limits:
+   and `ContractSpec` with `WatchHistory = 1`. Both are long: only `make
+   check-full` runs them. `make check` runs
+   `MCControllers.witness-event-from-history.cfg`, which shows an update
+   from an older object. Still limits:
    - The other configurations use `WatchHistory = 0`, and the inductive
      check covers only that value.
    - `WatchRelist` drops all older objects. It does not keep the objects

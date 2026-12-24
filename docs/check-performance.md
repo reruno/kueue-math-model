@@ -252,10 +252,25 @@ times after each commit.
 |---|---|---|
 | Limit 3 and the queue stop (`UnreserveOnQueueStop`) | 15 min 8 s, 100 passed, 3 skipped (long). The 37 runs of `Lifecycle` came from the cache. | `MCControllers.inductive`: 1,595,074 start states (was 1,105,671), 6 min 31 s in the pool, 3 min 0 s alone. `MCControllers.inductive-nochecks`: 2,261,602 start states (was 1,258,991), 10 min 24 s in the pool, 4 min 29 s alone. It is now the longest run. |
 | Limit 1 (more than one admission patch in flight) | 6 min 52 s, 101 passed, 3 skipped (long). 83 runs came from the cache of `make check-quick SPEC=Controllers` (9 min 30 s, 53 runs). | No change of the state counts of the correct configurations of `Controllers`: a second patch needs the code behavior of finding 1 or 6. `MCElasticJob.finding-late-finish-replaced`: 565,111 states (was 539,800). `MCElasticJob.finding-unreserve-new-slot`: 230,641 states (was 190,217). `RejectNoFit` is now possible while a patch is in flight. |
-| Limit 9 (the informer delivers each write) | 5 min 38 s after a wait for the lock, 104 passed, 3 skipped (long), most runs from the cache. The cold time is below. | The correct configurations keep `WatchHistory = 0`, and their state counts do not change. New: `MCControllers.watch` (1,233,478 states, 1 min 19 s alone, 9 min 30 s in the pool) and `MCControllers.watch-checks` (1,010,807 states, 1 min 6 s alone, 7 min 57 s in the pool). |
+| Limit 9 (the informer delivers each write) | 5 min 38 s after a wait for the lock, 104 passed, 3 skipped (long), most runs from the cache. | The correct configurations keep `WatchHistory = 0`, and their state counts do not change. New: `MCControllers.watch` (1,233,478 states, 1 min 19 s alone, 9 min 30 s in the pool) and `MCControllers.watch-checks` (1,010,807 states, 1 min 6 s alone, 7 min 57 s in the pool). |
 
 The inductive start states grow because the new variable `bulkMoved` and
 the weaker lemmas of the inadmissible list allow more start states.
+
+`make check` from an empty cache (`CACHE=0`) after the three commits:
+
+| Run | Time | Configurations | Sum of the run times |
+|---|---|---|---|
+| Both `watch` configurations in `make check` | 25 min 13 s | 104 passed, 3 skipped | 4,971 s |
+| `MCControllers.watch-checks` long | 23 min 27 s | 103 passed, 4 skipped | 4,542 s |
+| Both `watch` configurations long | 21 min 5 s | 102 passed, 5 skipped | 4,020 s |
+
+The last row is the current state. Before the three commits, the sum of
+the run times was 3,223 s (see "Results"). Most of the growth comes from
+the two inductive runs: `MCControllers.inductive-nochecks` took 11 min
+49 s and `MCControllers.inductive` 6 min 10 s in the pool. The bounds of
+the existing configurations did not change. To get below 20 minutes, a
+stronger `BulkLemma` can make the inductive start states fewer again.
 
 ## Tested and rejected
 

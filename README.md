@@ -58,7 +58,7 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 | Target | Action |
 |---|---|
 | `make check-quick` | Run the quick checks for a review (about 13 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
-| `make check` | Run the checks before each commit and each push: all checks except the long configurations (about 17 minutes from an empty cache). |
+| `make check` | Run the checks before each commit and each push: all checks except the long configurations (about 21 minutes from an empty cache). |
 | `make check-full` | Run all checks, also the long configurations (more than 1 hour). CI runs it each night. Run it also before a bump of the pinned Kueue ref. |
 | `make tla` | Run all TLA+ checks. |
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
@@ -146,14 +146,17 @@ always deactivate or reactivate a Workload, so every state has a
 successor. The liveness properties check that nothing waits for good.
 
 Results at the current commit (2026-12-24), on a machine with 24 threads
-and the default variables. `make check-full` runs 98 configurations. A
+and the default variables. `make check-full` runs 107 configurations. A
 correct configuration with a `\* long:` line is a long configuration, and
-`make check` skips it. There are 3 long configurations:
+`make check` skips it. There are 5 long configurations:
 `MCControllers.three.cfg` (about 33 minutes), `MCElasticJob.cfg` (6 min
-54 s alone on 2026-12-24) and `MCElasticJob.errors.cfg` (no full run
-yet). `MCElasticJob.small.cfg` checks the same bounds in the
-runs of at most 20 states. From an empty cache, `make check` ran 95
-configurations in 16 min 40 s. No other run took more than 4.5 minutes.
+54 s alone on 2026-12-24), `MCElasticJob.errors.cfg` (no full run
+yet), and `MCControllers.watch.cfg` and `MCControllers.watch-checks.cfg`
+(about 8 minutes each in the pool). `MCElasticJob.small.cfg` checks the
+same bounds in the runs of at most 20 states. From an empty cache, `make
+check` ran 102 configurations in 21 min 5 s. The longest runs were
+`MCControllers.inductive-nochecks.cfg` (11 min 49 s) and
+`MCControllers.inductive.cfg` (6 min 10 s).
 The safety configurations of `Controllers` use `SYMMETRY`, and each
 liveness property gets only the fairness that it needs (see
 `docs/check-performance.md`). Before these changes, `make check` ran 90
@@ -198,8 +201,8 @@ copy.
 | `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 123,052 | No error: the liveness properties. |
 | `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 576,822 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
 | `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 159,972 | No error: the liveness properties. |
-| `MCControllers.watch.cfg` | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,233,478 | No error: the safety properties, `IndInv` and `ContractSpec`. |
-| `MCControllers.watch-checks.cfg` | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,010,807 | No error. |
+| `MCControllers.watch.cfg` (long) | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,233,478 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.watch-checks.cfg` (long) | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,010,807 | No error. `make check-full` runs it. |
 | 13 broken configurations | 1 or 2 Workloads, quota 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
 | 10 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
 | 15 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
