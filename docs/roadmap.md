@@ -15,6 +15,7 @@ the level below it.
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 14 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs, 7 open findings (E1 to E4, E6 to E8), 6 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
+| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, and keep the contract? | In progress: 1 open finding (S1, the same code as in `Scheduler`), 6 model limits (`docs/preemption.md`). |
 
 ### Level 1: the contract (done)
 
@@ -383,9 +384,9 @@ contract. Some features need the contract to grow first:
 | Elastic jobs (first) | A count that changes after admission; several Workloads (slices) for one Job. |
 | Partial admission | An admitted count between `minCount` and `count`. Done for `Scheduler` (`MinCount`). |
 | Partial scale-up | Both of the above. |
-| Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. |
+| Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. The priorities and the policies are in `Preemption`, not in the contract. The shrink is not done (`docs/preemption.md`). |
 | Concurrent Admission | Several ResourceFlavors; Variant Workloads for one Parent Workload. |
-| TAS | Topology domains and node capacity, in addition to quota. |
+| TAS | A Pod that fails while the Job runs (`PodFail`). The topology domains and the node capacity stay in the TAS spec. |
 
 Grow the contract only when the first feature needs it.
 
@@ -501,6 +502,104 @@ Not done yet:
 - Fair sharing, the refill pass and the preemption limits.
 - A configuration that combines `Scheduler` with `Controllers` (the
   informer lag and the patch errors).
+
+### Level 3: Concurrent Admission (in progress)
+
+`tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla` models the variant
+controller, the Variant Workloads and their Parent Workloads, with the
+feature gate `ConcurrentAdmission` on (Alpha). `docs/concurrent-admission.md`
+explains the abstraction, the mapping to the code and the limits.
+
+- The spec is standalone at the level of detail of `Lifecycle`: each step
+  is one write of one component, and each component reads the current
+  state. It does not extend `Controllers`.
+- The contract did not change. The Parents are the Workloads of the
+  contract, and the quota of the contract is the sum of the quotas of the
+  flavors. The spec adds the quota of each flavor (`FlavorQuotaSafety`,
+  `FlavorCapacitySafety`, `RunsOnChargedVariant`).
+- New rules: `AtMostOneAdmittedVariant` (KEP-8691),
+  `NoNeedlessParentEviction`, and three liveness properties
+  (`VariantEvictionCompletes`, `FinishedParentFinishesVariants`,
+  `InactiveParentFreesVariants`). `ParentBackedLemma` is the new lemma of
+  `IndInv`.
+- The open findings CA1 to CA5 are in the header of the spec and in the
+  README.
+
+Not done yet:
+
+- The AdmissionCheck states (`Rejected` sets `DeactivationTarget`; the
+  variant controller can activate the Variant again).
+- A change of the flavors or of the policy of the ClusterQueue
+  (`deleteStaleVariants`, `cleanupParentAndVariants`,
+  `lastAcceptableFlavorName`), the preemption gates, and the queue order.
+- A full run of `MCConcurrentAdmission.two.cfg` (long).
+
+### Level 3: preemption (in progress)
+
+`tla-plus/Preemption/Preemption.tla` models how the Kueue scheduler
+selects and evicts preemption targets: the classical target search, the
+scheduling cycle with the overlap recompute and the deferred fit, the
+eviction writes, and the sticky preemptor of the queue. It refines the
+contract directly, as `Controllers` does. The contract does not change.
+The details, the properties and the configurations are in
+`docs/preemption.md`.
+
+The split with `Scheduler`: `Scheduler` has the flavor assigner, the
+quota tree and the limits, and it takes any minimal target set.
+`Preemption` has one flavor and one Cohort level, and it has the real
+target rules. Both specs model the same fit check of `processEntry`, so
+both have the open finding S1.
+
+Not done yet:
+
+- Partial preemption (gate `PartialPreemption`, Alpha, off). It needs two
+  new contract steps: a Kueue eviction of one Pod, and a shrink of the
+  admission down to the running Pods.
+- Fair Sharing preemption, the preemption limits, and a hierarchical
+  Cohort.
+- The real target rules in `Scheduler` (model limit 2 of `Scheduler`):
+  move the operators of the target search to a shared module when
+  `Scheduler` uses them (rule 4).
+
+### Level 3: TAS (in progress)
+
+`tla-plus/TAS/TAS.tla` models Topology-Aware Scheduling. `docs/tas.md`
+explains the abstraction, the mapping to the code and the gates. The
+spec refines the contract directly, and does not extend `Controllers`:
+the TAS rules do not need the informer copy or the async admission patch.
+
+The contract grew by one step: `PodFail` (`Lifecycle.tla`). A Pod of a
+running Job leaves `status.active` without a stop of the Job: the kubelet
+fails it, or the taint manager deletes it after a node failure. The Job
+controller creates a new Pod later (`PodStart`). The contract does not
+count the failures (no `backoffLimit`). `PodFail` only lowers `running`,
+so all contract invariants and `IndInv` stay true.
+
+What the spec has:
+
+- The topology assignment in `status.admission` at the hostname level,
+  and the choice of any assignment that the TAS algorithm can return
+  (`Placements`): a required or preferred level, the free capacity of
+  the TAS cache, and the spreading rule (`TASTopologySpreading`).
+- The TAS cache as derived state: the usage of the assignments and the
+  residual Pods (`TASResidualPodAccounting`).
+- The gated, pending, running and terminating Pods on each node, the
+  ungater, and kube-scheduler.
+- Node failure and recovery, the node controller (`unhealthyNodes`, late
+  Pods), the second pass of the scheduler (`ReplaceNode`), and the
+  fail-fast eviction.
+
+The open findings T1 to T3 and the model limits are in the header of
+`TAS.tla`.
+
+Not done yet:
+
+- Node taints (`TASReplaceNodeOnNodeTaints`), node deletion, and
+  `TASKeepNodeWithSucceededPods`.
+- PodSet groups, slices and several PodSets.
+- Preemption that frees topology domains.
+- The informer lag of the node controller and the ungater (a TAS spec
+  that extends `Controllers`).
 
 ## Quality checks for each spec
 

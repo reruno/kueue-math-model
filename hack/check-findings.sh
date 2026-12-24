@@ -1,8 +1,11 @@
 #!/bin/sh
-# Check which open findings each configuration of Controllers, ElasticJob
-# and Scheduler keeps on (the headers of tla-plus/Controllers/Controllers.tla,
-# tla-plus/ElasticJob/ElasticJob.tla and tla-plus/Scheduler/Scheduler.tla
-# list the findings):
+# Check which open findings each configuration of Controllers, ElasticJob,
+# Scheduler, ConcurrentAdmission, Preemption and TAS keep on (the headers
+# of tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla,
+# tla-plus/Scheduler/Scheduler.tla,
+# tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla,
+# tla-plus/Preemption/Preemption.tla and tla-plus/TAS/TAS.tla list the
+# findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -12,7 +15,9 @@
 set -e
 cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler/MCScheduler*.cfg; do
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
+           Scheduler/MCScheduler*.cfg ConcurrentAdmission/MCConcurrentAdmission*.cfg \
+           Preemption/MCPreemption*.cfg TAS/MCTAS*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -24,6 +29,23 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler
       # configurations.
       if (FILENAME ~ /MCScheduler/) {
         if (ov["FitsRemoves"] != "FitsRemovesIfPreempting") f = f " S1"
+        print f
+        exit
+      }
+      # The findings of Preemption: S1 of Scheduler, in the operator
+      # ReserveFits. Preemption does not extend Controllers, so it has none
+      # of the other findings.
+      if (FILENAME ~ /MCPreemption/) {
+        if (ov["ReserveFits"] != "ReserveFitsWithTargets") f = f " S1"
+        print f
+        exit
+      }
+      # The findings of TAS (T1 to T3). TAS does not extend Controllers, so
+      # the findings of Controllers do not apply.
+      if (FILENAME ~ /MCTAS/) {
+        if (ov["UnreserveUnhealthy"] != "UnreserveClearsNodes") f = f " T1"
+        if (ov["SecondPassPicksAnyNode"] != "ReplaceAfterLatePodsFail") f = f " T2"
+        if (ov["CoveredResidual"] != "CoveredResidualOverCount") f = f " T3"
         print f
         exit
       }
@@ -49,6 +71,21 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler
       if (ov["PreemptApplies"] != "PreemptAppliesIfNotFinished") f = f " 12"
       if (ov["PreemptAdmitted"] != "PreemptKeepsAdmitted") f = f " 13"
       if (ov["PreemptAppliesToReleased"] != "PreemptAppliesIfReserved") f = f " 14"
+      # The findings of ConcurrentAdmission (CA1 to CA5). They have their
+      # own spec, so the findings of Controllers do not apply. CA4 and CA5
+      # need AdmissionChecks. Another variant of ParentHolds is a broken
+      # variant: it turns CA5 off.
+      if (FILENAME ~ /MCConcurrentAdmission/) {
+        f = ""
+        if (ov["CopyAllowed"] != "CopyIfParentActive") f = f " CA1"
+        if (ov["CacheHolds"] != "CacheHoldsInactive") f = f " CA2"
+        if (ov["GetClears"] != "GetClearsIfParentFree") f = f " CA3"
+        if (c["AdmissionChecks"] != "FALSE" &&
+            ov["AdmitVariantAllowed"] != "AdmitIfNoAdmittedSibling") f = f " CA4"
+        if (c["AdmissionChecks"] != "FALSE" && ov["ParentHolds"] == "") f = f " CA5"
+        print f
+        exit
+      }
       # The findings of ElasticJob (E1 to E4, E6 to E8). The override of E2
       # for the admission patch also turns finding 2 off. E8 needs
       # AdmissionChecks. E7 needs E8, so a configuration with E7 on counts

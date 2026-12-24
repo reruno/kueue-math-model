@@ -6,7 +6,7 @@
 #   If the report has no HIGH and no ERROR item, and no default of a
 #   feature gate changed (hack/gate-changes.sh), the workflow bumps the
 #   pin to Kueue main: it writes the new pin (hack/bump-pin.sh), runs the
-#   lint, the findings check and the check mode of TLC, and pushes the
+#   lint, the findings check and the full mode of TLC, and pushes the
 #   commit "Pin Kueue <short sha>" to main.
 # - On a manual run with a PR number: compare that kubernetes-sigs/kueue PR
 #   with its merge base on main. No bump.
@@ -148,13 +148,13 @@ jobs:
       # The matrix of the check workflow: one job for each correct
       # configuration, the small configurations in groups.
       - id: list
-        run: echo "cfgs=$(make -s ci-matrix MODE=check)" >> "$GITHUB_OUTPUT"
+        run: echo "cfgs=$(make -s ci-matrix MODE=full)" >> "$GITHUB_OUTPUT"
 
-  # The check mode of TLC on the model with the new pin, with the matrix of
-  # the check workflow. A push with GITHUB_TOKEN starts
-  # no other workflow, so this job is the check of the bump commit. The
-  # bump changes only comments and links, so a failure here means that
-  # main fails also without the bump.
+  # The full mode of TLC (also the long configurations) on the model with
+  # the new pin, with the matrix of the check workflow. A push with
+  # GITHUB_TOKEN starts no other workflow, so this job is the check of the
+  # bump commit. The bump changes only comments and links, so a failure
+  # here means that main fails also without the bump.
   tlc:
     name: tlc (${{ matrix.entry.name }})
     needs: [drift, configurations]
@@ -172,7 +172,7 @@ jobs:
         run: base64 -d <<<"$PATCH" | git apply
       - uses: ./.github/actions/tlc
         with:
-          mode: check
+          mode: full
           cfgs: ${{ matrix.entry.cfgs }}
           jobs: ${{ matrix.entry.jobs }}
       - name: Upload the TLC log
@@ -214,7 +214,7 @@ jobs:
             -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -q -a -m "Pin Kueue ${SHA:0:8}" -m "The nightly drift job found no HIGH and no ERROR item from
           ${old:0:8} to ${SHA:0:8}, and no new default of a feature gate. The
-          lint, the findings check and the check mode of TLC passed with the
+          lint, the findings check and the full mode of TLC passed with the
           new pin.
 
           Run: $RUN_URL"
