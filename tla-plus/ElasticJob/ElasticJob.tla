@@ -151,6 +151,12 @@ Last(S)  == CHOOSE w \in S : \A v \in S : SliceIndex(v) <= SliceIndex(w)
 (* The selection of the job reconciler. It reads the copies of the slots   *)
 (* that the cached client lists (JobCopy, see Controllers).                *)
 
+\* TLC computes a defined operator again at each use, but a LET definition
+\* only one time. So each operator below gives a LET name to each value
+\* that it uses more than one time. Without the LET names, TLC computed
+\* Sel and LatestRes many times for each state, and the state search of
+\* MCElasticJob.small.cfg took 1.8 times longer.
+
 \* The slots in the list of not finished slices.
 \* @code: pkg/workloadslicing.FindNotFinishedWorkloads
 Listed == {w \in Slots : JobCopy(w).created /\ ~JobCopy(w).finished}
@@ -183,36 +189,44 @@ ReplOf(r) ==
 LatestRes ==
     LET s == {w \in NotEvicted :
                  JobCopy(w).reserved
-                 /\ ~(ReplOf(w) # NoSlice /\ JobCopy(ReplOf(w)).reserved)}
+                 /\ LET r == ReplOf(w) IN ~(r # NoSlice /\ JobCopy(r).reserved)}
     IN  IF s = {} THEN NoSlice ELSE Last(s)
 
 \* The replacement of LatestRes that has no reservation.
 PendRepl ==
-    IF LatestRes # NoSlice /\ ReplOf(LatestRes) # NoSlice
-       /\ ~JobCopy(ReplOf(LatestRes)).reserved
-    THEN ReplOf(LatestRes) ELSE NoSlice
+    LET l == LatestRes
+        r == IF l = NoSlice THEN NoSlice ELSE ReplOf(l)
+    IN  IF r # NoSlice /\ ~JobCopy(r).reserved THEN r ELSE NoSlice
 
 \* The slot that normalizeActiveSlices selects.
 NormSel ==
-    IF PendRepl # NoSlice THEN PendRepl
-    ELSE IF LatestRes # NoSlice THEN LatestRes
-    ELSE IF NotEvicted # {} THEN Last(NotEvicted)
+    LET p  == PendRepl
+        l  == LatestRes
+        ne == NotEvicted
+    IN  IF p # NoSlice THEN p
+    ELSE IF l # NoSlice THEN l
+    ELSE IF ne # {} THEN Last(ne)
     ELSE NoSlice
 
 \* The slot that the job reconciler selects (EnsureWorkloadSlices), or
 \* NoSlice.
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
 Sel ==
-    IF EvictedOwners # {} THEN First(EvictedOwners)
-    ELSE IF Listed = {} THEN NoSlice
-    ELSE IF Cardinality(Listed) = 1 THEN CHOOSE w \in Listed : TRUE
+    LET eo == EvictedOwners
+        li == Listed
+    IN  IF eo # {} THEN First(eo)
+    ELSE IF li = {} THEN NoSlice
+    ELSE IF Cardinality(li) = 1 THEN CHOOSE w \in li : TRUE
     ELSE NormSel
 
 \* The slots that normalizeActiveSlices finishes: all listed slots except
 \* the selected one and LatestRes.
 NormFinish ==
-    IF EvictedOwners = {} /\ Cardinality(Listed) > 1
-    THEN {w \in Listed : w # NormSel /\ w # LatestRes}
+    LET li == Listed IN
+    IF EvictedOwners = {} /\ Cardinality(li) > 1
+    THEN LET ns == NormSel
+             l  == LatestRes
+         IN  {w \in li : w # ns /\ w # l}
     ELSE {}
 
 \* What EnsureWorkloadSlices does with the selected slot:
@@ -224,9 +238,10 @@ NormFinish ==
 \* @code: pkg/workloadslicing.Manager.resizeExistingSlice
 \* @code: pkg/workloadslicing.isPartiallyAdmitted
 Kind ==
+    LET s == Sel IN
     IF EvictedOwners # {} THEN "use"
-    ELSE IF Sel = NoSlice THEN "create"
-    ELSE LET c == JobCopy(Sel)
+    ELSE IF s = NoSlice THEN "create"
+    ELSE LET c == JobCopy(s)
              n == parallelism[EJ]
          IN  IF c.count # n
              THEN IF ~c.reserved \/ n < c.count THEN "resize" ELSE "create"
@@ -238,7 +253,7 @@ Kind ==
 \* the selected slot is done. Then it continues in the same reconcile.
 Proceeds ==
     /\ \A w \in NormFinish : finished[w]
-    /\ Kind = "use" \/ (Kind = "resize" /\ count[Sel] = parallelism[EJ])
+    /\ LET k == Kind IN k = "use" \/ (k = "resize" /\ count[Sel] = parallelism[EJ])
 
 \* The slot that the job reconciler starts the suspended Job for. For a
 \* pending probe, it is the admitted slot that the probe replaces, if that
@@ -246,11 +261,12 @@ Proceeds ==
 \* @code: pkg/controller/jobframework.JobReconciler.admittedSliceReplacedByProbe
 \* @code: pkg/workloadslicing.FindLatestActiveWorkload
 StartTarget ==
-    LET r      == replFor[Sel]
+    LET s      == Sel
+        r      == replFor[s]
         live   == {w \in Listed : JobCopy(w).reserved /\ ~JobCopy(w).evicted}
-    IN  IF r # NoSlice /\ ~JobCopy(Sel).reserved /\ live # {}
+    IN  IF r # NoSlice /\ ~JobCopy(s).reserved /\ live # {}
            /\ Last(live) = r /\ JobCopy(r).admitted /\ ~JobCopy(r).deleting
-        THEN r ELSE Sel
+        THEN r ELSE s
 
 \* The active slot of the ungater: the latest admitted slot that is not
 \* finished and not evicted, in the informer. NoSlice if there is none.
@@ -271,8 +287,9 @@ UngaterCopy(w) == seen[w]
 \* slot, capped at its count.
 \* @code: pkg/workload.ExtractGrantedPodSetCounts
 UngaterGrant ==
-    IF UngaterActive = NoSlice THEN 0
-    ELSE LET c == UngaterCopy(UngaterActive)
+    LET a == UngaterActive IN
+    IF a = NoSlice THEN 0
+    ELSE LET c == UngaterCopy(a)
          IN  IF c.admitted /\ ~c.evicted /\ ~c.finished
              THEN Min(c.admission, c.count) ELSE 0
 
@@ -293,7 +310,7 @@ FinishReplacedAllowed(w) == TRUE
 \* returns no slot (Kind = "create"), the job reconciler finishes no slot,
 \* and a listed slot keeps its quota. Override: DoneFinishesListed.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
-DoneFinishSlots == IF Sel # NoSlice /\ Proceeds THEN {Sel} ELSE {}
+DoneFinishSlots == LET s == Sel IN IF s # NoSlice /\ Proceeds THEN {s} ELSE {}
 
 -----------------------------------------------------------------------------
 (* Initial state                                                           *)
@@ -452,7 +469,7 @@ FinishDoneJob ==
 
 \* The job reconciler continues with the selected slot of a Job that is
 \* not done.
-Selects == Sel # NoSlice /\ Proceeds /\ ~jobDone[EJ]
+Selects == ~jobDone[EJ] /\ Sel # NoSlice /\ Proceeds
 
 \* The steps of Controllers for the selected slot: stop the Job and
 \* release the quota after an eviction, or start the Job (for

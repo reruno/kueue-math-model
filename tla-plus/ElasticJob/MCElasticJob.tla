@@ -46,7 +46,7 @@ UngateWhenJobRuns == ~suspended[EJ]
 \* differs from DoneFinishSlots only for Kind = "create".
 DoneFinishesListed ==
     IF Kind = "create" THEN Listed
-    ELSE IF Sel # NoSlice /\ Proceeds THEN {Sel} ELSE {}
+    ELSE LET s == Sel IN IF s # NoSlice /\ Proceeds THEN {s} ELSE {}
 
 -----------------------------------------------------------------------------
 (* Broken variants *)
