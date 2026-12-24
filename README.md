@@ -26,6 +26,7 @@ the Kueue code and to the
 | 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
 | 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater and the finish of the replaced slot. Refines the contract. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | In progress: 5 open findings of `ElasticJob` (E1 to E4, E6), 6 model limits (see `docs/roadmap.md`). |
+| 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
@@ -186,8 +187,10 @@ copy.
 | `MCLifecycle.inductive-deletion.cfg` | 2 Workloads, quota 2, with AdmissionChecks, Workload deletion | 83,396 start states | No error. |
 | `MCLifecycle.elastic.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, with AdmissionChecks | 100,968 | No error: all invariants and properties, also `SliceChainSound` and `SafeRetirement`. |
 | `MCLifecycle.inductive-elastic.cfg` | the same | 136,702 start states | No error: `IndInv` with `ElasticJobLemma` is inductive. |
+| `MCLifecycle.partial.cfg` | 3 Workloads, quota 3, counts 1..2, partial admission (`MinCount <- PartialMinCount`), no AdmissionChecks | 652,800 | No error: all invariants and properties. |
+| `MCLifecycle.inductive-partial.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission | 74,116 start states | No error. |
 | 17 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
-| 12 witness configurations | 2 or 3 Workloads, quota 2 | small to about 230,000 | Each scenario is reachable, as expected. |
+| 13 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. |
 
 `Controllers` (all open findings turned off in the correct configurations):
 
@@ -226,6 +229,20 @@ copy.
 | 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
 | 2 witness configurations | the same as `MCElasticJob.cfg` | about 2,600 to 3,100 | Each scenario is reachable, as expected. |
 | 6 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7, or `ElasticProgressSpec` for E6 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
+
+`Scheduler` (open finding S1 turned off in the correct configurations;
+`docs/scheduler.md` explains the setups):
+
+| Configuration | Bounds | Distinct states | Result |
+|---|---|---|---|
+| `MCScheduler.cfg` | `SetupFlat`: 2 ClusterQueues in a Cohort, 2 flavors, 3 Workloads, counts 1..2, evictions | 6,620 | No error: `CohortQuotaSafety`, `BorrowingLimitSafety`, `LendingLimitSafety`, `GrantWithinBounds`, `CacheCoversReservations`, `IndInv`, the contract invariants, `ContractSpec` and 2 step properties. |
+| `MCScheduler.three.cfg` | `SetupThree`: 3 ClusterQueues, 1 flavor, 4 Workloads | 40,900 | No error. |
+| `MCScheduler.tree.cfg` | `SetupTree`: a hierarchical Cohort | 2,720 | No error. |
+| `MCScheduler.progress.cfg` | `SetupFlat`, no evictions, `FairSpec` | 424 | No error: `ContractProgress`. |
+| `MCScheduler.inductive.cfg` | `SetupFlat` with 2 Workloads | 5,368 start states | No error: `IndInv` is inductive. |
+| 5 broken configurations | `SetupFlat` | 2 to 34,554 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
+| 6 witness configurations | `SetupFlat` or `SetupTree` | 2 to 117 | Each scenario is reachable, as expected. |
+| 1 finding configuration | `SetupThree` | 97 | S1 breaks `CohortQuotaSafety`, as expected. |
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
@@ -299,6 +316,16 @@ allows it: `CapacitySafety` adds the freed quota (`ScaleDownFreed`), and
 not by the charge. `MCLifecycle.witness-scale-down-overcommit.cfg` shows
 that another Workload can use the freed quota while the extra Pods run.
 
+### Open findings of `Scheduler`
+
+`Scheduler` models the quota decision of the scheduler. In 1 case, the
+code breaks a rule. The header of `tla-plus/Scheduler/Scheduler.tla`
+explains it. The report is a local draft in `findings/`.
+
+| # | Finding configuration | Trace (sequence of events) | Rule that fails |
+|---|---|---|---|
+| S1 | `finding-fit-after-other-preemptions` | The Cohort has 4 units. The scheduler admits x (2) in cqA. In one cycle, e1 (1, cqA) preempts x and books 1. The fit checks of e0 (1, cqB) and e2 (2, cqC) remove x, so both fit, and the scheduler admits both. The cache charges 5 units while x still holds its quota. A Go unit test at the pinned ref gives the same result. | `CohortQuotaSafety` |
+
 ## What the models represent
 
 - **Kueue ref:** `kubernetes-sigs/kueue` at
@@ -307,9 +334,11 @@ that another Workload can use the freed quota while the extra Pods run.
 - **Feature gates:** the defaults of that ref. `ElasticJobsViaWorkloadSlices`
   is Beta and on. All other `ElasticJobsViaWorkloadSlices*` gates are off.
 - **Configuration:** one ClusterQueue, one ResourceFlavor, one resource, no
-  Cohort, no TAS, no MultiKueue. The AdmissionChecks are abstract: a check
-  can become Ready, cause an eviction, or cause a deactivation. One Pod uses
-  one unit of quota. Each Workload has one PodSet and its own batch/v1 Job.
+  Cohort, no TAS, no MultiKueue. `Scheduler` has Cohorts and more than one
+  ResourceFlavor (`docs/scheduler.md`). The AdmissionChecks are abstract:
+  a check can become Ready, cause an eviction, or cause a deactivation. One
+  Pod uses one unit of quota. Each Workload has one PodSet and its own
+  batch/v1 Job.
 
 Each step of `Controllers` has `@code` or `@env` fields, and each group of
 variables has `@writes` fields (`docs/annotations.md`). `make lint` checks
@@ -337,6 +366,7 @@ tla-plus/                       TLA+ models.
     MC<Spec>.finding-<name>.cfg An open finding: the code behavior breaks the contract.
 gobra/                          Later: Gobra proofs of selected Go code.
 docs/roadmap.md                 Levels, properties, scenarios and open questions.
+docs/scheduler.md               The Scheduler subsystem: scope, abstraction, properties, finding S1.
 docs/stack-decision.md          Why TLA+ and TLC.
 docs/conformance.md             The plan to keep the model in sync with the Kueue code.
 .github/ISSUE_TEMPLATE/         Report templates: errata.md and finding.md.

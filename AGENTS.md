@@ -245,7 +245,7 @@ events.
 | Run all checks on this machine | `make check-full` |
 | Run all TLA+ checks | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
-| Check the open findings that each `Controllers` and `ElasticJob` configuration keeps on | `make findings` |
+| Check the open findings that each `Controllers`, `ElasticJob` and `Scheduler` configuration keeps on | `make findings` |
 | List the steps whose Kueue code changed after the pinned ref | `make drift` (`HEAD=<ref>`, default `upstream/main`) |
 | List the steps that a Kueue PR changes (fetches the PR from `kubernetes-sigs/kueue`) | `make drift PR=<n>` |
 | Run the unit tests of the drift tool | `make drift-test` |
