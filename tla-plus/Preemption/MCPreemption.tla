@@ -40,6 +40,7 @@ CQOfThree(w) == CASE w = "w3" -> "b" [] w = "w4" -> "c" [] OTHER -> "a"
 NominalTwo(c) == 2
 NominalOne(c) == 1
 NominalThree(c) == IF c = "a" THEN 2 ELSE 1
+NominalThreeAll(c) == 3
 
 -----------------------------------------------------------------------------
 (* Contract overrides: each one turns an open finding off *)
@@ -48,7 +49,7 @@ NominalThree(c) == IF c = "a" THEN 2 ELSE 1
 \* fits with the quota that the targets of the cycle still hold. The
 \* correct and witness configurations use it:
 \* ReserveFits <- ReserveFitsWithTargets.
-ReserveFitsWithTargets(e) == QuotaFits(e.w, {}, TRUE)
+ReserveFitsWithTargets(e) == QuotaFits(e.w, ChargeFn, TRUE)
 
 -----------------------------------------------------------------------------
 (* Broken variants *)
@@ -60,8 +61,25 @@ ReserveFitsWithTargets(e) == QuotaFits(e.w, {}, TRUE)
 SatisfiesAny(p, t, pol) == TRUE
 
 \* A lemma of IndInv that a broken inductive configuration removes
-\* (CycleLemma <- NoLemma). TLC must find a violation of IndInv.
+\* (CycleLemma <- NoLemma, ElasticLemma <- NoLemma). TLC must find a
+\* violation of IndInv.
 NoLemma == TRUE
+
+\* The plan shrinks a victim one Pod below its floor.
+\* MCPreemption.broken-floor.cfg: RetainedWithinFloor must fail.
+FloorBelow(v) == MinRetained - 1
+
+\* The ungater lowers the admitted count to the retained count at once,
+\* without a wait for the Pods above it.
+\* MCPreemption.broken-release.cfg: ContractRunOnlyWithinAdmission must
+\* fail.
+ReleasedToTarget(w) == retained[w]
+
+\* The ungater removes the gate of a Pod also above the retained count.
+\* MCPreemption.broken-ungate-cap.cfg: PartialPreemptionCompletesIfFair
+\* must fail: the Job controller creates the evicted Pods again, and they
+\* run.
+UngateAny(w) == TRUE
 
 -----------------------------------------------------------------------------
 (* Witnesses: each property is FALSE in a scenario that must be reachable *)
@@ -78,22 +96,34 @@ NoReclaim ==
     [][\A t \in Workloads :
           ~evicted[t] /\ evicted'[t] => CQOf(t) = CQOf(issuer)]_vars
 
+\* A preemptor asks the elastic Workload to shrink (partial preemption).
+NoPartialPreemption == \A w \in Workloads : retained[w] = 0
+
+\* A Workload gets its reservation while the elastic Workload stays
+\* admitted with a lower admitted count after a partial preemption. An
+\* action property.
+NoReservationNextToShrunk ==
+    [][\A p \in Workloads :
+          ~reserved[p] /\ reserved'[p] =>
+              ~\E v \in Workloads :
+                  admitted'[v] /\ ~evicted'[v] /\ admission'[v] < count'[v]]_vars
+
 \* The nomination of an entry selects a target of the variant
 \* ReclaimWhileBorrowing (borrowWithinCohort).
 NoReclaimWhileBorrowing ==
     ~\E i \in DOMAIN cycle :
-        \E t \in cycle[i].targets :
+        \E t \in DOMAIN cycle[i].targets :
             /\ CQOf(t) # CQOf(cycle[i].w)
             /\ Prio(t) < Prio(cycle[i].w) /\ Prio(t) <= BorrowMaxPriority
-            /\ ~Advantage(cycle[i].w, {})
+            /\ ~Advantage(cycle[i].w, ChargeFn)
 
 \* The targets of the next entry overlap, and the entry fits after the
 \* preemptions of an earlier entry of the cycle
 \* (deferUntilPreemptionsComplete).
-NoDeferredEntry == ~(EntryReady /\ Overlaps(Head(cycle)) /\ EntryFits(Head(cycle), {}))
+NoDeferredEntry == ~(EntryReady /\ Overlaps(Head(cycle)) /\ RecomputeFits(Head(cycle)))
 
 \* The scheduler skips the eviction write of a target that finished.
-NoSkippedEviction == ~\E t \in issuing : finished[t]
+NoSkippedEviction == ~\E t \in DOMAIN issuing : issuing[t] = 0 /\ finished[t]
 
 \* A Workload of another ClusterQueue gets the quota that a preemption
 \* freed, while the preemptor still waits.
@@ -101,8 +131,8 @@ NoQuotaTakenFromPreemptor ==
     ~\E c \in CQs, w \in Workloads :
         /\ sticky[c] # None /\ Pending(sticky[c])
         /\ CQOf(w) # c /\ reserved[w] /\ ~evicted[w] /\ ~finished[w]
-        /\ ~QuotaFits(sticky[c], {}, TRUE)
-        /\ SimCQUsage(CQOf(w), {}) > Nominal(CQOf(w))
+        /\ ~QuotaFits(sticky[c], ChargeFn, TRUE)
+        /\ SimCQUsage(CQOf(w), ChargeFn) > Nominal(CQOf(w))
 
 \* All Workloads finish.
 NotAllFinished == ~Done
@@ -110,18 +140,43 @@ NotAllFinished == ~Done
 -----------------------------------------------------------------------------
 (* Inductive check *)
 
+\* The target maps on the Workloads of D.
+MapsOn(D) ==
+    {T \in UNION {[X -> 0..MaxCount] : X \in SUBSET D} :
+        \A t \in DOMAIN T : T[t] \in KeepValues(t)}
+
+\* The entries that BookedLemma and CycleLemma allow: a pending Workload
+\* that did not book its usage; an entry that fits has no targets; the
+\* targets have a reservation or are evicted.
+IndEntries ==
+    LET P == {w \in Workloads : Pending(w)} \ booked
+        H == {t \in Workloads : reserved[t] \/ evicted[t]}
+    IN  {[w |-> w, fit |-> TRUE, targets |-> NoTargets] : w \in P}
+        \cup UNION {{[w |-> w, fit |-> FALSE, targets |-> T] : T \in MapsOn(H \ {w})} :
+                    w \in P}
+
+\* The cycles of these entries, at most one entry of each ClusterQueue.
+IndCycles ==
+    UNION {{s \in [1..n -> IndEntries] :
+               \A i, k \in 1..n : i # k => CQOf(s[i].w) # CQOf(s[k].w)} :
+           n \in 0..Cardinality(CQs)}
+
 \* All states that satisfy IndInv. TLC enumerates the variables of the
-\* contract first, then each variable of the scheduler with its lemma, so
-\* that it does not enumerate the states that a lemma excludes.
+\* contract first, then each variable of the scheduler with its lemma. The
+\* cycle and the writes come only from the values that the lemmas allow,
+\* so that TLC does not enumerate the states that a lemma excludes.
 IndInit ==
-    /\ Contract!TypeOK /\ Contract!IndBody
-    /\ cycle \in CycleSeqs
-    /\ booked \in SUBSET Workloads
-    /\ cyclePreempted \in SUBSET Workloads
+    /\ Contract!TypeOK /\ Contract!IndBody /\ ElasticLemma
+    /\ retained \in [Workloads -> 0..MaxCount]
+    /\ \A w \in Workloads : retained[w] \in RetainedValues(w)
+    /\ RetainedWithinFloor
+    /\ booked \in SUBSET {w \in Workloads : Pending(w)}
+    /\ cycle \in IndCycles
+    /\ cyclePreempted \in MapsOn(Workloads)
     /\ BookedLemma
     /\ CycleLemma
     /\ issuer \in Workloads \cup {None}
-    /\ issuing \in SUBSET Workloads
+    /\ issuing \in MapsOn({t \in Workloads : reserved[t]})
     /\ IssuingLemma
     /\ sticky \in [CQs -> Workloads \cup {None}]
     /\ StickyLemma

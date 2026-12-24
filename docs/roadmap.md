@@ -386,7 +386,7 @@ contract. Some features need the contract to grow first:
 | Elastic jobs (first) | A count that changes after admission; several Workloads (slices) for one Job. |
 | Partial admission | An admitted count between `minCount` and `count`. Done for `Scheduler` (`MinCount`). |
 | Partial scale-up | Both of the above. |
-| Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. The priorities and the policies are in `Preemption`, not in the contract. The shrink is not done (`docs/preemption.md`). |
+| Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. The priorities and the policies are in `Preemption`, not in the contract. The shrink is the contract step `ShrinkAdmission`; the eviction of a Pod reuses `PodFail` (`docs/preemption.md`). |
 | Concurrent Admission | Several ResourceFlavors; Variant Workloads for one Parent Workload. |
 | TAS | A Pod that fails while the Job runs (`PodFail`). The topology domains and the node capacity stay in the TAS spec. |
 
@@ -547,9 +547,17 @@ Not done yet:
 selects and evicts preemption targets: the classical target search, the
 scheduling cycle with the overlap recompute and the deferred fit, the
 eviction writes, and the sticky preemptor of the queue. It refines the
-contract directly, as `Controllers` does. The contract does not change.
-The details, the properties and the configurations are in
-`docs/preemption.md`.
+contract directly, as `Controllers` does. The details, the properties and
+the configurations are in `docs/preemption.md`.
+
+Partial preemption (gate `PartialPreemption`, Alpha, off) grew the
+contract by one step: `ShrinkAdmission` (`Lifecycle.tla`). It lowers the
+admitted count of an admitted elastic slot, and the running Pods must
+stay within the new count. The Kueue eviction of a Pod above the retained
+count reuses the contract step `PodFail`. The upstream evidence is PR
+#14590 and its integration test, which drains the excess Pods and then
+lowers the admitted count. `MCLifecycle.witness-shrink-admission.cfg`
+shows that the contract reaches the step.
 
 The split with `Scheduler`: `Scheduler` has the flavor assigner, the
 quota tree and the limits, and it takes any minimal target set.
@@ -559,9 +567,9 @@ both have the open finding S1.
 
 Not done yet:
 
-- Partial preemption (gate `PartialPreemption`, Alpha, off). It needs two
-  new contract steps: a Kueue eviction of one Pod, and a shrink of the
-  admission down to the running Pods.
+- Partial preemption with more than one opted-in Workload, the re-growth
+  through a scale-up slice, a floor of 0 (a second PodSet), and the Fair
+  Sharing plan (PR #18851). The model limits are in `docs/preemption.md`.
 - Fair Sharing preemption, the preemption limits, and a hierarchical
   Cohort.
 - The real target rules in `Scheduler` (model limit 2 of `Scheduler`):
