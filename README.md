@@ -251,9 +251,10 @@ copy.
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
-inductive checks use the default constants. With an extension on, the
-liveness check at quota 2 takes more than 10 minutes, so the liveness
-configurations of the extensions use quota 1 and count 1. All
+inductive checks use the default constants. With an extension on, a
+liveness configuration at quota 2 and count 2 takes 10 to 24 minutes
+(measured on 2026-12-24, all passed; see `docs/check-performance.md`), so
+the liveness configurations of the extensions use quota 1 and count 1. All
 configurations have the informer lag: the model cannot turn it off. Only
 the two `watch` configurations and one witness keep older objects in the
 informer (`WatchHistory = 1`); the others use `WatchHistory = 0`.

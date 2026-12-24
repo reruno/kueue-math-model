@@ -358,6 +358,26 @@ uses about 2 to 3 hours of the runner quota.
 
 ## Measured, not changed yet
 
+- **The liveness configurations of the extensions at quota 2 and count
+  2** (2026-12-24). Copies of the 4 configurations with `Quota = 2` and
+  `MaxCount = 2`, the other constants as before, `LIVE_HEAP=2800m`, 2 runs
+  at the same time in `TLC_MEM=7G`. All passed. The pool took 46 min
+  31 s.
+
+  | Configuration | States at quota 1 | At quota 2 | Time at quota 1 (cold `make check`) | At quota 2 | Temporal check at quota 2 |
+  |---|---|---|---|---|---|
+  | `MCControllers.deletion-liveness` | 240,793 | 1,882,224 | 2 min 48 s | 23 min 19 s | 1 min 14 s |
+  | `MCControllers.podsready-liveness` | 171,072 | 1,266,392 | 1 min 28 s | 23 min 37 s | 11 min 32 s |
+  | `MCControllers.cqdeletion-liveness` | 130,132 | 871,920 | 1 min 10 s | 10 min 23 s | 50 s |
+  | `MCControllers.terminating-liveness` | 82,034 | 1,068,140 | 48 s | 23 min 11 s | 11 min 35 s |
+
+  Each of 3 runs alone is longer than 20 minutes, so `make check` cannot
+  stay under 20 minutes with them. The configurations keep quota 1 and
+  count 1. Each run used about 3 GB of memory (all of its heap). A
+  `\* long:` copy at quota 2 for `make check-full` is possible, but it is
+  not done.
+
+
 - **The count of states of `MCElasticJob.small` changes between runs.**
   `CONSTRAINT ShortRun` uses `TLCGet("level")`. With more than one
   worker, the level of a state depends on the order of the workers, so
@@ -393,9 +413,9 @@ Do them in this order, and measure each one.
 2. **A smaller heap for the liveness runs.** After step 5, the liveness
    check uses less memory. Measure each liveness configuration with a
    smaller heap, and add a `\* heap:` line where it is sufficient.
-3. **Liveness of the extensions at quota 2.** The liveness check is now
-   short, so the liveness configurations of the extensions can maybe use
-   larger bounds. This checks more behaviors. Measure first.
+3. **Liveness of the extensions at quota 2.** Measured on 2026-12-24 (see
+   "Measured, not changed yet"): each run takes 10 to 24 minutes, so the
+   configurations keep quota 1.
 4. **More memory.** Close other programs before `make check-full`, or run
    it in CI (step 3).
 5. **Apalache for the inductive checks**, only if they stay slow. The
