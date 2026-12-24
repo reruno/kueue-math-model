@@ -72,7 +72,7 @@ TLC_POOL = flock $(TLC_LOCK) $(MEM_SCOPE) \
 	TLC_MEM=$(TLC_MEM) SIM_SECONDS=$(SIM_SECONDS) CACHE=$(CACHE) \
 	hack/tlc.sh pool
 
-.PHONY: check check-quick check-full findings tla tla-correct tla-broken tlc pool list-cfgs tools clean
+.PHONY: check check-quick check-full check-ci findings tla tla-correct tla-broken tlc pool list-cfgs tools clean
 
 # The checks. The lint runs first, because it takes a second. Each lint
 # problem fails. The modes of hack/tlc.sh:
@@ -131,6 +131,13 @@ tla-broken: $(TLA_JAR)
 MODE ?= check
 pool: $(TLA_JAR)
 	@$(TLC_POOL) $(MODE) $(TLC_CFGS)
+
+# Run the checks of MODE (check or full) in GitHub Actions, one job for
+# each configuration (hack/check-ci.sh). The script pushes HEAD and the
+# changes of the tracked files to a temporary branch ci/..., waits for the
+# run, and deletes the branch. It needs gh with access to the repository.
+check-ci:
+	@MODE=$(MODE) hack/check-ci.sh
 
 # Print the configurations of MODE as a JSON list (the CI matrix). The
 # check mode skips the long configurations, so CI starts no job for them.

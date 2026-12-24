@@ -272,6 +272,32 @@ the two inductive runs: `MCControllers.inductive-nochecks` took 11 min
 the existing configurations did not change. To get below 20 minutes, a
 stronger `BulkLemma` can make the inductive start states fewer again.
 
+## Checks in GitHub Actions: `make check-ci` (2026-12-24)
+
+`make check-ci` is the default check before each commit and each push
+(`AGENTS.md`, "Workflow for a Kueue PR"). It pushes HEAD and the changes of
+the tracked files to a temporary branch `ci/...`, starts `check.yml` with
+the mode `check`, waits, and deletes the branch (`hack/check-ci.sh`).
+
+| Check | Where | Time |
+|---|---|---|
+| `make check-ci` (104 jobs, 2026-12-24) | GitHub Actions, one standard runner (4 CPUs, 16 GB) for each configuration, at most 20 jobs at a time | 10 min |
+| `make check` (cold cache) | this machine, 24 CPUs, 15.7 GB, `TLC_MEM=7G` | 16 to 21 min |
+
+The local check is slower because memory, not the CPUs, limits it: a
+liveness run needs a heap of 2.8 GB, so only a few runs fit in 7 GB at the
+same time. CI gives each configuration its own machine, so the time is
+about the time of the longest configuration (`MCControllers.inductive-nochecks`,
+about 11 minutes on 4 CPUs).
+
+`make check` stays a local check, and it does not start CI. CI and the
+nightly jobs run the same checks inside GitHub, so a `make check` that
+pushed a branch would start CI from CI. Also, `make check` works without a
+network and without a GitHub login. Use it only if GitHub is not
+available. The standard runners are free for a public repository, so
+`make check-ci` costs nothing. If the repository becomes private, each run
+uses about 2 to 3 hours of the runner quota.
+
 ## Tested and rejected
 
 - **More threads for the liveness check.** The temporal check runs its
