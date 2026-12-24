@@ -256,15 +256,15 @@ Safe means all of these:
 - `make lint LINT_FLAGS=-strict` passes at the new pin: each `@code`
   field resolves.
 - `make findings` passes.
-- The check mode of TLC passes with the new pin: all configurations
-  except the long ones.
+- The full mode of TLC passes with the new pin: all configurations,
+  also the long ones, as `make check-ci MODE=full` before a bump by hand.
 
 The steps:
 
 1. The job `drift` writes the new pin with `hack/bump-pin.sh <sha>`, and
    runs the lint and the findings check. If all pass, it gives the change
    to the next jobs as a patch (the output `patch`).
-2. The jobs `configurations` and `tlc` run the check mode of TLC with the
+2. The jobs `configurations` and `tlc` run the full mode of TLC with the
    matrix of `.github/workflows/check.yml` (`make ci-matrix`): one job for
    each correct configuration, and the small configurations in groups.
    The two workflows run TLC with the same composite action
@@ -274,11 +274,11 @@ The steps:
    pushes the commit to `main` with `GITHUB_TOKEN`. Only this job has
    `permissions: contents: write`.
 
-Why the TLC checks run in a matrix, not in one job: the check mode on a
+Why the TLC checks run in a matrix, not in one job: the full mode on a
 runner with 4 CPUs is the sum of all runs, and the liveness runs take
 long. In one job, the sum can pass the limit of 6 hours for one job. In
 the matrix, the time is the time of the longest configuration, as in the
-check workflow. The matrix has about 36 jobs, and GitHub runs 20 jobs of
+check workflow. The matrix has about 66 jobs, and GitHub runs 20 jobs of
 the account at a time, so the run can wait for other runs. The bump changes only comments and links, so a TLC failure
 means that `main` fails also without the bump.
 
