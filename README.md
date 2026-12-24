@@ -226,7 +226,7 @@ copy.
 
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
-| `MCElasticJob.small.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, no AdmissionChecks, no patch failures, 1 change of `parallelism`; the runs of at most 20 states (`CONSTRAINT ShortRun`) | 259,790 | No error: the refinement `ContractSpec`, 11 invariants (also `CacheCoversJobs` and `ContractSliceChainSound`), 4 step properties of the contract. |
+| `MCElasticJob.small.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, no AdmissionChecks, no patch failures, 1 change of `parallelism`; the runs of at most 20 states (`CONSTRAINT ShortRun`, one TLC worker, so that the count is the same in each run) | 265,898 | No error: the refinement `ContractSpec`, 11 invariants (also `CacheCoversJobs` and `ContractSliceChainSound`), 4 step properties of the contract. |
 | `MCElasticJob.checks.cfg` | the same, with AdmissionChecks | 206,729 | No error. |
 | `MCElasticJob.cfg` (long) | the same as `MCElasticJob.small.cfg`, all runs | 2,483,231 | No error. `make check-quick` runs a simulation of it. |
 | `MCElasticJob.progress.cfg` | the same, no disruptions (`ElasticProgressSpec`) | 730 | No error: `ContractJobCompletionFreesQuota`, `ContractProgress` and no deadlock. |

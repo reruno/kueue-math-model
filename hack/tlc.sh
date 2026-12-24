@@ -26,6 +26,9 @@
 # LIVE_HEAP if TLC checks liveness properties (the liveness check needs
 # the most memory), else JOB_HEAP. The pool starts a run only if the heaps
 # of all runs, plus JVM_EXTRA for each run, fit in TLC_MEM.
+#
+# The TLC threads of a run: a "\* workers: <n>" line in the
+# configuration, else JOB_WORKERS.
 
 set -u
 
@@ -72,6 +75,13 @@ heap_for() {
 		echo "$LIVE_HEAP"; return
 	fi
 	echo "$JOB_HEAP"
+}
+
+# The TLC threads of a configuration.
+workers_for() {
+	local w
+	w=$(sed -n 's/^\\\* workers: *\([0-9]*\).*/\1/p' "$1")
+	echo "${w:-$JOB_WORKERS}"
 }
 
 fmt_time() { printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); }
@@ -183,7 +193,7 @@ run_one() {
 	fi
 
 	local jvm=(java "-Xmx$heap" -XX:+UseParallelGC "-DTLA-Library=$TLA_LIBRARY")
-	local tlc=(tlc2.TLC -workers "$JOB_WORKERS" -lncheck final -cleanup -metadir "$work/states")
+	local tlc=(tlc2.TLC -workers "$(workers_for "$cfg")" -lncheck final -cleanup -metadir "$work/states")
 	# A system property must come before the class name.
 	local props=() args=()
 	for a in "${extra[@]}"; do

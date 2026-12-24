@@ -13,11 +13,21 @@ EXTENDS ElasticJob, MCControllers, TLC
 \* strings, because a .cfg file has no tuples.
 TwoSlots == <<"s1", "s2">>
 
-\* State constraint of MCElasticJob.small.cfg: only the runs of at most
-\* ShortRunDepth states (TLCGet("level"); an initial state has level 1).
-\* TLC checks each of these runs, but no longer run. MCElasticJob.cfg
-\* (long) checks all runs with the same bounds. The traces of the finding
-\* and witness configurations of ElasticJob have at most 20 states.
+\* State constraint of MCElasticJob.small.cfg and MCElasticJob.checks.cfg:
+\* only the runs of at most ShortRunDepth states (TLCGet("level"); an
+\* initial state has level 1). TLC checks each of these runs, but no
+\* longer run. MCElasticJob.cfg (long) checks all runs with the same
+\* bounds. The traces of the finding and witness configurations of
+\* ElasticJob have at most 20 states.
+\* The level of a state is the length of the run in which TLC found it
+\* first. With more than one TLC worker, a worker can find a state first
+\* in a longer run, so the count of states changed between runs. With one
+\* worker, TLC searches level by level, and the level is the length of the
+\* shortest run: the result is the same each time. So the configurations
+\* that use ShortRun have the line "\* workers: 1" (hack/tlc.sh).
+\* A variable that counts the steps also gives the same result each time,
+\* but each state then has one copy for each length of a run to it, and
+\* each configuration of ElasticJob must give the variable a value.
 ShortRunDepth == 20
 ShortRun == TLCGet("level") <= ShortRunDepth
 

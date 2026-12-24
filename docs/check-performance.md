@@ -1,6 +1,6 @@
 # Check performance: where the time goes and how to make it shorter
 
-Status: steps 1 to 8 are done (2026-12-23 and 2026-12-24). The other
+Status: steps 1 to 9 are done (2026-12-23 and 2026-12-24). The other
 steps are proposals.
 
 The time of the TLC runs limits the work on the model. This file records
@@ -302,6 +302,36 @@ skipped (long), in 19 min 52 s. Before (2026-12-23, 102 configurations):
 `MCControllers.inductive` (5 min 0 s) and `MCControllers.deletion`
 (4 min 7 s).
 
+### Step 9: the same count of states in each run of `MCElasticJob.small`
+
+`CONSTRAINT ShortRun` uses `TLCGet("level")`: the length of the run in
+which TLC found the state first. With more than one worker, a worker can
+find a state first in a longer run, so two runs of the same model gave
+259,790 and 259,123 distinct states. The result (no error) did not
+change.
+
+The change: a `\* workers: <n>` line in a configuration sets the TLC
+threads of the run (`hack/tlc.sh`, else `JOB_WORKERS`).
+`MCElasticJob.small.cfg` and `MCElasticJob.checks.cfg` have
+`\* workers: 1`. With one worker, TLC searches level by level, and the
+level is the length of the shortest run to the state.
+
+| `MCElasticJob.small` (cold, 2026-12-24) | Distinct states | Time |
+|---|---|---|
+| 6 workers, in the pool of the cold `make check` | 265,898 (can change) | 1 min 31 s |
+| 1 worker, alone, two runs | 265,898 and 265,898 | 5 min 20 s and 5 min 25 s |
+
+The run is 3.5 times longer, but it uses one thread, and it ends before
+the inductive runs (`MCControllers.inductive-nochecks` takes about
+9 minutes in the pool).
+
+Rejected: a variable that counts the steps (`depth' = depth + 1`, and
+`CONSTRAINT depth <= 20`). It also gives the same count each time, but
+TLC keeps one copy of a state for each length of a run to it, so the
+count of states grows. Also, `MCElasticJob.tla` would declare the
+variable, so each configuration of `ElasticJob` would need a start value
+and a step for it, not only the two short configurations.
+
 ## Checks in GitHub Actions: `make check-ci` (2026-12-24)
 
 `make check-ci` is the default check before each commit and each push
@@ -378,11 +408,6 @@ uses about 2 to 3 hours of the runner quota.
   not done.
 
 
-- **The count of states of `MCElasticJob.small` changes between runs.**
-  `CONSTRAINT ShortRun` uses `TLCGet("level")`. With more than one
-  worker, the level of a state depends on the order of the workers, so
-  two runs of the same model gave 259,790 and 259,123 distinct states.
-  The result (no error) did not change.
 - **The pool starts the liveness runs last.** If the first pending run
   (a liveness run with a heap of 2,800 MB) does not fit in `TLC_MEM`, the
   pool starts the next run that fits. Small runs fill the memory again,
