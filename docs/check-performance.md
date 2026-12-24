@@ -206,6 +206,7 @@ a `LET`. `Selects` checks the cheap conditions first.
 |---|---|---|---|
 | `MCElasticJob.small` (alone) | 1 min 45 s | 59 s | 259,790, the same |
 | `MCElasticJob.finding-late-finish-replaced` (in the pool) | 7 min 43 s | 1 min 35 s | the same |
+| `MCElasticJob.cfg` (long, alone) | about 15 min (at commit `ac86981`, before the fixes of 2026-12-23) | 6 min 54 s | 2,483,231 (2,474,009 at `ac86981`, an older model) |
 
 ## Results
 

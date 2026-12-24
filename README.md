@@ -145,9 +145,9 @@ Results at the current commit (2026-12-24), on a machine with 24 threads
 and the default variables. `make check-full` runs 98 configurations. A
 correct configuration with a `\* long:` line is a long configuration, and
 `make check` skips it. There are 3 long configurations:
-`MCControllers.three.cfg` (about 33 minutes), `MCElasticJob.cfg` (about
-15 minutes before the fixes of 2026-12-23) and `MCElasticJob.errors.cfg`
-(no full run yet). `MCElasticJob.small.cfg` checks the same bounds in the
+`MCControllers.three.cfg` (about 33 minutes), `MCElasticJob.cfg` (6 min
+54 s alone on 2026-12-24) and `MCElasticJob.errors.cfg` (no full run
+yet). `MCElasticJob.small.cfg` checks the same bounds in the
 runs of at most 20 states. From an empty cache, `make check` ran 95
 configurations in 16 min 40 s. No other run took more than 4.5 minutes.
 The safety configurations of `Controllers` use `SYMMETRY`, and each
@@ -203,7 +203,7 @@ copy.
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
 | `MCElasticJob.small.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, no AdmissionChecks, no patch failures, 1 change of `parallelism`; the runs of at most 20 states (`CONSTRAINT ShortRun`) | 259,790 | No error: the refinement `ContractSpec`, 11 invariants (also `CacheCoversJobs` and `ContractSliceChainSound`), 4 step properties of the contract. |
-| `MCElasticJob.cfg` (long) | the same, all runs | 2,474,009 at commit `ac86981` | No error at `ac86981`. Not run in full after the fixes of 2026-12-23. `make check-quick` runs a simulation of it. |
+| `MCElasticJob.cfg` (long) | the same, all runs | 2,483,231 | No error. `make check-quick` runs a simulation of it. |
 | `MCElasticJob.progress.cfg` | the same, no disruptions (`ElasticProgressSpec`) | 730 | No error: `ContractJobCompletionFreesQuota`, `ContractProgress` and no deadlock. |
 | `MCElasticJob.errors.cfg` (long) | the same as `MCElasticJob.cfg`, with patch failures and 2 changes of `parallelism` | more than 4.7 million | Not finished. `make check-quick` runs a simulation of it. |
 | 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
