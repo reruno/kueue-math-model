@@ -1110,6 +1110,19 @@ Init ==
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
 
+\* The writes of Pop (below), with the Pod count n in the assignment of w.
+\* Pop uses the count of the copy. ElasticJob also pops a slot with a
+\* smaller count (the partial scale-up).
+\* @code: pkg/scheduler.Scheduler.schedule
+\* @code: pkg/cache/queue.Manager.heads
+PopAs(w, n) ==
+    /\ queue'     = [queue     EXCEPT ![w] = "nom"]
+    /\ older'     = [older     EXCEPT ![w] = IF inflight[w] THEN @ \cup {copyDT[w]} ELSE @]
+    /\ inflight'  = [inflight  EXCEPT ![w] = FALSE]
+    /\ copyDT'    = [copyDT    EXCEPT ![w] = seen[w].dt]
+    /\ copyCount' = [copyCount EXCEPT ![w] = n]
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, preemptExpected, seen, stale, hist, cqVars>>
+
 \* The scheduler pops w, takes the snapshot, and w fits in the snapshot of
 \* an active ClusterQueue. The scheduler keeps the queue copy of w (seen,
 \* see QueueAfterEvent). Assume comes in a later step of the same cycle.
@@ -1119,15 +1132,7 @@ Init ==
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/cache/queue.Manager.heads
 \* Note: the guard HeadOfActiveCQ has the other functions.
-Pop(w) ==
-    /\ NewHead(w)
-    /\ FitsSnapshot(w)
-    /\ queue'     = [queue     EXCEPT ![w] = "nom"]
-    /\ older'     = [older     EXCEPT ![w] = IF inflight[w] THEN @ \cup {copyDT[w]} ELSE @]
-    /\ inflight'  = [inflight  EXCEPT ![w] = FALSE]
-    /\ copyDT'    = [copyDT    EXCEPT ![w] = seen[w].dt]
-    /\ copyCount' = [copyCount EXCEPT ![w] = seen[w].count]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, preemptExpected, seen, stale, hist, cqVars>>
+Pop(w) == NewHead(w) /\ FitsSnapshot(w) /\ PopAs(w, seen[w].count)
 
 \* The scheduler assumes the popped w in the cache, if the cache accepts it
 \* (CQAcceptsAssume). It starts the admission patch in a goroutine. The
