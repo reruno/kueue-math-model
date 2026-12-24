@@ -1,7 +1,11 @@
 # Checks for the Kueue math model. Run `make check` before each commit.
 
-# Pinned TLA+ tools. Change the version and the SHA-256 together.
+# Pinned TLA+ tools. Change the version, the URL and the SHA-256 together.
+# The tlaplus/tlaplus release v1.8.0 is a pre-release that gets new uploads,
+# so the Makefile downloads a copy from a release of this repository:
+# TLC2 Version 2026.12.16.022133 (rev: 7c00e6c).
 TLA_VERSION := v1.8.0
+TLA_URL     := https://github.com/reruno/kueue-math-model/releases/download/tools-tla2tools-2026.12.16/tla2tools-v1.8.0.jar
 TLA_SHA256  := b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
 TLA_JAR     := $(CURDIR)/tools/tla2tools-$(TLA_VERSION).jar
 
@@ -147,7 +151,7 @@ tools: $(TLA_JAR)
 
 $(TLA_JAR):
 	mkdir -p $(dir $@)
-	curl -sSfL -o $@.tmp https://github.com/tlaplus/tlaplus/releases/download/$(TLA_VERSION)/tla2tools.jar
+	curl -sSfL -o $@.tmp $(TLA_URL)
 	echo "$(TLA_SHA256)  $@.tmp" | sha256sum -c -
 	mv $@.tmp $@
 
