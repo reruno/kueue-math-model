@@ -364,7 +364,7 @@ func funcHash(src []byte, recv, name string) string {
 	for _, d := range f.Decls {
 		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == name {
 			if r, _ := recvName(fd); r == recv {
-				return hashFunc(fset, fd)
+				return hashFunc(fset, fd, importNames(f))
 			}
 		}
 	}

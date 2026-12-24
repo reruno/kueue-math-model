@@ -1,15 +1,26 @@
-# The drift of the model against Kueue (docs/drift-detection.md).
+# The drift of the model against Kueue, and the automatic bump of the pin
+# (docs/drift-detection.md).
 #
 # - Each night: compare Kueue main with the pinned ref (README.md). The
 #   report lists the model steps whose Kueue code changed after the pin.
+#   If the report has no HIGH and no ERROR item, and no default of a
+#   feature gate changed (hack/gate-changes.sh), the workflow bumps the
+#   pin to Kueue main: it writes the new pin (hack/bump-pin.sh), runs the
+#   lint, the findings check and the check mode of TLC, and pushes the
+#   commit "Pin Kueue <short sha>" to main.
 # - On a manual run with a PR number: compare that kubernetes-sigs/kueue PR
-#   with its merge base on main.
+#   with its merge base on main. No bump.
+# - On a manual run with "dry-run": do all steps of the bump, but do not
+#   push. A manual run from a branch other than main also does not push.
 #
 # The report goes to the job summary and to an artifact. A HIGH item gives
-# a warning, not a failure: the drift stays until the next bump of the pin,
-# so a failure would repeat each night and hide new failures. The job fails
-# only if the tool cannot make the report. The workflow writes nothing to
-# kubernetes-sigs/kueue.
+# a warning and no bump, not a failure: the drift stays until a person
+# bumps the pin, so a failure would repeat each night and hide new
+# failures. A new default of a feature gate, or a failed lint or findings
+# check, also gives a warning and no bump. A failed TLC configuration fails its job, as in the check
+# workflow. The job fails also if the tool cannot make the report, or if
+# the push fails for a reason other than a new commit on main. The
+# workflow writes nothing to kubernetes-sigs/kueue.
 name: drift
 
 on:
@@ -21,9 +32,19 @@ on:
         description: "A kubernetes-sigs/kueue PR number. Empty: main against the pinned ref."
         required: false
         default: ""
+      dry-run:
+        description: "Do the checks of the pin bump, but do not push."
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
+
+# Two runs must not bump the pin at the same time.
+concurrency:
+  group: drift
+  cancel-in-progress: false
 
 jobs:
   drift:
@@ -32,6 +53,10 @@ jobs:
     env:
       # Kueue can need a newer Go than the drift tool.
       GOTOOLCHAIN: auto
+    outputs:
+      bump: ${{ steps.bump.outputs.bump }}
+      sha: ${{ steps.bump.outputs.sha }}
+      patch: ${{ steps.bump.outputs.patch }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -69,9 +94,144 @@ jobs:
               exit "$rc"
             fi
           fi
+      # If the report has no HIGH and no ERROR item, write the new pin and
+      # run the checks that read it: the lint resolves each @code field at
+      # the new pin. The next jobs apply the same change (the output
+      # "patch") and run TLC.
+      - name: Prepare the pin bump
+        id: bump
+        if: inputs.pr == ''
+        env:
+          KUEUE: ${{ runner.temp }}/kueue
+        run: |
+          say() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          no_bump() { say "No bump: $*"; echo "::warning::No pin bump: $*"; exit 0; }
+          say "## Pin bump"
+          pin=$(sed -n 's|.*kubernetes-sigs/kueue/tree/\([0-9a-f]\{40\}\).*|\1|p' README.md | head -1)
+          main=$(git -C "$KUEUE" rev-parse main)
+          if [ "$pin" = "$main" ]; then
+            say "The pin already is Kueue main (\`$main\`). Nothing to do."
+            exit 0
+          fi
+          if grep -qE '^\| (HIGH|ERROR) \| [1-9]' drift-report.md; then
+            no_bump "the drift report has a HIGH or an ERROR item. Triage the report, and bump the pin by hand."
+          fi
+          # The drift tool does not see a new default of a feature gate.
+          if ! gates=$(hack/gate-changes.sh "$pin" "$main"); then
+            no_bump "a default of a feature gate changed ($(echo "$gates" | paste -sd ';' | sed 's/;/; /g')). Examine the gates (README.md, \"Feature gates\"), and bump the pin by hand."
+          fi
+          hack/bump-pin.sh "$main" || no_bump "hack/bump-pin.sh failed. See the log."
+          make lint LINT_FLAGS=-strict KUEUE="$KUEUE" DRIFT_DIR="$RUNNER_TEMP/drift" DRIFT_SCOPE= \
+            || no_bump "make lint failed at the new pin. See the log."
+          make findings || no_bump "make findings failed. See the log."
+          say "Candidate: \`$pin\` to \`$main\`. The lint and the findings check passed."
+          {
+            echo "bump=true"
+            echo "sha=$main"
+            echo "patch=$(git diff | base64 -w0)"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: drift-report
           path: drift-report.md
           if-no-files-found: ignore
+
+  configurations:
+    needs: drift
+    if: needs.drift.outputs.bump == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      cfgs: ${{ steps.list.outputs.cfgs }}
+    steps:
+      - uses: actions/checkout@v7
+      # The matrix of the check workflow: one job for each correct
+      # configuration, the small configurations in groups.
+      - id: list
+        run: echo "cfgs=$(make -s ci-matrix MODE=check)" >> "$GITHUB_OUTPUT"
+
+  # The check mode of TLC on the model with the new pin, with the matrix of
+  # the check workflow. A push with GITHUB_TOKEN starts
+  # no other workflow, so this job is the check of the bump commit. The
+  # bump changes only comments and links, so a failure here means that
+  # main fails also without the bump.
+  tlc:
+    name: tlc (${{ matrix.entry.name }})
+    needs: [drift, configurations]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Write the new pin
+        env:
+          PATCH: ${{ needs.drift.outputs.patch }}
+        run: base64 -d <<<"$PATCH" | git apply
+      - uses: ./.github/actions/tlc
+        with:
+          mode: check
+          cfgs: ${{ matrix.entry.cfgs }}
+          jobs: ${{ matrix.entry.jobs }}
+      - name: Upload the TLC log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tlc-log-${{ strategy.job-index }}
+          path: states/logs/
+
+  # Commit the new pin and push it to main. The checkout is the commit of
+  # main that all the jobs checked (github.sha). If main moved after that,
+  # the push fails as not a fast-forward, and the next night tries again.
+  bump:
+    needs: [drift, tlc]
+    if: always() && needs.drift.outputs.bump == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Commit and push the new pin
+        env:
+          TLC: ${{ needs.tlc.result }}
+          SHA: ${{ needs.drift.outputs.sha }}
+          PATCH: ${{ needs.drift.outputs.patch }}
+          DRY_RUN: ${{ inputs.dry-run || github.ref != 'refs/heads/main' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          say() { echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          say "## Pin bump"
+          if [ "$TLC" != success ]; then
+            say "No bump: the TLC checks did not pass ($TLC)."
+            echo "::warning::No pin bump: the TLC checks did not pass ($TLC)."
+            exit 0
+          fi
+          old=$(sed -n 's|.*kubernetes-sigs/kueue/tree/\([0-9a-f]\{40\}\).*|\1|p' README.md | head -1)
+          base64 -d <<<"$PATCH" | git apply
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -a -m "Pin Kueue ${SHA:0:8}" -m "The nightly drift job found no HIGH and no ERROR item from
+          ${old:0:8} to ${SHA:0:8}, and no new default of a feature gate. The
+          lint, the findings check and the check mode of TLC passed with the
+          new pin.
+
+          Run: $RUN_URL"
+          git show --stat HEAD
+          if [ "$DRY_RUN" = true ]; then
+            say "Dry run: the commit \"Pin Kueue ${SHA:0:8}\" is ready, but the job did not push it."
+            exit 0
+          fi
+          if git push origin HEAD:main; then
+            say "Pushed \"Pin Kueue ${SHA:0:8}\" to main."
+            exit 0
+          fi
+          git fetch -q origin main
+          if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
+            say "No bump: main moved during the run. The next run tries again."
+            echo "::warning::No pin bump: main moved during the run."
+            exit 0
+          fi
+          echo "::error::The push to main failed. See the log."
+          exit 1

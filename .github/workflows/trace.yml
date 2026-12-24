@@ -1,0 +1,151 @@
+# Layer 3 of docs/conformance.md: the trace check of Lifecycle against
+# Kueue main, each night.
+#
+# The job gets Kueue main, applies hack/conformance/kueue-audit.patch (the
+# audit log of envtest), runs the integration tests of the batch/v1 Job
+# package with the audit log on, converts the log to traces, and checks
+# each trace with TLC (make trace-tree, trace-run and trace-check). The
+# results go to the job summary. The traces and the TLC output of each
+# mismatch go to the artifact "trace-mismatches".
+#
+# The job fails if the patch does not apply, if the tests give no audit
+# log, or if a trace has a new mismatch. A mismatch that
+# hack/conformance/known-mismatches.txt lists (a write of a test, not of
+# Kueue) does not fail the job. A failed test gives a warning: the job
+# checks the traces of the other tests. The workflow writes nothing to
+# kubernetes-sigs/kueue and to this repository.
+name: trace
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The kubernetes-sigs/kueue branch or commit to test. Empty: main."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Kueue can need a newer Go than the tools of this repository.
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v7
+      # KUEUE is the Kueue repository, DRIFT_DIR holds the Kueue tree
+      # (Makefile).
+      - run: |
+          echo "KUEUE=$RUNNER_TEMP/kueue" >> "$GITHUB_ENV"
+          echo "DRIFT_DIR=$RUNNER_TEMP/drift" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: hack/tools/go.mod
+          cache-dependency-path: hack/tools/go.sum
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/cache@v6
+        with:
+          path: tools
+          key: tla2tools-${{ hashFiles('Makefile') }}
+      - name: Get Kueue
+        id: kueue
+        env:
+          REF: ${{ inputs.ref || 'main' }}
+        run: |
+          git init -q "$KUEUE"
+          git -C "$KUEUE" fetch -q --depth=1 https://github.com/kubernetes-sigs/kueue.git "$REF"
+          sha=$(git -C "$KUEUE" rev-parse FETCH_HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Kueue: \`$REF\` at https://github.com/kubernetes-sigs/kueue/commit/$sha" >> "$GITHUB_STEP_SUMMARY"
+      # The tree is a copy of Kueue with the patch and the CRDs.
+      - name: Make the Kueue tree
+        env:
+          SHA: ${{ steps.kueue.outputs.sha }}
+        run: |
+          if ! make trace-tree TRACE_REF="$SHA"; then
+            echo "::error::make trace-tree failed. If hack/conformance/kueue-audit.patch does not apply to Kueue $SHA, update the patch (docs/conformance.md)."
+            exit 1
+          fi
+      # The envtest binaries of the Kubernetes version that Kueue uses
+      # (ENVTEST_K8S_VERSION in the Makefile of Kueue).
+      - name: Get envtest
+        id: envtest
+        env:
+          SHA: ${{ steps.kueue.outputs.sha }}
+        run: |
+          tree="$DRIFT_DIR/trace-trees/$SHA"
+          make -C "$tree" envtest
+          # shellcheck disable=SC2016 # make expands $(KUBEBUILDER_ASSETS).
+          assets=$(make -C "$tree" -s --no-print-directory --eval 'print-assets: ; @echo $(KUBEBUILDER_ASSETS)' print-assets)
+          test -d "$assets"
+          echo "assets=$assets" >> "$GITHUB_OUTPUT"
+      # All tests of the package without the label "slow" (about 7 minutes
+      # on a laptop). TLC_LOCK is a file of the runner: no other job waits.
+      - name: Run the tests with the audit log
+        id: tests
+        env:
+          SHA: ${{ steps.kueue.outputs.sha }}
+          ASSETS: ${{ steps.envtest.outputs.assets }}
+        run: |
+          make trace-run TRACE_REF="$SHA" KUBEBUILDER_ASSETS="$ASSETS" \
+            TRACE_FOCUS= 'TRACE_LABELS=!slow' 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::Some integration tests failed. The job checks the traces of all tests. See the log."
+            {
+              echo "### Failed tests"
+              echo '```'
+              grep -E '^\s*\[FAIL\]' "$RUNNER_TEMP/tests.log" | sort -u | head -50
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Check the traces
+        run: |
+          rc=0
+          make trace-check || rc=$?
+          if [ -s states/trace/traces/results.md ]; then
+            cat states/trace/traces/results.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -s states/trace/traces/skipped.txt ]; then
+            {
+              echo
+              echo "<details><summary>Traces out of the scope of Lifecycle</summary>"
+              echo
+              sed '/^$/d; s/^/- /' states/trace/traces/skipped.txt
+              echo
+              echo "</details>"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::The trace check failed: a trace has a new mismatch, or the check did not run. See the job summary."
+          fi
+          exit "$rc"
+      # The trace file and the TLC output of each mismatch, known or new.
+      - name: Collect the mismatches
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/mismatches"
+          if [ -s states/trace/traces/results.md ]; then
+            cp states/trace/traces/results.md "$RUNNER_TEMP/mismatches/"
+            for f in states/trace/traces/tlc/*/tlc.out; do
+              [ -e "$f" ] || continue
+              grep -q 'No error has been found' "$f" && continue
+              name=$(basename "$(dirname "$f")")
+              cp "$f" "$RUNNER_TEMP/mismatches/$name.tlc.out"
+              cp "states/trace/traces/$name.ndjson" "$RUNNER_TEMP/mismatches/"
+            done
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: trace-mismatches
+          path: ${{ runner.temp }}/mismatches/
+          if-no-files-found: ignore

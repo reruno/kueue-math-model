@@ -16,8 +16,10 @@
 (* Scope: one ClusterQueue, one ResourceFlavor, one resource, no Cohort.   *)
 (* One Pod uses one unit of quota. Each Workload has one PodSet and its    *)
 (* own Job (a batch/v1 Job), except the Workload slots of the one elastic  *)
-(* Job (ElasticSlices): they share one Job. Out of scope: Job deletion,    *)
-(* Pod failures,                                                           *)
+(* Job (ElasticSlices): they share one Job. With partial admission         *)
+(* (MinCount), a reservation can have an admission from MinCount to the    *)
+(* count, and the Job runs with parallelism set to the admission. Out of   *)
+(* scope: Job deletion, Pod failures,                                      *)
 (* preemption policy (an eviction can happen at any time),                 *)
 (* requeue backoff (a delay, so the interleavings cover it), terminating   *)
 (* Pods (Kueue releases the quota when status.active is 0, and the Job     *)
@@ -235,10 +237,21 @@ Fits(w, n) ==
     LET jc == JobCharge(JobOf(w))
     IN  Usage - jc + Max(jc, Min(n, count[w])) <= Quota
 
+\* The smallest Pod count that the scheduler can admit for w, a Workload
+\* that is not a slot: spec.podSets[0].minCount with the gate
+\* PartialAdmission (Beta, on by default). Without a minCount, it is the
+\* count, and the scheduler admits only the full count. A configuration
+\* with partial admission replaces this operator: MCLifecycle.partial.cfg,
+\* and the configurations of the Scheduler spec
+\* (MinCount <- [Lifecycle] ...).
+MinCount(w) == count[w]
+
 \* The Pod counts that the scheduler can reserve for w. For a slot of the
 \* elastic Job, any count: the scheduler reserves the count of its copy,
-\* and the job reconciler can change the count after the copy.
-ReserveCounts(w) == IF IsSlice(w) THEN 1..MaxCount ELSE {count[w]}
+\* and the job reconciler can change the count after the copy. For another
+\* Workload, the count or, with partial admission, a smaller count down to
+\* MinCount(w).
+ReserveCounts(w) == IF IsSlice(w) THEN 1..MaxCount ELSE MinCount(w)..count[w]
 
 \* The granted Pod count of the elastic Job j: the admitted count, capped
 \* at the current count, of the latest slot that is Admitted, not
@@ -466,11 +479,16 @@ TriesToStart(w) ==
     /\ CanStart(w)
     /\ IsSlice(w) => SliceMayStart(w)
 
-\* The job reconciler unsuspends the Job of an admitted Workload.
+\* The job reconciler unsuspends the Job of an admitted Workload. For a
+\* Job that is not elastic, it also sets spec.parallelism to the admitted
+\* count. The count differs only after a partial admission (Job.
+\* RunWithPodSetsInfo, if the Job requests partial admission).
 StartJob(w) ==
     /\ TriesToStart(w)
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = FALSE]
-    /\ UNCHANGED <<wlVars, running, jobDone, parallelism>>
+    /\ parallelism' = [parallelism EXCEPT ![JobOf(w)] =
+                          IF IsSlice(w) THEN @ ELSE admission[w]]
+    /\ UNCHANGED <<wlVars, running, jobDone>>
 
 \* The Job cannot start because of a permanent error: a conflict in
 \* podset.Merge, or the API server rejects the Job as Invalid. The job
@@ -500,12 +518,17 @@ FailToStart(w) ==
 \*   - After write 1, the Job controller creates no Pod and can delete
 \*     Pods. Fewer running Pods do not enable a Kueue step: the release
 \*     still waits for write 3.
-\*   - Writes 2 and 3 change only fields that the model does not track.
+\*   - Write 3 also restores spec.parallelism of a Job that is not
+\*     elastic to the count (Job.RestorePodSetsInfo). It differs only
+\*     after a partial admission. Write 2 changes only a field that the
+\*     model does not track.
 StopJob(w) ==
     /\ ~suspended[JobOf(w)] /\ JobNotDone(w) /\ ~finished[w]
     /\ evicted[w] \/ (~IsSlice(w) /\ ~admitted[w]) \/ deleting[w]
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = TRUE]
-    /\ UNCHANGED <<wlVars, running, jobDone, parallelism>>
+    /\ parallelism' = [parallelism EXCEPT ![JobOf(w)] =
+                          IF IsSlice(w) THEN @ ELSE count[w]]
+    /\ UNCHANGED <<wlVars, running, jobDone>>
 
 \* The job reconciler releases the quota of an evicted Workload after the
 \* Job stops. The Workload goes back to the queue. Evicted stays True until
@@ -717,7 +740,7 @@ SlotVarsTypeOK ==
     \* enumerate the other values.
     /\ \A w \in NonSlices :
            /\ count[w] # 0
-           /\ parallelism[w] = count[w]
+           /\ parallelism[w] \in MinCount(w)..count[w]
            /\ created[w]
            /\ replFor[w] = NoSlice
 
@@ -814,10 +837,15 @@ SliceChainSound ==
 \* (MCLifecycle: NoLemma). Each one is true in every reachable state, and
 \* IndInv is not inductive without it.
 
-\* Without it, a reserved Workload with an admission below its count can
-\* start more Pods than admitted
+\* The admitted count of a Workload that is not a slot is between
+\* MinCount and the count, and its running Job has spec.parallelism equal
+\* to the admitted count. Without it, a running Job with spec.parallelism
+\* above the admitted count can start more Pods than admitted
 \* (MCLifecycle.broken-inductive-lemma.cfg).
-AdmissionLemma(w) == ~IsSlice(w) /\ reserved[w] => admission[w] = count[w]
+AdmissionLemma(w) ==
+    ~IsSlice(w) =>
+        /\ reserved[w] => admission[w] \in MinCount(w)..count[w]
+        /\ ~suspended[w] /\ ~jobDone[w] => parallelism[w] = admission[w]
 
 \* Without it, MarkFinished can finish a Workload whose done Job still has
 \* running Pods (MCLifecycle.broken-inductive-jobdone-lemma.cfg). j is a
