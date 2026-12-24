@@ -24,6 +24,12 @@ NoElasticSlices == <<>>
 \* needs no new constant.
 TwoSlots == <<"s1", "s2">>
 
+\* Partial admission: each Workload has minCount 1, so the scheduler can
+\* admit any count from 1 to the count of the Workload.
+\* MCLifecycle.partial.cfg and MCLifecycle.inductive-partial.cfg replace
+\* MinCount with it.
+PartialMinCount(w) == 1
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -150,6 +156,12 @@ NoScaleUp ==
 \* Jobs exceed the nominal quota while the extra Pods still run (KEP-77,
 \* Story 1; see Lifecycle!CapacitySafety).
 NoScaleDownOvercommit == RunningPods <= Quota
+
+\* The Job of a Workload with a partial admission runs: its admitted count
+\* is below its count.
+NoPartialRun ==
+    ~\E w \in NonSlices :
+        ~suspended[w] /\ running[w] > 0 /\ admission[w] < count[w]
 
 \* Kueue finished a slot of the elastic Job while the Job runs Pods.
 NoRetireWhileRunning ==

@@ -1,7 +1,8 @@
 #!/bin/sh
-# Check which open findings each configuration of Controllers, ElasticJob
-# and TAS keeps on (the headers of tla-plus/Controllers/Controllers.tla,
-# tla-plus/ElasticJob/ElasticJob.tla and tla-plus/TAS/TAS.tla list the
+# Check which open findings each configuration of Controllers, ElasticJob,
+# Scheduler and TAS keep on (the headers of
+# tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla,
+# tla-plus/Scheduler/Scheduler.tla and tla-plus/TAS/TAS.tla list the
 # findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
@@ -12,7 +13,7 @@
 set -e
 cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg TAS/MCTAS*.cfg; do
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler/MCScheduler*.cfg TAS/MCTAS*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -20,6 +21,13 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg TAS/MCTAS
     /^[A-Z]/ { inv = 0 }
     inv && $1 == "PodCapacitySafety" { podcap = 1 }
     END {
+      # The findings of Scheduler (S1). The other findings are not in its
+      # configurations.
+      if (FILENAME ~ /MCScheduler/) {
+        if (ov["FitsRemoves"] != "FitsRemovesIfPreempting") f = f " S1"
+        print f
+        exit
+      }
       # The findings of TAS (T1 to T3). TAS does not extend Controllers, so
       # the findings of Controllers do not apply.
       if (FILENAME ~ /MCTAS/) {

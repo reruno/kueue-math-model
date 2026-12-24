@@ -156,12 +156,20 @@ not decide what Kueue must do.
    the Go functions of the PR.
 2. If the PR changes observable behavior or a rule, update the spec, its
    comments and the `.cfg` files. A pure refactor needs no model change.
-3. Run `make check-quick` for a fast result. While you work on one
-   subsystem, add `SPEC=<Subsystem>`. Run `make check` before each commit
-   and each push. The cache of results skips the configurations whose
-   inputs did not change (`docs/check-performance.md`). `make check-full`
-   also runs the long configurations. It runs each night in CI. Run it
-   also before you bump the pinned Kueue ref.
+3. Check the change:
+   1. While you work, run `make check-quick SPEC=<Subsystem>` on this
+      machine. The cache of results skips the configurations whose inputs
+      did not change (`docs/check-performance.md`).
+   2. Before each commit and each push, run `make check-ci`. This is the
+      default check. It runs the checks of `make check` in GitHub Actions,
+      in about 10 minutes. It pushes a temporary branch `ci/...` and
+      deletes it after the run. Add each new file to Git first: the check
+      does not include untracked files.
+   3. Run `make check` (the same checks on this machine) only if GitHub is
+      not available.
+   4. Before you bump the pinned Kueue ref, run `make check-ci MODE=full`.
+      This mode also runs the long configurations. CI also runs it each
+      night.
 4. If TLC finds a violation, write a finding (see "Reports: errata and
    findings"). Classify it: model mistake, open requirement, or behavior of
    the code.
@@ -231,15 +239,19 @@ events.
 | Task | Command |
 |---|---|
 | Run the quick checks for a review (no liveness properties, simulation of the long configurations) | `make check-quick` |
-| Run the checks before each commit and push (skips the long configurations) | `make check` |
-| Run all checks (each night in CI, and before a bump of the pinned Kueue ref) | `make check-full` |
+| Run the checks before each commit and push, in GitHub Actions (the default; pushes a temporary branch `ci/...`; skips the long configurations) | `make check-ci` |
+| Run all checks in GitHub Actions (before a bump of the pinned Kueue ref; CI also runs it each night) | `make check-ci MODE=full` |
+| Run the checks of `make check-ci` on this machine (only if GitHub is not available) | `make check` |
+| Run all checks on this machine | `make check-full` |
 | Run all TLA+ checks | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
-| Check the open findings that each `Controllers` and `ElasticJob` configuration keeps on | `make findings` |
+| Check the open findings that each `Controllers`, `ElasticJob` and `Scheduler` configuration keeps on | `make findings` |
 | List the steps whose Kueue code changed after the pinned ref | `make drift` (`HEAD=<ref>`, default `upstream/main`) |
 | List the steps that a Kueue PR changes (fetches the PR from `kubernetes-sigs/kueue`) | `make drift PR=<n>` |
 | Run the unit tests of the drift tool | `make drift-test` |
 | Show the Kueue writers of each fact and the steps that cover them | `make coverage` (writes `drift-coverage.md`) |
+| Write a new pinned Kueue ref in each file that names the pin (the nightly drift job does it when the report is safe) | `hack/bump-pin.sh <sha>` |
+| List the Kueue feature gates whose default changed between two refs | `hack/gate-changes.sh <old> <new>` |
 | Run only the correct configurations | `make tla-correct` |
 | Run only the broken, witness and finding configurations | `make tla-broken` |
 | Run one configuration and show the full TLC output and trace | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` |

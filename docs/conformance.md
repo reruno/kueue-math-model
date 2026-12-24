@@ -72,7 +72,7 @@ This is a signal to update the spec.
 ### Layer 3: trace validation (nightly)
 
 Status: built for `Lifecycle` (2026-12-24). The results are in "Results
-of layers 3 and 4" below.
+of layers 3 and 4" below. The nightly job is in "The nightly job".
 
 The check has four parts:
 
@@ -161,21 +161,96 @@ Pod stops of the window (`PodSteps`).
 #### Run it
 
 ```sh
-# One time: a Kueue worktree at the pinned ref, with the patch and the CRDs.
-make trace-tree KUEUE=<kueue repo> TRACE_TREE=<path>
+# A Kueue tree at the pinned ref, with the patch and the CRDs.
+make trace-tree KUEUE=<kueue repo>
 # Run the tests with the audit log, convert the logs, check the traces.
-make trace TRACE_TREE=<path>
+make trace KUEUE=<kueue repo>
 # Only convert and check the audit logs in states/trace/audit.
 make trace-check
 # The unit tests of the converter and of the generator.
 make trace-test
 ```
 
+`make trace-tree` copies Kueue at `TRACE_REF` (default: the pinned ref)
+from the repository `KUEUE` with `git archive`, applies the patch, and
+compiles the CRDs. The default tree is
+`$(DRIFT_DIR)/trace-trees/<sha>` (`~/.cache/kueue-drift/trace-trees/`).
+The path does not depend on the checkout of this repository, so the same
+command works in the main checkout, in a worktree and in CI. Each commit
+gets its own tree, so a tree never stays at an old pin. If the patch does
+not apply, the target fails and names the commit. `TRACE_TREE=<path>`
+uses another tree, for example a Kueue worktree with the patch. A relative
+path is relative to the root of this repository. A tree takes about
+175 MB: delete the old trees in `~/.cache/kueue-drift/trace-trees/` from
+time to time.
+
 The variables `TRACE_PKG`, `TRACE_FOCUS` and `TRACE_LABELS` select the
 tests (default: the batch/v1 Job package, the tests "Interacting with
 scheduler" without the label `slow`). `TRACE_OUT` is the output folder
 (default `states/trace`). The test run and the TLC runs wait for
-`TLC_LOCK`, like the TLC checks.
+`TLC_LOCK`, like the TLC checks. The Go build of the tests keeps its
+temporary files in `$(DRIFT_DIR)/tmp`, not in `/tmp`.
+
+`hack/conformance/known-mismatches.txt` lists the known mismatches: one
+Go regular expression on each line, which matches the detail of the
+mismatch (its lines joined with " | "). A known mismatch shows as `KNOWN`
+and does not fail `make trace-check`. `TRACE_KNOWN=` shows each mismatch
+as a failure.
+
+#### The nightly job
+
+`.github/workflows/trace.yml` runs each night at 05:00 UTC, and on a
+manual run with an optional Kueue branch or commit (default `main`). It
+needs no write permission. The job:
+
+1. Fetches Kueue `main` (one commit, `--depth=1`).
+2. Runs `make trace-tree TRACE_REF=<sha>`. If the patch does not apply,
+   the job fails with an error that names the commit: update
+   `hack/conformance/kueue-audit.patch`.
+3. Gets the envtest binaries with the `envtest` target of the Kueue
+   Makefile, for the Kubernetes version that Kueue uses
+   (`ENVTEST_K8S_VERSION`).
+4. Runs all tests of the batch/v1 Job package without the label `slow`
+   (`TRACE_FOCUS=`), with the audit log. A failed test gives a warning and
+   a list of the failed tests in the job summary: the job still checks the
+   traces of the other tests. Kueue tests can be flaky, and Kueue CI
+   reports its own failures.
+5. Runs `make trace-check`, and adds `results.md` and the list of the
+   skipped traces to the job summary.
+6. Uploads the trace file and the TLC output of each mismatch, known or
+   new, as the artifact `trace-mismatches`.
+
+The job fails if a trace has a new mismatch, or if the check does not
+run (for example, no audit log). A known mismatch does not fail the job.
+The reason: the known mismatches come from writes of the tests, not of
+Kueue (see "Results of layers 3 and 4"). A job that always fails hides a
+new failure. The allow-list keeps the job green until a new mismatch
+appears.
+
+`hack/conformance/known-mismatches.txt` has two expressions: one for the
+29 traces where a test writes the reservation without `Admitted`, and one
+for the 2 traces where a test removes the reservation of an admitted
+Workload. Each expression names the namespace prefix of these tests
+(`core-`, `unscheduled-`) and all the variables that the write changes.
+So another write of the same tests, for example a reservation that a
+test removes from a Workload that is not admitted, is still a new
+mismatch. A filter on the writer would be more exact, but the tests and
+Kueue use the same client (see "What remains").
+
+The local run of the nightly steps on 2026-12-24, with Kueue `main` at
+`e79c27d20973ccf21853e6f220e5789a8e42dab4` (the pin), envtest 1.37.0:
+
+| Item | Value |
+|---|---|
+| Tests | The package passed in 386 s. |
+| Traces | 79: 47 checked (32 with the quota check), 32 skipped. |
+| Writes checked | 478. |
+| Result | 16 traces pass, 31 known mismatches, 0 new mismatches. |
+| Time of the trace check | 42 s. |
+
+The job checks Kueue `main`, but the model stays at the pin. So a
+mismatch can also mean that `main` changed after the pin: compare it with
+the drift report of the same night.
 
 #### Limits
 
@@ -397,7 +472,8 @@ active. A test with terminating Pods is still to do.
   count as writes of Kueue.
 - `Controllers`: a partial trace, because the cache and the queue are
   hidden variables.
-- The pipeline: the nightly and weekly jobs.
+- The pipeline: the weekly job of layer 4. The nightly job of layer 3 is
+  built (see "The nightly job").
 
 ### Layer 5: deductive proofs (later)
 
@@ -409,8 +485,8 @@ Gobra proofs for selected Go functions. Not planned in detail yet.
 |---|---|---|
 | Each push and PR | `make check` (all configurations except the long ones) | A configuration does not give its expected result. |
 | Nightly | `make check-full` (all configurations) | A configuration does not give its expected result. |
-| Nightly | Layer 1 against `kubernetes-sigs/kueue` `main` | A referenced function changed after the pinned ref. |
-| Nightly | Layer 3 against `main` | A trace is not a behavior of the spec. |
+| Nightly | Layer 1 against `kubernetes-sigs/kueue` `main` (`.github/workflows/drift.yml`) | The tool cannot make the report. A HIGH item gives a warning. If the report is safe, the job bumps the pin. |
+| Nightly | Layer 3 against `main` (`.github/workflows/trace.yml`) | A trace has a mismatch that `hack/conformance/known-mismatches.txt` does not list, or the patch does not apply. |
 | Weekly | Layer 4 against `main` | A generated test fails, or its trace fails layer 3. |
 
 The pipeline runs in GitHub Actions of `reruno/kueue-math-model`. A failure
@@ -435,9 +511,11 @@ Decided on 2026-12-24 for layers 3 and 4:
    with one Workload. The elastic Job model needs the projection of the
    slices first (see "What remains").
 
+4. Run layer 3 against `main` nightly (2026-12-24): the job applies the
+   patch of the test framework and compiles the CRDs of `main` on each
+   run (see "The nightly job").
+
 Open:
 
-4. Finding 1 (deactivation frees the cache at once): change the contract,
+5. Finding 1 (deactivation frees the cache at once): change the contract,
    or treat it as a bug.
-5. Run layer 3 against `main` nightly: this needs the patch of the test
-   framework on each run, and the CRDs of `main`.

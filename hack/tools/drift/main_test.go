@@ -17,7 +17,7 @@ func TestHashIgnoresComments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return hashFunc(fset, f.Decls[0].(*ast.FuncDecl))
+		return hashFunc(fset, f.Decls[0].(*ast.FuncDecl), importNames(f))
 	}
 	a := hash("package p\n\n// Doc.\nfunc F() int {\n\treturn 1 // one\n}\n")
 	b := hash("package p\n\n\n\n// Other doc.\nfunc F() int {\n\t// A new comment.\n\treturn 1\n}\n")
@@ -38,7 +38,7 @@ func TestHashIgnoresLogsMetricsEvents(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return hashFunc(fset, f.Decls[0].(*ast.FuncDecl))
+		return hashFunc(fset, f.Decls[0].(*ast.FuncDecl), importNames(f))
 	}
 	base := hash(`if err := r.client.Status().Update(ctx, wl); err != nil {
 	return err
@@ -217,5 +217,84 @@ func TestFuncHash(t *testing.T) {
 	}
 	if funcHash(src("\treturn 1"), "S", "G") != "" {
 		t.Errorf("a missing function has a hash")
+	}
+}
+
+func TestHashIgnoresImportAliases(t *testing.T) {
+	hash := func(imports, fn string) string {
+		src := "package p\n\nimport (\n" + imports + "\n)\n\n" + fn
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "x.go", src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				return hashFunc(fset, fd, importNames(f))
+			}
+		}
+		t.Fatal("no function")
+		return ""
+	}
+	// The rename of kubernetes-sigs/kueue#20590: "meta" to "apimeta", and
+	// one alias to another.
+	base := hash(`"k8s.io/apimachinery/pkg/api/meta"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"`, `func F(wl *kueue.Workload) bool {
+	return meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadAdmitted)
+}`)
+	for name, tc := range map[string]struct{ imports, fn string }{
+		"new alias": {`apimeta "k8s.io/apimachinery/pkg/api/meta"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"`, `func F(wl *kueue.Workload) bool {
+	return apimeta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadAdmitted)
+}`},
+		"other alias": {`"k8s.io/apimachinery/pkg/api/meta"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"`, `func F(wl *kueuev1beta2.Workload) bool {
+	return meta.IsStatusConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadAdmitted)
+}`},
+	} {
+		if got := hash(tc.imports, tc.fn); got != base {
+			t.Errorf("%s: a rename of an import alias changed the hash", name)
+		}
+	}
+	for name, tc := range map[string]struct{ imports, fn string }{
+		"other package, same name": {`"k8s.io/apimachinery/pkg/api/meta"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta1"`, `func F(wl *kueue.Workload) bool {
+	return meta.IsStatusConditionTrue(wl.Status.Conditions, kueue.WorkloadAdmitted)
+}`},
+		"other function": {`"k8s.io/apimachinery/pkg/api/meta"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"`, `func F(wl *kueue.Workload) bool {
+	return meta.IsStatusConditionFalse(wl.Status.Conditions, kueue.WorkloadAdmitted)
+}`},
+	} {
+		if got := hash(tc.imports, tc.fn); got == base {
+			t.Errorf("%s: a change of the code did not change the hash", name)
+		}
+	}
+}
+
+func TestImportNames(t *testing.T) {
+	src := `package p
+
+import (
+	"fmt"
+	. "github.com/onsi/gomega"
+	_ "embed"
+	"gopkg.in/yaml.v3"
+	"sigs.k8s.io/controller-runtime"
+	corev1 "k8s.io/api/core/v1"
+)
+`
+	f, err := parser.ParseFile(token.NewFileSet(), "x.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"fmt":               "fmt",
+		"yaml":              "gopkg.in/yaml.v3",
+		"controllerruntime": "sigs.k8s.io/controller-runtime",
+		"corev1":            "k8s.io/api/core/v1",
+	}
+	if diff := cmp.Diff(want, importNames(f)); diff != "" {
+		t.Errorf("importNames (-want +got):\n%s", diff)
 	}
 }

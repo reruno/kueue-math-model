@@ -14,6 +14,7 @@ the level below it.
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 13 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs, 5 open findings (E1 to E4, E6), 6 model limits. |
+| 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
 
 ### Level 1: the contract (done)
 
@@ -355,7 +356,7 @@ contract. Some features need the contract to grow first:
 | Feature | Needs in the contract |
 |---|---|
 | Elastic jobs (first) | A count that changes after admission; several Workloads (slices) for one Job. |
-| Partial admission | An admitted count between `minCount` and `count`. |
+| Partial admission | An admitted count between `minCount` and `count`. Done for `Scheduler` (`MinCount`). |
 | Partial scale-up | Both of the above. |
 | Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. |
 | Concurrent Admission | Several ResourceFlavors; Variant Workloads for one Parent Workload. |
@@ -437,6 +438,40 @@ Not done yet:
   `SlicesConverge` and `ReplacementResolves` of the plan.
 - A full run of the long configurations `MCElasticJob.errors.cfg` and
   (after the fixes of 2026-12-23) `MCElasticJob.cfg`.
+
+### Level 3: the scheduler (in progress)
+
+`tla-plus/Scheduler/Scheduler.tla` models the quota decision of the Kueue
+scheduler for one scheduling cycle: the heads, the flavor assigner, the
+order of the entries and `processEntry`. It refines the contract. The
+details, the properties and the configurations are in
+`docs/scheduler.md`.
+
+The contract grew for partial admission (`tla-plus/Lifecycle/Lifecycle.tla`):
+
+- The operator `MinCount(w)` is the smallest count that the scheduler can
+  admit. It is `count[w]` by default, so the state counts of the other
+  configurations do not change.
+- A reservation can have an admission from `MinCount(w)` to `count[w]`.
+- `StartJob` sets `parallelism` to the admitted count
+  (`Job.RunWithPodSetsInfo`), and `StopJob` restores the count
+  (`Job.RestorePodSetsInfo`). Elastic slots keep their old behavior.
+- `TypeOK` and `AdmissionLemma` allow and check the new values.
+- New configurations: `MCLifecycle.partial.cfg`,
+  `MCLifecycle.inductive-partial.cfg` and
+  `MCLifecycle.witness-partial-run.cfg`.
+
+The open finding S1 and the model limits 1 to 6 are in the header of
+`Scheduler.tla`.
+
+Not done yet:
+
+- More than one resource and more than one PodSet (model limit 1).
+- The real candidate rules of the preemption (from the Preemption spec)
+  in place of the superset of `Candidate` (model limit 2).
+- Fair sharing, the refill pass and the preemption limits.
+- A configuration that combines `Scheduler` with `Controllers` (the
+  informer lag and the patch errors).
 
 ### Level 3: TAS (in progress)
 
