@@ -893,27 +893,31 @@ SafeRetirement ==
 -----------------------------------------------------------------------------
 (* Temporal properties                                                     *)
 
+\* Each property has a form for one Workload or one Job (...For), so that
+\* a configuration of a lower level can give it only the fairness that it
+\* needs (see MCControllers.tla).
+
 \* Under FairSpec: an evicted Workload eventually frees its quota.
 \* Origin: upstream intent.
-EvictionCompletes ==
-    \A w \in Workloads : (Charged(w) /\ evicted[w]) ~> ~Charged(w)
+EvictionCompletesFor(w) == (Charged(w) /\ evicted[w]) ~> ~Charged(w)
+EvictionCompletes == \A w \in Workloads : EvictionCompletesFor(w)
 
 \* Under FairSpec: the quota of a done Job is eventually free.
 \* Origin: upstream intent.
-JobCompletionFreesQuota ==
-    \A j \in Jobs : jobDone[j] ~> \A w \in SlicesOf(j) : ~Charged(w)
+JobCompletionFreesQuotaFor(j) == jobDone[j] ~> \A w \in SlicesOf(j) : ~Charged(w)
+JobCompletionFreesQuota == \A j \in Jobs : JobCompletionFreesQuotaFor(j)
 
 \* Under FairSpec: if a Workload stays inactive, its quota is eventually
 \* free for good.
 \* Origin: upstream intent.
-DeactivationFreesQuota ==
-    \A w \in Workloads : <>[]~active[w] => <>[]~Charged(w)
+DeactivationFreesQuotaFor(w) == <>[]~active[w] => <>[]~Charged(w)
+DeactivationFreesQuota == \A w \in Workloads : DeactivationFreesQuotaFor(w)
 
 \* Under FairSpec: a deleted Workload eventually frees its quota.
 \* Origin: upstream intent (the job reconciler removes the finalizer of a
 \* deleted Workload, reconcileDeletedWorkload).
-DeletionFreesQuota ==
-    \A w \in Workloads : deleting[w] ~> ~Charged(w)
+DeletionFreesQuotaFor(w) == deleting[w] ~> ~Charged(w)
+DeletionFreesQuota == \A w \in Workloads : DeletionFreesQuotaFor(w)
 
 \* Under ProgressSpec: without disruptions, every Workload finishes, also
 \* when the Workloads compete for quota.

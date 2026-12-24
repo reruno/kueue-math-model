@@ -32,18 +32,24 @@ set -u
 # The liveness properties. In quick mode, TLC does not check them. If a
 # new liveness property is not in this list, quick mode fails on it,
 # because the state search alone cannot check it.
-LIVENESS='CacheReleasesQuota|ContractDeactivationFreesQuota|ContractDeletionFreesQuota|ContractEvictionCompletes|ContractJobCompletionFreesQuota|ContractProgress|DeactivationFreesQuota|DeletionFreesQuota|EvictionCompletes|InadmissibleRetried|InadmissibleRetriedIfSchedulerFair|JobCompletionFreesQuota|Progress'
+LIVENESS='CacheReleasesQuota|CacheReleasesQuotaIfFair|ContractDeactivationFreesQuota|ContractDeactivationFreesQuotaIfFair|ContractDeletionFreesQuota|ContractDeletionFreesQuotaIfFair|ContractEvictionCompletes|ContractEvictionCompletesIfFair|ContractJobCompletionFreesQuota|ContractJobCompletionFreesQuotaIfFair|ContractProgress|DeactivationFreesQuota|DeletionFreesQuota|EvictionCompletes|InadmissibleRetried|InadmissibleRetriedIfSchedulerFair|JobCompletionFreesQuota|Progress'
 
 is_expect() { case $1 in *.broken-*|*.witness-*|*.finding-*) return 0;; esac; return 1; }
 is_long() { grep -q '^\\\* long:' "$1"; }
-is_fair() { grep -qE '^SPECIFICATION +[A-Za-z]*(FairSpec|ProgressSpec)' "$1"; }
+# The configuration checks a liveness property (a name in LIVENESS). Some
+# configurations check them under Spec, with the fairness in the property
+# (see MCControllers.tla), so the specification does not show it.
+is_live() {
+	awk '/^PROPERTIES/ { p = 1; next } /^[A-Z]/ { p = 0 } p' "$1" |
+		grep -qE "^ *($LIVENESS) *$"
+}
 
 # The order of the runs: the longest first, so that the pool ends early.
 weight() {
 	local cfg=$1 m
 	m=$(sed -n 's/^\\\* long: about \([0-9]*\) minutes.*/\1/p' "$cfg")
 	if [ -n "$m" ]; then echo $((1000 + m)); return; fi
-	if ! is_expect "$cfg" && is_fair "$cfg"; then echo 500; return; fi
+	if ! is_expect "$cfg" && is_live "$cfg"; then echo 500; return; fi
 	case $cfg in *inductive*) echo 100;; *) echo 1;; esac
 }
 
@@ -62,7 +68,7 @@ heap_for() {
 	local mode=$1 cfg=$2 h
 	h=$(sed -n 's/^\\\* heap: *\([0-9]*[mg]\).*/\1/p' "$cfg")
 	if [ -n "$h" ]; then echo "$h"; return; fi
-	if ! is_expect "$cfg" && is_fair "$cfg" && [ "$mode" != quick ]; then
+	if ! is_expect "$cfg" && is_live "$cfg" && [ "$mode" != quick ]; then
 		echo "$LIVE_HEAP"; return
 	fi
 	echo "$JOB_HEAP"
@@ -151,13 +157,13 @@ run_one() {
 
 	if ! is_expect "$cfg"; then
 		if [ "$mode" != full ] && is_long "$cfg"; then
-			if [ "$mode" = check ] || is_fair "$cfg"; then
+			if [ "$mode" = check ] || is_live "$cfg"; then
 				printf 'SKIP  %-9s %s (long)\n' "" "$cfg"
 				return 0
 			fi
 			extra=(-simulate -depth 100 "-Dtlc2.TLC.stopAfter=$SIM_SECONDS")
 			how=" (simulation)"
-		elif [ "$mode" = quick ] && is_fair "$cfg"; then
+		elif [ "$mode" = quick ] && is_live "$cfg"; then
 			runcfg="$work/$(basename "$cfg")"
 			strip_liveness "$cfg" > "$runcfg"
 			how=" (safety only)"

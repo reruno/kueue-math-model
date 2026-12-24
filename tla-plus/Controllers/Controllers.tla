@@ -1615,6 +1615,10 @@ ExtensionFairness ==
 \* The steps that write the Workload get strong fairness: other writes to
 \* the same Workload (for example, a user who changes spec.active again and
 \* again) can disable them for a short time, and the controller retries.
+\* The correct configurations do not check the liveness properties under
+\* FairSpec: they give each property only the part of this fairness that
+\* it needs, so that the liveness check is fast (see "Liveness checks with
+\* less fairness" in MCControllers.tla).
 
 CleanupFairness ==
     /\ \A w \in Workloads :
@@ -1910,10 +1914,10 @@ IndInv ==
 \* Under FairSpec: the cache eventually stops charging a Workload that has
 \* no reservation, so the quota is free for the scheduler.
 \* Origin: upstream intent (a leaked cache entry blocks quota for good).
-CacheReleasesQuota ==
-    \A w \in Workloads :
-        (cache[w] # "none" /\ ~Charged(w) /\ ~inflight[w])
-            ~> (cache[w] = "none" \/ Charged(w))
+CacheReleasesQuotaFor(w) ==
+    (cache[w] # "none" /\ ~Charged(w) /\ ~inflight[w])
+        ~> (cache[w] = "none" \/ Charged(w))
+CacheReleasesQuota == \A w \in Workloads : CacheReleasesQuotaFor(w)
 
 \* The scheduler keeps popping the heap: a Workload in the heap does not
 \* wait there for good. FairSpec does not have this, because the other
@@ -1939,9 +1943,9 @@ InadmissibleRetried ==
         (queue[w] = "inadm" /\ FitsSnapshot(w))
             ~> (queue[w] # "inadm" \/ ~FitsSnapshot(w) \/ cqMem # "active")
 
-\* InadmissibleRetried under FairSpec /\ SchedulerFairness. The
-\* configurations check it under FairSpec, so that the other liveness
-\* properties keep their weaker fairness.
+\* InadmissibleRetried under SchedulerFairness. The correct
+\* configurations check it under Spec: it needs no fairness of
+\* CleanupFairness. Then it also holds under FairSpec /\ SchedulerFairness.
 InadmissibleRetriedIfSchedulerFair == SchedulerFairness => InadmissibleRetried
 
 =============================================================================
