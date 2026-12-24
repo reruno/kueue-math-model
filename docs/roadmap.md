@@ -241,11 +241,26 @@ The model does not create the ClusterQueue again.
 Each limit removes behaviors, so TLC can miss an issue. Remove them one at
 a time, from the top:
 
-1. One admission patch per Workload is in flight at a time. In Kueue,
-   after a deactivation and a reactivation, the queue can give the Workload
-   to the scheduler again while its first patch is in flight. To remove
-   the limit, `inflight` must become a count of patches, and each patch
-   needs its own copy.
+1. Admission patches (2026-12-24): more than one patch of a Workload can
+   be in flight. The scheduler pops a Workload again when the cache has
+   no entry of it (`dropIfAlreadyAccounted`), also while a patch is in
+   flight. Then the patch in flight becomes an older patch (`older`), and
+   each older patch keeps its own copy of `DeactivationTarget`. The steps
+   `OlderPatchSucceeds`, `OlderPatchFails` and
+   `OlderPatchCommitsWithError` end an older patch. An older patch does
+   not change the cache: `DeleteWorkloadIfUnchanged` compares the
+   resourceVersion. After an error, `requeueWorkloadLocked` ends the
+   checkout of the Workload (`forgetInflight`), also the checkout of a
+   newer pop. The cache keeps the assumed entry until the event or the
+   patch result removes it, so a second patch needs the code behavior of
+   finding 1 or 6. `AtMostOnePatchInFlight` holds in the correct
+   configurations, and `MCControllers.broken-two-patches.cfg` shows the
+   second patch with the code behavior of finding 6. Still limits:
+   - Older patches with the same copy are one element of `older`.
+   - The older patches have no fairness.
+   - An older patch does not end while the scheduler holds the Workload
+     in a cycle (`queue = "nom"`).
+   - `ElasticJob` keeps one patch for each slot (`ElasticPop`).
 2. The liveness properties use two Workloads only, and smaller bounds
    with an extension (`WorkloadDeletion`, `CQDeletion`,
    `WaitForPodsReady`, `TerminatingPods`). The safety properties and the

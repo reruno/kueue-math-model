@@ -251,6 +251,7 @@ times after each commit.
 | Commit | `make check` | Changed runs |
 |---|---|---|
 | Limit 3 and the queue stop (`UnreserveOnQueueStop`) | 15 min 8 s, 100 passed, 3 skipped (long). The 37 runs of `Lifecycle` came from the cache. | `MCControllers.inductive`: 1,595,074 start states (was 1,105,671), 6 min 31 s in the pool, 3 min 0 s alone. `MCControllers.inductive-nochecks`: 2,261,602 start states (was 1,258,991), 10 min 24 s in the pool, 4 min 29 s alone. It is now the longest run. |
+| Limit 1 (more than one admission patch in flight) | 6 min 52 s, 101 passed, 3 skipped (long). 83 runs came from the cache of `make check-quick SPEC=Controllers` (9 min 30 s, 53 runs). | No change of the state counts of the correct configurations of `Controllers`: a second patch needs the code behavior of finding 1 or 6. `MCElasticJob.finding-late-finish-replaced`: 565,111 states (was 539,800). `MCElasticJob.finding-unreserve-new-slot`: 230,641 states (was 190,217). `RejectNoFit` is now possible while a patch is in flight. |
 
 The inductive start states grow because the new variable `bulkMoved` and
 the weaker lemmas of the inadmissible list allow more start states.

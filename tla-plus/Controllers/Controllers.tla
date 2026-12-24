@@ -117,10 +117,13 @@
 (*      finding-preempt-after-queue-stop.                                  *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors, so TLC can miss an issue):    *)
-(*   1. One admission patch per Workload is in flight at a time. In Kueue, *)
-(*      after a deactivation and a reactivation, the queue can give the    *)
-(*      Workload to the scheduler again while its first patch is in        *)
-(*      flight.                                                            *)
+(*   1. Admission patches: more than one patch of a Workload can be in     *)
+(*      flight (older). Older patches with the same copy are one element,  *)
+(*      so at most three patches are in flight (two without                *)
+(*      WaitForPodsReady). The older patches have no fairness, and they do *)
+(*      not end while the scheduler holds the Workload in a cycle.         *)
+(*      ElasticJob keeps one patch for each slot (ElasticPop). The         *)
+(*      goroutine of a patch writes and handles the response in one step.  *)
 (*   2. The liveness properties use two Workloads, and smaller bounds with *)
 (*      an extension (WorkloadDeletion, CQDeletion, WaitForPodsReady,      *)
 (*      TerminatingPods). The safety properties also use three Workloads   *)
@@ -365,7 +368,16 @@ VARIABLES
                    \*   "none": the cache does not charge w.
     \* @writes: none: the model tracks the admission patch that the
     \*       goroutine of Scheduler.admit sends.
-    inflight,      \* inflight[w]: the admission patch of w is in flight.
+    inflight,      \* inflight[w]: the last admission patch of w is in
+                   \* flight. Its copy is copyDT[w] and copyCount[w].
+    older,         \* older[w]: the copies (DeactivationTarget) of the older
+                   \* admission patches of w that are still in flight. A
+                   \* patch becomes older when the scheduler pops w again
+                   \* while it is in flight (Pop): then the cache has no
+                   \* entry of w (only with the code behavior of finding 1
+                   \* or 6). Two older patches with the same copy are one
+                   \* element (see "Model limits", 1). Always {} in the
+                   \* correct configurations (AtMostOnePatchInFlight).
     \* @writes: none: the scheduler keeps the copy that it popped in its
     \*       entry, in the assumed cache entry and in the admission patch.
     copyDT,        \* copyDT[w]: DeactivationTarget in the copy of w that the
@@ -416,7 +428,7 @@ wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt, created, replFor>>
 jobVars   == <<suspended, running, jobDone, statusActive, terminating,
               parallelism>>
-schedVars == <<queue, bulkMoved, cache, inflight, copyDT, copyCount, preemptExpected>>
+schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, cqVars>>
 
@@ -842,10 +854,11 @@ NoCycleInProgress == \A v \in Workloads : queue[v] # "nom"
 \*       ClusterQueueActive.
 HeadOfActiveCQ(w) == queue[w] = "heap" /\ cqMem = "active" /\ NoCycleInProgress
 
-\* The popped w is a new head: the cache does not charge w, and no patch
-\* of w is in flight. Then Pop (w fits in the snapshot) or RejectNoFit
-\* (w does not fit) follows.
-NewHead(w) == HeadOfActiveCQ(w) /\ cache[w] = "none" /\ ~inflight[w]
+\* The popped w is a new head: the cache does not charge w. Then Pop (w
+\* fits in the snapshot) or RejectNoFit (w does not fit) follows. A patch
+\* of w can be in flight: the scheduler examines only the cache
+\* (dropIfAlreadyAccounted).
+NewHead(w) == HeadOfActiveCQ(w) /\ cache[w] = "none"
 
 \* The cache accepts the assumed Workload if it has the ClusterQueue. It
 \* does not examine the status of the ClusterQueue, so it also accepts a
@@ -1016,6 +1029,7 @@ Init ==
     /\ bulkMoved    = {}
     /\ cache        = [w \in Workloads |-> "none"]
     /\ inflight     = [w \in Workloads |-> FALSE]
+    /\ older        = [w \in Workloads |-> {}]
     /\ copyDT       = [w \in Workloads |-> FALSE]
     /\ copyCount    = count
     /\ preemptExpected = [w \in Workloads |-> FALSE]
@@ -1031,7 +1045,8 @@ Init ==
 \* an active ClusterQueue. The scheduler keeps the queue copy of w (seen,
 \* see QueueAfterEvent). Assume comes in a later step of the same cycle.
 \* Events of other Workloads can come between the two steps, so the
-\* snapshot can be older than the cache at Assume.
+\* snapshot can be older than the cache at Assume. If a patch of w is in
+\* flight, it becomes an older patch (older).
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/cache/queue.Manager.heads
 \* Note: the guard HeadOfActiveCQ has the other functions.
@@ -1039,10 +1054,11 @@ Pop(w) ==
     /\ NewHead(w)
     /\ FitsSnapshot(w)
     /\ queue'     = [queue     EXCEPT ![w] = "nom"]
+    /\ older'     = [older     EXCEPT ![w] = IF inflight[w] THEN @ \cup {copyDT[w]} ELSE @]
+    /\ inflight'  = [inflight  EXCEPT ![w] = FALSE]
     /\ copyDT'    = [copyDT    EXCEPT ![w] = seen[w].dt]
     /\ copyCount' = [copyCount EXCEPT ![w] = seen[w].count]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, preemptExpected, seen,
-                   stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, preemptExpected, seen, stale, cqVars>>
 
 \* The scheduler assumes the popped w in the cache, if the cache accepts it
 \* (CQAcceptsAssume). It starts the admission patch in a goroutine. The
@@ -1057,8 +1073,8 @@ Assume(w) ==
     /\ queue'    = [queue    EXCEPT ![w] = "out"]
     /\ cache'    = [cache    EXCEPT ![w] = "assumed"]
     /\ inflight' = [inflight EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, copyDT, copyCount, preemptExpected, seen, stale,
-                   cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, older, copyDT, copyCount, preemptExpected, seen,
+                   stale, cqVars>>
 
 \* The cache does not accept the popped w, because the ClusterQueue is
 \* gone from the cache (or, with the override, terminating). The admission
@@ -1074,7 +1090,7 @@ AssumeFails(w) ==
     /\ queue[w] = "nom" /\ ~CQAcceptsAssume
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterFail(w)]
     /\ copyDT' = [copyDT EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyCount, preemptExpected,
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyCount, preemptExpected,
                    seen, stale, cqVars>>
 
 \* The scheduler pops w, but the cache already charges w. The scheduler
@@ -1083,7 +1099,7 @@ AssumeFails(w) ==
 DropAccounted(w) ==
     /\ HeadOfActiveCQ(w) /\ cache[w] # "none"
     /\ queue' = [queue EXCEPT ![w] = "none"]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyDT, copyCount,
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyDT, copyCount,
                    preemptExpected, seen, stale, cqVars>>
 
 \* The NoFit write applies if the Workload exists. It has no
@@ -1136,28 +1152,32 @@ RejectNoFit(w) ==
             /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
             /\ dt'        = [dt        EXCEPT ![w] = seen[w].dt]
             /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
-    /\ UNCHANGED <<jobVars, cache, inflight, copyDT, copyCount, preemptExpected, seen, cqVars>>
+    /\ UNCHANGED <<jobVars, cache, inflight, older, copyDT, copyCount, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The status write of a quota reservation, from the copy that the
 \* scheduler popped: QuotaReserved, the admission, and Admitted if all
 \* AdmissionChecks are Ready. It clears Evicted (SetQuotaReservation sets
 \* Evicted=False if it was True). The SSA writes all admission conditions
-\* and check states of the copy: DeactivationTarget of the copy (copyDT),
+\* and check states of the copy: DeactivationTarget of the copy (d),
 \* and no Finished (the copy is pending). Kueue sets Admitted=True in the
 \* copy only if all checks of the copy are Ready (prepareWorkload calls
 \* HasAllRequiredChecks). The model does not track the check states (model
 \* limit 4): with AdmissionChecks, the checks of a pending copy are not all
 \* Ready, so the write sets Admitted to False or removes the condition.
-\* The admission has the count of the copy (copyCount).
+\* The copy has the count n and DeactivationTarget d.
 \* @code: pkg/scheduler.Scheduler.prepareWorkload
 \* @code: pkg/workload.SetQuotaReservation
 \* @code: pkg/workload/patching.admissionStatusPatch
-WriteReservation(w) ==
-    /\ Contract!SetReservation(w, copyCount[w])
+WriteReservationOf(w, n, d) ==
+    /\ Contract!SetReservation(w, n)
     /\ finished'  = [finished  EXCEPT ![w] = FALSE]
-    /\ dt'        = [dt        EXCEPT ![w] = copyDT[w]]
+    /\ dt'        = [dt        EXCEPT ![w] = d]
     /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
+
+\* The reservation write from the copy of the last pop (copyCount,
+\* copyDT).
+WriteReservation(w) == WriteReservationOf(w, copyCount[w], copyDT[w])
 
 \* The parts of the three outcomes of an admission patch (PatchSucceeds,
 \* PatchFails, PatchCommitsWithError).
@@ -1174,7 +1194,7 @@ PatchCommits(w) ==
 EndPatch(w) ==
     /\ inflight' = [inflight EXCEPT ![w] = FALSE]
     /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
-    /\ UNCHANGED copyCount
+    /\ UNCHANGED <<copyCount, older>>
 
 \* The scheduler gets an error from the patch. It removes the assumed
 \* entry, if no event replaced it, and gives w back to the queue
@@ -1238,6 +1258,70 @@ PatchCommitsWithError(w) ==
     /\ UNCHANGED <<jobVars, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
+\* The three outcomes of an older admission patch of w with the copy d
+\* (older). The goroutine of each patch runs on its own. The cache entry
+\* of an older patch is gone (NewHead), so the cache does not change:
+\* DeleteWorkloadIfUnchanged compares the resourceVersion, and does not
+\* remove the entry of a newer Assume. After an error, the scheduler gives
+\* w back to the queue (RequeueAfterFail): requeueWorkloadLocked ends the
+\* checkout of w (forgetInflight), also the checkout of a newer pop. The
+\* model does not end an older patch while the scheduler holds w in a
+\* cycle (queue[w] = "nom"). Without an elastic Job, the count of the copy
+\* is count[w].
+OlderPatchCommits(w, d) ==
+    /\ d \in older[w] /\ ~gone[w]
+    /\ PatchApplies(w)
+    /\ WriteReservationOf(w, count[w], d)
+
+EndOlderPatch(w, d) == older' = [older EXCEPT ![w] = @ \ {d}]
+
+OlderAfterError(w) ==
+    /\ queue[w] # "nom"
+    /\ queue' = [queue EXCEPT ![w] = RequeueAfterFail(w)]
+
+\* An older patch of w commits, and the goroutine ends.
+\* @code: pkg/scheduler.Scheduler.admit
+\* @code: pkg/scheduler/preemption.Preemptor.SatisfyPreemptionExpectation
+OlderPatchSucceeds(w, d) ==
+    /\ OlderPatchCommits(w, d)
+    /\ EndOlderPatch(w, d)
+    /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
+    /\ UNCHANGED <<jobVars, queue, bulkMoved, cache, inflight, copyDT, copyCount, seen, cqVars>>
+    /\ MarkWrite(w)
+
+\* An older patch of w fails. The scheduler gives w back to the queue.
+\* @code: pkg/scheduler.Scheduler.admit
+\* @code: pkg/cache/scheduler.Cache.DeleteWorkloadIfUnchanged
+\* @code: pkg/cache/queue.Manager.requeueWorkloadLocked
+\* Note: requeueWorkloadLocked calls forgetInflight before it reads the
+\*       Workload ("End its checkout first, unconditionally").
+OlderPatchFails(w, d) ==
+    /\ d \in older[w]
+    /\ PatchErrors \/ ~PatchApplies(w) \/ gone[w]
+    /\ EndOlderPatch(w, d)
+    /\ OlderAfterError(w)
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyDT, copyCount,
+                   preemptExpected, seen, stale, cqVars>>
+
+\* An older patch of w commits, but the scheduler gets an error (open
+\* finding 3). The scheduler gives w back to the queue.
+\* @code: pkg/scheduler.Scheduler.admit
+\* @code: pkg/cache/scheduler.Cache.DeleteWorkloadIfUnchanged
+\* @code: pkg/cache/queue.Manager.requeueWorkloadLocked
+OlderPatchCommitsWithError(w, d) ==
+    /\ AmbiguousErrors
+    /\ OlderPatchCommits(w, d)
+    /\ EndOlderPatch(w, d)
+    /\ OlderAfterError(w)
+    /\ UNCHANGED <<jobVars, bulkMoved, cache, inflight, copyDT, copyCount, preemptExpected,
+                   seen, cqVars>>
+    /\ MarkWrite(w)
+
+\* The steps of the older patches of w.
+OlderPatchStep(w) ==
+    \E d \in older[w] :
+        OlderPatchSucceeds(w, d) \/ OlderPatchFails(w, d) \/ OlderPatchCommitsWithError(w, d)
+
 \* The preemptor evicts w from its cache copy (CacheCopy). It selects w
 \* from the snapshot, which clones the cache, and it skips a copy that is
 \* already evicted. The eviction is an SSA of the copy without a
@@ -1282,7 +1366,7 @@ Preempt(w) ==
     /\ dt'        = [dt        EXCEPT ![w] = PreemptDT(w)]
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, deleting, gone, jobVars, queue,
-                   bulkMoved, cache, inflight, copyDT, copyCount, seen, cqVars>>
+                   bulkMoved, cache, inflight, older, copyDT, copyCount, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The preemptor selects w as a target again, and the cache copy of w is
@@ -1295,7 +1379,7 @@ ObservePreemption(w) ==
     /\ preemptExpected[w]
     /\ cache[w] # "none" /\ ~Covered(w) /\ CacheCopy(w).evicted
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, queue, bulkMoved, cache, inflight, copyDT, copyCount,
+    /\ UNCHANGED <<wlVars, jobVars, queue, bulkMoved, cache, inflight, older, copyDT, copyCount,
                    seen, stale, cqVars>>
 
 -----------------------------------------------------------------------------
@@ -1336,7 +1420,7 @@ HandleEvent(w) ==
     /\ bulkMoved' = BulkAfter(RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
-    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, copyCount, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, cqVars>>
 
 -----------------------------------------------------------------------------
 (* The requeue triggers outside the Workloads                              *)
@@ -1380,7 +1464,7 @@ RetryInadmissible ==
     /\ (\E v \in Workloads : queue[v] = "inadm") \/ bulkMoved # {}
     /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
     /\ bulkMoved' = {}
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, copyDT, copyCount, preemptExpected,
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, preemptExpected,
                    seen, stale, cqVars>>
 
 -----------------------------------------------------------------------------
@@ -1660,7 +1744,7 @@ HandleCQDelete ==
     /\ queue' = [w \in Workloads |->
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
     /\ bulkMoved' = {}
-    /\ UNCHANGED <<wlVars, jobVars, inflight, copyDT, copyCount, preemptExpected, seen, stale,
+    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, preemptExpected, seen, stale,
                    cqObj>>
 
 -----------------------------------------------------------------------------
@@ -1746,8 +1830,8 @@ ProgressStep(w) ==
 
 \* The events that disrupt a Workload, and their cleanup steps.
 DisruptionStep(w) ==
-    \/ PatchFails(w) \/ PatchCommitsWithError(w) \/ Preempt(w)
-    \/ ObservePreemption(w)
+    \/ PatchFails(w) \/ PatchCommitsWithError(w) \/ OlderPatchStep(w)
+    \/ Preempt(w) \/ ObservePreemption(w)
     \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
     \/ StopJob(w) \/ PodStop(w) \/ PodGone(w) \/ ReleaseAfterEviction(w)
@@ -1868,6 +1952,7 @@ TypeOK ==
     /\ bulkMoved    \subseteq Hashes
     /\ cache        \in [Workloads -> CacheStates]
     /\ inflight     \in [Workloads -> BOOLEAN]
+    /\ older        \in [Workloads -> SUBSET (IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE})]
     /\ copyDT       \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
     /\ copyCount    \in [Workloads -> 0..MaxCount]
     /\ preemptExpected \in [Workloads -> BOOLEAN]
@@ -2073,6 +2158,16 @@ BulkHolders ==
 \* clears the map.
 BulkLemma == bulkMoved \subseteq {Hash(seen[v], v) : v \in BulkHolders}
 
+\* At most one admission patch of each Workload is in flight: the
+\* scheduler pops w again only after the event or the patch result
+\* removed the assumed entry. MCControllers.broken-two-patches.cfg keeps
+\* the code behavior of finding 6 (the deactivation removes the assumed
+\* entry), and this rule must fail.
+\* Origin: observed behavior (dropIfAlreadyAccounted is the only guard of
+\* the pop, and the cache keeps the assumed entry until the patch result
+\* in the correct configurations).
+AtMostOnePatchInFlight == \A w \in Workloads : older[w] = {}
+
 \* The lemmas about all Workloads and about the ClusterQueue.
 IndInvGlobal ==
     \* The inductive check of this spec has no elastic Job (ElasticJob has
@@ -2080,6 +2175,7 @@ IndInvGlobal ==
     /\ \A w \in Workloads :
            /\ created[w] /\ replFor[w] = NoSlice /\ parallelism[w] = count[w]
            /\ copyCount[w] = count[w]
+    /\ AtMostOnePatchInFlight
     /\ SnapshotQuotaSafety
     /\ Contract!QuotaSafety
     /\ QueueHoldsAdmissible

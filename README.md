@@ -198,7 +198,7 @@ copy.
 | `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 123,052 | No error: the liveness properties. |
 | `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 576,822 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
 | `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 159,972 | No error: the liveness properties. |
-| 12 broken configurations | 2 Workloads, quota 2 | small to about 51,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
+| 13 broken configurations | 1 or 2 Workloads, quota 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
 | 9 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
 | 15 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
 
@@ -212,7 +212,7 @@ copy.
 | `MCElasticJob.errors.cfg` (long) | the same as `MCElasticJob.cfg`, with patch failures and 2 changes of `parallelism` | more than 4.7 million | Not finished. `make check-quick` runs a simulation of it. |
 | 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
 | 2 witness configurations | the same as `MCElasticJob.cfg` | about 2,600 to 3,100 | Each scenario is reachable, as expected. |
-| 6 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7, or `ElasticProgressSpec` for E6 | about 650 to 550,000 | Each open finding breaks its rule, as expected. |
+| 6 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7, or `ElasticProgressSpec` for E6 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The

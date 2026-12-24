@@ -77,7 +77,10 @@
 (*   4. The ungater expectations are not modeled: the model has no lag of  *)
 (*      the Pod informer, so the ungater always sees its last ungate.      *)
 (*   5. The scheduler pops a slot again only after the goroutine of its   *)
-(*      last admission finished the replaced slot (ElasticPop).            *)
+(*      last admission finished the replaced slot, and after its last      *)
+(*      admission patch ended (ElasticPop). So limit 1 of Controllers      *)
+(*      stays for the slots: replTarget and copyCount exist once for each  *)
+(*      slot.                                                              *)
 (*   6. The user changes spec.parallelism at most ScaleBudget times.       *)
 (*                                                                         *)
 (* Deadlock check: in ElasticSpec, every state has a successor, as in      *)
@@ -338,7 +341,7 @@ ElasticInit ==
 \* @code: pkg/workloadslicing.FindReplacedSliceTarget
 ElasticPop(w) ==
     LET r == replFor[w] IN
-    /\ ~finishing[w]
+    /\ ~finishing[w] /\ ~inflight[w]
     /\ Pop(w)
     /\ replTarget' = [replTarget EXCEPT ![w] =
                         IF r # NoSlice /\ cache[r] # "none" /\ ~Covered(r)

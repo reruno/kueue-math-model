@@ -385,6 +385,7 @@ AssignLocal(f) ==
     /\ queue        = [w \in Workloads |-> f[w].queue]
     /\ cache        = [w \in Workloads |-> f[w].cache]
     /\ inflight     = [w \in Workloads |-> f[w].inflight]
+    /\ older        = [w \in Workloads |-> {}]
     /\ copyDT       = [w \in Workloads |-> f[w].copyDT]
     /\ copyCount    = [w \in Workloads |-> f[w].count]
     /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
