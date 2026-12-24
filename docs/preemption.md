@@ -17,6 +17,11 @@ questions:
 3. Do the preemptions keep the contract: the quota, the running Pods, and
    the release of the quota after each eviction (`ContractSpec`,
    `ContractEvictionCompletesIfFair` and the contract invariants)?
+4. With partial preemption (gate `PartialPreemption`, Alpha, off): does a
+   shrink stay above the floor (`RetainedWithinFloor`), does the quota
+   stay charged until the Pods above the retained count stop (the
+   contract invariants), and does a shrink complete
+   (`PartialPreemptionCompletesIfFair`)?
 
 ## The level of detail
 
@@ -30,23 +35,37 @@ ClusterQueues. All ClusterQueues form one Cohort with one level, and no
 ClusterQueue has a borrowing limit or a lending limit, so the Cohort can
 lend all unused quota.
 
+The snapshot of the search is a function: the usage of each Workload in
+it. An evicted target has the usage 0, and a partial target has its
+retained count (`SimulateWorkloadRemoval` with a `Reduced` copy). The
+targets of an entry are a target map: each target with what it keeps
+(0 for an eviction, or the retained count).
+
 ## The state
 
 | Variable | Fact |
 |---|---|
 | `count`, `reserved`, `admission`, `admitted`, `evicted`, `finished` | The Workload, as in `Lifecycle`. |
-| `suspended`, `running`, `jobDone` | The Job and its Pods, as in `Lifecycle`. Each Workload has its own `batch/v1` Job. |
-| `cycle` | The entries of the scheduling cycle that the scheduler did not process yet, in the entry order. An entry is a record: the Workload, the mode `Fit`, and the targets of the nomination. |
+| `retained` | `psa.partialPreemption.retainedCount` of the Workload: the count that a partial preemption asked for; 0 if unset. It goes with `status.admission`. |
+| `suspended`, `running`, `jobDone` | The Job and its Pods, as in `Lifecycle`. Each Workload has its own `batch/v1` Job. For the elastic Workload, `running` counts only the Pods without the scheduling gate. |
+| `cycle` | The entries of the scheduling cycle that the scheduler did not process yet, in the entry order. An entry is a record: the Workload, the mode `Fit`, and the target map of the nomination. |
 | `booked` | The entries of the cycle that booked their usage in the snapshot without a reservation (`bookUsage`): a preemptor, or an entry that waits for the preemptions of an earlier entry. |
-| `cyclePreempted` | The targets of the entries of the cycle (`preemptedWorkloads`). |
-| `issuing`, `issuer` | The eviction writes of `IssuePreemptions` that are not done, and their preemptor. |
+| `cyclePreempted` | The target map of the entries of the cycle (`preemptedWorkloads`). |
+| `issuing`, `issuer` | The writes of `IssuePreemptions` that are not done (a target map), and their preemptor. |
 | `sticky` | For each ClusterQueue, the preemptor that the queue keeps at the head (`preemptorWorkload`, BestEffortFIFO). |
 
 The constants give the bounds: the Workloads, the ClusterQueues
 (`CQs`, `CQOf`, `Nominal`), the priorities (`Prio`), the creation order
 (`Rank`), the largest count, and the three preemption policies of the
 ClusterQueues (`WithinCQPolicy`, `ReclaimPolicy`, `BorrowPolicy` and
-`BorrowMaxPriority`). All ClusterQueues have the same policies.
+`BorrowMaxPriority`). All ClusterQueues have the same policies. Three
+constants are for partial preemption: the gate (`PartialPreemption`), the
+elastic Workload that opts in (`Elastic`, or `"none"`), and its floor
+(`MinRetained`, `minRetainedCount`).
+
+The elastic Workload is the one slot of the elastic Job of the contract
+(`ElasticSlices <- <<Elastic>>`). Its Job does not scale, so the contract
+facts `count` and `parallelism` stay equal, as for the other Jobs.
 
 ## The steps
 
@@ -59,7 +78,10 @@ ClusterQueues (`WithinCQPolicy`, `ReclaimPolicy`, `BorrowPolicy` and
 | `RequeueEntry` | NoFit, no candidates, no targets after the recompute, or the entry no longer fits after the earlier entries of the cycle. | `blockPreempt`, `skipOverlappingOrNoLongerFits` |
 | `IssueEviction(t)` | One eviction write of the preemptor. | `Preemptor.IssuePreemptions`, `workload.Evict` |
 | `SkipEviction(t)` | The target finished before its eviction write. | `Preemptor.IssuePreemptions` |
-| The job steps | The contract steps of the job reconciler and the Job controller: start, stop, release after the eviction, Pods, completion, `Finished`. | `JobReconciler` |
+| `IssuePartial(t)` | One partial preemption write: the retained count (only lower) and `PartiallyPreempted=True`. The quota stays charged. | `Preemptor.partiallyPreempt`, `setRetainedCount` |
+| `ReclaimPod(w)` | The job reconciler evicts one Pod above the retained count (contract: `PodFail`). | `JobReconciler.reconcilePartialPreemption`, `PodsAboveTargets`, `evictPodForReclaim` |
+| `ReleaseReclaimedQuota(w)` | The ungater lowers the admitted count to the running Pods, not below the retained count (contract: `ShrinkAdmission`). | `elasticJobUngater.releaseReclaimedQuota` |
+| The job steps | The contract steps of the job reconciler and the Job controller: start, stop, release after the eviction, Pods, completion, `Finished`. `PodStart` of the elastic Workload has the cap of the ungater: no Pod above the retained count (`UngateWithinRetained`). | `JobReconciler`, `elasticJobUngater.podsToUngate` |
 
 ## The target search
 
@@ -80,44 +102,74 @@ the cache iterator (`ClassicalPreemptionCandidateOrderCache`, Beta, on).
    checks every order of the candidates with the same key.
 3. `Attempts` gives the attempts with and without borrowing
    (`classicalPreemptionStrategy`).
-4. `WalkFrom` takes the valid candidates (`Valid`, from
+4. `EvictionWalk` takes the valid candidates (`Valid`, from
    `advanceToEligible`) until the preemptor fits (`workloadQuotaFits`).
    `FillBackFrom` then puts targets back from the second-to-last one
    (`fillBackWorkloads`).
+5. With the gate, each attempt uses the partial plan (`PlanTargets`,
+   `partialPlan`):
+   - The shrink pass (`ShrinkWalk`) offers every valid candidate and puts
+     it back with `Shrunk`: the floor if it can shrink (`CanShrink`),
+     else what an eviction or a shrink in progress leaves it
+     (`InProgress`). If a victim can shrink and the preemptor fits, the
+     fill-back of the plan gives the targets.
+   - Else the walk of step 4 runs. If a victim could shrink, the eviction
+     pass (`EvictionPassTargets`) shrinks all victims and evicts the
+     targets of the walk on top, in the order of the walk, until the
+     preemptor fits.
+   - The fill-back of the plan (`PlanFillBack`) has the four passes of
+     `partialPlan.fillBack`: A (an evicted victim keeps its floor), B (an
+     evicted victim is not evicted), C (a shrunk victim keeps more, with
+     the bisection), D (a victim in progress is left out).
+   - The recompute after an overlap removes each target of the cycle
+     whole, also a partial target (`simulateOtherPreemptions` has no
+     `Reduced` copy). The fit check of the entry (`checkFits`) uses the
+     `Reduced` copy.
 
 ## The properties
 
 | Property | Kind | Rule | Origin |
 |---|---|---|---|
-| `PreemptsPerPolicy` | step property | Each eviction comes from a preemptor, and the policy of the ClusterQueue allows it. The property restates the API documentation, independent of `SatisfiesPolicy`. | upstream intent |
-| `PreemptionsStop` | liveness, without fairness | A run has a finite number of evictions: no preemption loop. | upstream intent (issue #2821) |
+| `PreemptsPerPolicy` | step property | Each eviction and each shrink request comes from a preemptor, and the policy of the ClusterQueue allows it. The property restates the API documentation, independent of `SatisfiesPolicy`. | upstream intent |
+| `PreemptionsStop` | liveness, without fairness | A run has a finite number of evictions and shrink requests: no preemption loop. | upstream intent (issue #2821) |
 | `ContractEvictionCompletesIfFair` | liveness | Under the fairness of the cleanup steps, an evicted Workload frees its quota. | upstream intent |
 | `ContractSpec` and the contract invariants | refinement | Every step is a step of `Lifecycle`. | the three-level plan |
-| `IndInv` | inductive invariant | `TypeOK`, the lemmas of the contract and the lemmas of the scheduler (`BookedLemma`, `CycleLemma`, `IssuingLemma`, `StickyLemma`). | model |
+| `RetainedWithinFloor` | invariant | A retained count is never below `minRetainedCount`. | upstream intent (the Workload webhook, KEP-975) |
+| `PartialPreemptionCompletesIfFair` | liveness | Under the fairness of `ReclaimPod`, `ReleaseReclaimedQuota` and the cleanup steps, a pending shrink frees the quota above the retained count, or the Workload is evicted or finishes. | upstream intent (`partiallyPreempt`, the integration test of PR #14590) |
+| `IndInv` | inductive invariant | `TypeOK`, the lemmas of the contract, the lemmas of the scheduler (`BookedLemma`, `CycleLemma`, `IssuingLemma`, `StickyLemma`), `ElasticLemma` (the Job of a pending elastic Workload is not done), and `RetainedWithinFloor`. | model |
 
 ## The configurations
 
 All configurations use one ResourceFlavor, counts from 1 to the largest
 count, and the open finding S1 turned off (`ReserveFits <-
 ReserveFitsWithTargets`), except the finding configuration. The numbers
-are from `make check-ci` on 2026-12-24 (GitHub Actions; a local run is
-about two times faster).
+are the TLC times from `make check-ci` on 2026-12-24 (GitHub Actions; a
+local run is about two times faster).
 
 | Configuration | Bounds | Distinct states | Time | Result |
 |---|---|---|---|---|
-| `MCPreemption.cfg` | 1 ClusterQueue (nominal quota 2), 3 Workloads with the priorities 1, 2, 3, counts 1..2, `LowerPriority` | 5,941 | 7 s | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
-| `MCPreemption.cohort.cfg` | 2 ClusterQueues (nominal quota 1 each), 3 Workloads, `reclaimWithinCohort` and `borrowWithinCohort` `LowerPriority` | 5,791 | 8 s | No error. |
-| `MCPreemption.cohort-any.cfg` | the same, `reclaimWithinCohort: Any`, `borrowWithinCohort: Never` | 6,119 | 7 s | No error. |
-| `MCPreemption.three.cfg` | 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..3 | 830,445 | 2 min 43 s (80 s local) | No error: the safety properties and `ContractSpec`. |
-| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads, with AdmissionChecks | 37,028 | 22 s | No error: `IndInv` is inductive. |
-| `MCPreemption.broken-policy.cfg` | 1 ClusterQueue, 2 Workloads, `SatisfiesPolicy <- SatisfiesAny` | 70 | 6 s | Fails on `PreemptsPerPolicy`, as expected. |
-| `MCPreemption.broken-loop.cfg` | the same | 680 | 5 s | Fails on `PreemptionsStop`: two Workloads preempt each other. |
-| `MCPreemption.broken-inductive-lemma.cfg` | the same as the inductive check, `CycleLemma <- NoLemma` | 82,661 | 50 s | Fails on `IndInv`, as expected. |
-| 7 witness configurations | 2 or 3 Workloads | 85 to 4,805 | 2 to 6 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish. |
-| `MCPreemption.finding-fit-uses-preempted-quota.cfg` | the same as `MCPreemption.three.cfg`, without the override | 37,637 | 55 s | Fails on `ContractQuotaSafety`: open finding S1. |
+| `MCPreemption.cfg` | 1 ClusterQueue (nominal quota 2), 3 Workloads with the priorities 1, 2, 3, counts 1..2, `LowerPriority` | 5,941 | 3 s | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
+| `MCPreemption.cohort.cfg` | 2 ClusterQueues (nominal quota 1 each), 3 Workloads, `reclaimWithinCohort` and `borrowWithinCohort` `LowerPriority` | 5,418 | 3 s | No error. |
+| `MCPreemption.cohort-any.cfg` | the same, `reclaimWithinCohort: Any`, `borrowWithinCohort: Never` | 5,780 | 3 s | No error. |
+| `MCPreemption.three.cfg` | 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..3 | 729,403 | 1 min 41 s | No error: the safety properties and `ContractSpec`. |
+| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads, with AdmissionChecks | 33,476 | 14 s | No error: `IndInv` is inductive. |
+| `MCPreemption.partial.cfg` | the bounds of `MCPreemption.cfg`, gate `PartialPreemption` on, "w1" is the elastic Workload with the floor 1 | 7,041 | 4 s | No error: the properties of `MCPreemption.cfg`, `RetainedWithinFloor`, `PartialPreemptionCompletesIfFair`. |
+| `MCPreemption.partial-gate-off.cfg` | the same, gate off | 5,941 | 4 s | No error. The gate off gives the same states as `MCPreemption.cfg`. |
+| `MCPreemption.partial-three.cfg` | the same, nominal quota 3, counts 1..3 | 27,274 | 8 s | No error. |
+| `MCPreemption.partial-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, gate on, "w1" is elastic | 6,334 | 3 s | No error. |
+| `MCPreemption.inductive-partial.cfg` | the bounds of `MCPreemption.inductive.cfg`, gate on, "w1" is elastic | 266,412 | 34 s | No error: `IndInv` is inductive. |
+| `MCPreemption.broken-policy.cfg` | 1 ClusterQueue, 2 Workloads, `SatisfiesPolicy <- SatisfiesAny` | 70 | 3 s | Fails on `PreemptsPerPolicy`, as expected. |
+| `MCPreemption.broken-loop.cfg` | the same | 680 | 3 s | Fails on `PreemptionsStop`: two Workloads preempt each other. |
+| `MCPreemption.broken-inductive-lemma.cfg` | the same as the inductive check, `CycleLemma <- NoLemma` | 42,725 | 25 s | Fails on `IndInv`, as expected. |
+| `MCPreemption.broken-inductive-elastic-lemma.cfg` | the same as the partial inductive check, `ElasticLemma <- NoLemma` | 331,693 | 40 s | Fails on `IndInv`: `MarkFinished` finishes an entry of the cycle. |
+| `MCPreemption.broken-floor.cfg` | 2 Workloads, gate on, floor 2, `PlanFloor <- FloorBelow` | 177 | 2 s | Fails on `RetainedWithinFloor`, as expected. |
+| `MCPreemption.broken-release.cfg` | 2 Workloads, gate on, `ReleasedCount <- ReleasedToTarget` | 207 | 2 s | Fails on `ContractRunOnlyWithinAdmission`: the ungater releases the quota of running Pods. |
+| `MCPreemption.broken-ungate-cap.cfg` | 2 Workloads, gate on, `UngateWithinRetained <- UngateAny` | 337 | 3 s | Fails on `PartialPreemptionCompletesIfFair`: the Job creates the evicted Pods again, and they start. |
+| 9 witness configurations | 2 or 3 Workloads | 70 to 4,805 | 1 to 4 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish, a partial preemption, a reservation next to a shrunk Workload. |
+| `MCPreemption.finding-fit-uses-preempted-quota.cfg` | the same as `MCPreemption.three.cfg`, without the override | 32,329 | 20 s | Fails on `ContractQuotaSafety`: open finding S1. |
 
-The correct configurations add about 4 minutes to `make check` in one
-runner, and about 1.5 minutes on this machine.
+The correct configurations add about 3.5 minutes of TLC time to
+`make check` in one runner.
 
 ## The open finding S1
 
@@ -134,8 +186,8 @@ before "w2" stops.
 
 ## Model limits
 
-Each limit removes behaviors, so TLC can miss an issue. Limit 4 also adds
-behaviors: a release can count earlier than in Kueue.
+Each limit removes behaviors, so TLC can miss an issue. Limits 3 and 6
+also add behaviors: a release can count earlier than in Kueue.
 
 1. One Cohort with one level, no borrowing limit, no lending limit, no
    Fair Sharing, no Admission Fair Sharing, no configurable preemption
@@ -143,34 +195,46 @@ behaviors: a release can count earlier than in Kueue.
    `PrioritizePreemptorWorkloads` (Alpha, off).
 2. The evictions come only from preemption. No deactivation, no deletion,
    no stop of a queue, no failed start of a Job.
-3. The key "borrows" of the entry order is exact for an entry that fits.
-   For an entry that needs preemption, the model takes both values.
-4. The nomination and the processing of an entry see the current state,
+3. The nomination and the processing of an entry see the current state,
    plus the usage that the earlier entries of the cycle booked. Kueue uses
    one snapshot for the cycle, so it sees a release during the cycle only
    in the next cycle.
-5. No second pass, no preemption gate. (The refill pass needs Fair
+4. No second pass, no preemption gate. (The refill pass needs Fair
    Sharing.)
-6. No partial preemption. See the next section.
+5. Partial preemption: at most one Workload opts in, because the
+   contract has one elastic Job. Its Job has one slot and does not
+   scale, so a shrunk Workload does not grow back (no scale-up slice).
+   The floor is at least 1: a floor of 0 needs a second PodSet. No
+   `WaitForPodsReady` (each Workload counts as ready), no MultiKueue, no
+   PodDisruptionBudget (each Pod eviction succeeds).
+6. A Pod that Kueue evicts leaves `running` at once, as in the contract.
+   The ungater counts a terminating Pod until it is terminated, so the
+   model can release the quota of a partial target earlier than Kueue.
 
-## Partial preemption: not modeled yet
+## Partial preemption
 
 At the ref, partial preemption (`PartialPreemption`, Alpha, off) applies
 only to an elastic Job with WorkloadSlices and the annotation
-`kueue.x-k8s.io/partial-preemption`. The preemptor lowers
-`psa.PartialPreemption.RetainedCount` of an admitted PodSet in place of an
-eviction (`partiallyPreempt`). Then the job reconciler evicts the Pods
-above the retained count (`reconcilePartialPreemption`), and the elastic
-ungater lowers `psa.Count` when the Pods are gone
-(`releaseReclaimedQuota`).
+`kueue.x-k8s.io/partial-preemption`. The flow has three steps:
 
-The contract has no step for this. It needs two new steps:
+1. The preemptor writes `psa.PartialPreemption.RetainedCount` and
+   `PartiallyPreempted=True` in place of an eviction (`IssuePartial`,
+   `partiallyPreempt`). The quota stays charged at the admitted count.
+2. The job reconciler evicts the Pods above the retained count
+   (`ReclaimPod`, `reconcilePartialPreemption`). The Job controller
+   creates them again, but the ungater keeps them gated
+   (`UngateWithinRetained`).
+3. The ungater lowers `psa.Count` to the Pods that still run, but not
+   below the retained count (`ReleaseReclaimedQuota`,
+   `releaseReclaimedQuota`). Then the preemptor fits.
 
-- a Kueue eviction of one Pod of a running Job (`ReclaimPod`);
-- a shrink of the admission of a Workload with a reservation, down to the
-  running Pods (`ShrinkAdmission`).
-
-`Lifecycle!CanResize` does not cover it: it changes `count`, not the
-admission. The model of the partial plan (`partialPlan`: the shrink pass,
-the eviction pass and the fill-back) also needs the elastic slots of
-`ElasticJob`. This is the next step for this spec.
+The contract got one new step for step 3: `ShrinkAdmission` in
+`Lifecycle.tla`. It lowers the admitted count of an admitted slot, and
+the running Pods must stay within the new count. Step 2 is the contract
+step `PodFail` (a Pod that an actor deletes): its comment now names
+Kueue too. The upstream evidence is PR #14590 and its integration test
+"shrinks the victim to admit a preemptor, then re-grows it once the
+preemptor leaves" (`test/integration/singlecluster/controller/jobs/job/
+job_controller_partial_preemption_test.go`): "draining the victim's
+excess Pods down to the target", then "releasing the quota by lowering
+the admitted count once drained".

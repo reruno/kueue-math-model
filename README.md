@@ -28,7 +28,7 @@ the Kueue code and to the
 | 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater, the finish of the replaced slot, and the partial scale-up (gate `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`). Refines the contract. Later: partial preemption of slots, a second elastic Job. | In progress: 8 open findings of `ElasticJob` (E1 to E4, E6 to E9), 7 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
 | 3. Features | `tla-plus/ConcurrentAdmission/`: Concurrent Admission (gate `ConcurrentAdmission`, Alpha): the variant controller, the Variant Workloads of each Parent Workload, the migration modes, the copy of the admission to the Parent, the eviction and the deactivation of Parents and Variants. Refines the contract (`docs/concurrent-admission.md`). | In progress: 5 open findings (CA1 to CA5), 7 model limits. |
-| 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Refines the contract (`docs/preemption.md`). Not yet: partial preemption. | In progress: 1 open finding (S1 of `Scheduler`, also here), 6 model limits. |
+| 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Partial preemption of one elastic Workload (gate `PartialPreemption`). Refines the contract (`docs/preemption.md`). | In progress: 1 open finding (S1 of `Scheduler`, also here), 6 model limits. |
 | 3. Features | `tla-plus/TAS/`: Topology-Aware Scheduling: the topology assignment (required and preferred levels), the TAS cache with the residual Pods, the topology ungater, node failure and node replacement, the fail-fast eviction, and the spreading rule (`TASTopologySpreading`). Refines the contract (`docs/tas.md`). | In progress: 3 open findings (T1 to T3), 8 model limits. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. CI checks the traces of Kueue main each night (`.github/workflows/trace.yml`). |
 | Later | Gobra proofs for selected Go code. | Not started. |
@@ -259,12 +259,12 @@ copy.
 | `MCLifecycle.inductive-nochecks.cfg` | the same, no AdmissionChecks | 16,356 start states | No error. |
 | `MCLifecycle.deletion.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, Workload deletion | 24,656 | No error: all invariants and properties, and `DeletionFreesQuota`. With 3 Workloads, the liveness check takes more than 10 minutes. |
 | `MCLifecycle.inductive-deletion.cfg` | 2 Workloads, quota 2, with AdmissionChecks, Workload deletion | 83,396 start states | No error. |
-| `MCLifecycle.elastic.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, with AdmissionChecks | 100,968 | No error: all invariants and properties, also `SliceChainSound` and `SafeRetirement`. |
+| `MCLifecycle.elastic.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, with AdmissionChecks | 101,192 | No error: all invariants and properties, also `SliceChainSound` and `SafeRetirement`. |
 | `MCLifecycle.inductive-elastic.cfg` | the same | 136,702 start states | No error: `IndInv` with `ElasticJobLemma` is inductive. |
 | `MCLifecycle.partial.cfg` | 3 Workloads, quota 3, counts 1..2, partial admission (`MinCount <- PartialMinCount`), no AdmissionChecks | 652,800 | No error: all invariants and properties. |
 | `MCLifecycle.inductive-partial.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission | 74,116 start states | No error. |
 | 17 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
-| 13 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. |
+| 14 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. `witness-shrink-admission` shows a shrink of an admitted slot (`ShrinkAdmission`). |
 
 `Controllers` (all open findings turned off in the correct configurations):
 
@@ -349,12 +349,15 @@ configurations; flavors `f1` and `f2` with quota 1 each, count 1):
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
 | `MCPreemption.cfg` | 1 ClusterQueue, 3 Workloads with 3 priorities, counts 1..2 | 5,941 | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
-| `MCPreemption.cohort.cfg`, `MCPreemption.cohort-any.cfg` | 2 ClusterQueues in a Cohort, 3 Workloads, two sets of policies | 5,791 and 6,119 | No error. |
-| `MCPreemption.three.cfg` | 3 ClusterQueues, 4 Workloads, counts 1..3 | 830,445 | No error: the safety properties and `ContractSpec`. |
-| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads | 37,028 | No error: `IndInv` is inductive. |
-| 3 broken configurations | 2 Workloads | 70 to 82,661 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
-| 7 witness configurations | 2 or 3 Workloads | 85 to 4,805 | Each scenario is reachable, as expected. |
-| 1 finding configuration | the same as `MCPreemption.three.cfg` | 37,637 | S1 breaks `ContractQuotaSafety`, as expected. |
+| `MCPreemption.cohort.cfg`, `MCPreemption.cohort-any.cfg` | 2 ClusterQueues in a Cohort, 3 Workloads, two sets of policies | 5,418 and 5,780 | No error. |
+| `MCPreemption.three.cfg` | 3 ClusterQueues, 4 Workloads, counts 1..3 | 729,403 | No error: the safety properties and `ContractSpec`. |
+| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads | 33,476 | No error: `IndInv` is inductive. |
+| `MCPreemption.partial.cfg`, `MCPreemption.partial-cohort.cfg`, `MCPreemption.partial-three.cfg` | partial preemption (gate on) of the elastic Workload "w1": 1 ClusterQueue, a Cohort of 2, or counts 1..3 | 7,041, 6,334 and 27,274 | No error: also `RetainedWithinFloor` and `PartialPreemptionCompletesIfFair`. |
+| `MCPreemption.partial-gate-off.cfg` | the same as `MCPreemption.partial.cfg`, gate off | 5,941 | No error: the same states as `MCPreemption.cfg`. |
+| `MCPreemption.inductive-partial.cfg` | the inductive check with the gate on | 266,412 | No error: `IndInv` is inductive. |
+| 7 broken configurations | 2 or 3 Workloads | 70 to 331,693 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
+| 9 witness configurations | 2 or 3 Workloads | 70 to 4,805 | Each scenario is reachable, as expected. |
+| 1 finding configuration | the same as `MCPreemption.three.cfg` | 32,329 | S1 breaks `ContractQuotaSafety`, as expected. |
 
 `TAS` (all open findings turned off in the correct configurations;
 `docs/tas.md` explains the topologies). The counts are from a CI run on

@@ -624,10 +624,12 @@ PodStop(j) ==
     /\ running' = [running EXCEPT ![j] = @ - 1]
     /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
 
-\* A Pod of the Job j fails, or an actor outside Kueue deletes it: the
-\* kubelet, or the taint manager after a node failure. The Pod leaves
+\* A Pod of the Job j fails, or an actor deletes it: the kubelet, the
+\* taint manager after a node failure, or Kueue, which evicts the Pods
+\* above the retained count of a partial preemption. The Pod leaves
 \* status.active. The Job controller creates a new Pod later (PodStart).
-\* The feature specs that model the nodes (TAS) need this step.
+\* The feature specs that model the nodes (TAS) and partial preemption
+\* (Preemption) need this step.
 PodFail(j) ==
     /\ j \in Jobs
     /\ running[j] > 0
@@ -686,6 +688,26 @@ ResizeSlice(w) ==
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
                    deleting, created, replFor, jobVars>>
 
+\* After a partial preemption, Kueue lowers the admitted count of the
+\* admitted slot w to n, once the running Pods of the Job are within n.
+\* The quota above n is free at once. The count of w does not change: the
+\* Job keeps its spec.parallelism, and the Pods above n stay gated.
+\* Origin: upstream intent: PR #14590
+\* (https://github.com/kubernetes-sigs/kueue/pull/14590), KEP-975. The
+\* integration test "shrinks the victim to admit a preemptor, then
+\* re-grows it once the preemptor leaves" checks "releasing the quota by
+\* lowering the admitted count once drained", and the comment of
+\* partiallyPreempt says "quota remains charged until the excess Pods
+\* terminate". The Workload webhook allows a lower count only for a
+\* pending request, and only down to the retained count.
+ShrinkAdmission(w, n) ==
+    /\ IsSlice(w) /\ admitted[w] /\ ~evicted[w] /\ ~finished[w]
+    /\ n \in 1..(admission[w] - 1)
+    /\ running[JobOf(w)] <= n
+    /\ admission' = [admission EXCEPT ![w] = n]
+    /\ UNCHANGED <<count, active, reserved, admitted, evicted, finished,
+                   deleting, created, replFor, jobVars>>
+
 \* Kueue finishes the slot w, because another slot of the Job took over
 \* (CanRetire). The cache drops the finished slot.
 RetireSlice(w) ==
@@ -719,6 +741,7 @@ DisruptionStep(w) ==
 \* The steps of the elastic Job.
 SliceStep(w) ==
     \/ Scale(w) \/ CreateSlice(w) \/ ResizeSlice(w) \/ RetireSlice(w)
+    \/ \E n \in 1..MaxCount : ShrinkAdmission(w, n)
 
 Next ==
     \/ \E w \in Workloads : ProgressStep(w) \/ DisruptionStep(w) \/ SliceStep(w)
