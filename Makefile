@@ -255,20 +255,34 @@ $(DRIFT): hack/tools/go.mod $(wildcard hack/tools/drift/*.go)
 # targets run Kueue envtest integration tests with the API server audit
 # log on, convert the log to traces (hack/tools/trace), and check each
 # trace with TLC (tla-plus/Lifecycle/MCTraceLifecycle.tla).
-# - TRACE_TREE: a Kueue worktree at the pinned ref. "make trace-tree"
-#   makes it from KUEUE, applies hack/conformance/kueue-audit.patch (the
-#   audit log of envtest) and compiles the CRDs.
+# - TRACE_REF: the Kueue commit of the tests (default: the pinned ref).
+#   KUEUE must have it. The nightly trace job sets it to Kueue main.
+# - TRACE_TREE: a Kueue source tree at TRACE_REF. "make trace-tree" makes
+#   it from KUEUE with "git archive" (default
+#   $(DRIFT_DIR)/trace-trees/<sha>, so a new pin gets a new tree), applies
+#   hack/conformance/kueue-audit.patch (the audit log of envtest) and
+#   compiles the CRDs. If TRACE_TREE exists, trace-tree only compiles the
+#   CRDs, so a Kueue worktree with the patch also works. A relative path
+#   is relative to this folder.
 # - TRACE_PKG, TRACE_FOCUS, TRACE_LABELS: the test package and the Ginkgo
 #   filters. One package at a time: the tests and TLC share TLC_LOCK.
 # - TRACE_OUT: the audit logs (audit/), the traces and the results.
+# - TRACE_KNOWN: the known mismatches (writes of the tests, not of Kueue).
+#   They do not fail trace-check. TRACE_KNOWN= shows each one as a failure.
 # For example:
+#   make trace-tree trace
 #   make trace TRACE_TREE=../branches/kueue-math-model-conformance
-TRACE_TREE   ?= $(abspath $(KUEUE)/../branches/kueue-math-model-conformance)
+TRACE_REF    ?= $(KUEUE_REF)
+TRACE_SHA     = $(shell git -C $(KUEUE) rev-parse -q --verify $(TRACE_REF)^{commit})
+TRACE_TREE   ?= $(DRIFT_DIR)/trace-trees/$(or $(TRACE_SHA),$(TRACE_REF))
+TRACE_DIR     = $(abspath $(TRACE_TREE))
 TRACE_PKG    ?= ./test/integration/singlecluster/controller/jobs/job/
 TRACE_FOCUS  ?= Interacting with scheduler
 TRACE_LABELS ?= !slow
 TRACE_OUT    ?= $(CURDIR)/states/trace
-TRACE_GO_ENV ?= GOMAXPROCS=4 GOFLAGS=-mod=vendor
+TRACE_KNOWN  ?= $(CURDIR)/hack/conformance/known-mismatches.txt
+# GOTMPDIR keeps the temporary build files on disk, as in make drift.
+TRACE_GO_ENV ?= GOMAXPROCS=4 GOFLAGS=-mod=vendor GOTMPDIR=$(DRIFT_DIR)/tmp
 KUBEBUILDER_ASSETS ?= $(lastword $(sort $(wildcard $(HOME)/.local/share/kubebuilder-envtest/k8s/*-linux-amd64)))
 TRACE        := $(CURDIR)/bin/trace
 
@@ -281,22 +295,34 @@ TRACE_COVER_FLAGS = $(if $(filter 1,$(TRACE_COVER)),-coverpkg=$(COVER_PKGS) -cov
 
 trace: trace-run trace-check
 
+# The tree gets its own empty Git repository, so that "git apply" changes
+# the files of the tree also if the tree is inside another repository.
 trace-tree:
-	@set -e; if [ ! -d $(TRACE_TREE) ]; then \
-	  git -C $(KUEUE) worktree add --detach $(TRACE_TREE) $(KUEUE_REF); \
-	  git -C $(TRACE_TREE) apply $(CURDIR)/hack/conformance/kueue-audit.patch; \
+	@set -e; t=$(TRACE_DIR); \
+	if [ ! -d $$t ]; then \
+	  sha=$(TRACE_SHA); \
+	  test -n "$$sha" || { echo "$(KUEUE) has no commit $(TRACE_REF)"; exit 2; }; \
+	  echo "== Kueue tree $$sha in $$t"; rm -rf $$t.tmp; mkdir -p $$t.tmp; \
+	  git -C $(KUEUE) archive $$sha | tar -x -C $$t.tmp; \
+	  git -C $$t.tmp init -q; \
+	  if ! git -C $$t.tmp apply $(CURDIR)/hack/conformance/kueue-audit.patch; then \
+	    rm -rf $$t.tmp; \
+	    echo "hack/conformance/kueue-audit.patch does not apply to Kueue $$sha. Update the patch (docs/conformance.md)."; \
+	    exit 1; \
+	  fi; \
+	  mv $$t.tmp $$t; \
 	fi; \
-	mkdir -p $(TRACE_TREE)/config/components/crd/_output; \
-	kubectl kustomize $(TRACE_TREE)/config/components/crd > $(TRACE_TREE)/config/components/crd/_output/crds-with-webhooks.yaml; \
-	kubectl kustomize $(TRACE_TREE)/config/components/crd/alpha > $(TRACE_TREE)/config/components/crd/_output/crds-alpha.yaml
+	mkdir -p $$t/config/components/crd/_output; \
+	kubectl kustomize $$t/config/components/crd > $$t/config/components/crd/_output/crds-with-webhooks.yaml; \
+	kubectl kustomize $$t/config/components/crd/alpha > $$t/config/components/crd/_output/crds-alpha.yaml
 
 # Run the tests with the audit log on. Each API server writes one
 # audit-*.log in $(TRACE_OUT)/audit.
 trace-run:
-	@test -d $(TRACE_TREE) || { echo "Run make trace-tree first"; exit 2; }
-	@rm -rf $(TRACE_OUT)/audit; mkdir -p $(TRACE_OUT)/audit
-	cd $(TRACE_TREE) && flock $(TLC_LOCK) env $(TRACE_GO_ENV) \
-	  KUBEBUILDER_ASSETS=$(KUBEBUILDER_ASSETS) PROJECT_DIR=$(TRACE_TREE)/ \
+	@test -d $(TRACE_DIR) || { echo "Run make trace-tree first"; exit 2; }
+	@rm -rf $(TRACE_OUT)/audit; mkdir -p $(TRACE_OUT)/audit $(DRIFT_DIR)/tmp
+	cd $(TRACE_DIR) && flock $(TLC_LOCK) env $(TRACE_GO_ENV) \
+	  KUBEBUILDER_ASSETS=$(KUBEBUILDER_ASSETS) PROJECT_DIR=$(TRACE_DIR)/ \
 	  KUEUE_AUDIT_DIR=$(TRACE_OUT)/audit KUEUE_AUDIT_POLICY=$(CURDIR)/hack/conformance/audit-policy.yaml \
 	  go test -count=1 -p 1 -timeout 60m $(TRACE_COVER_FLAGS) $(TRACE_PKG) -args \
 	  -ginkgo.focus="$(TRACE_FOCUS)" -ginkgo.label-filter="$(TRACE_LABELS)" -ginkgo.v
@@ -305,7 +331,8 @@ trace-run:
 trace-check: $(TRACE) $(TLA_JAR)
 	@rm -rf $(TRACE_OUT)/traces
 	$(TRACE) convert -audit $(TRACE_OUT)/audit -out $(TRACE_OUT)/traces
-	flock $(TLC_LOCK) $(TRACE) check -traces $(TRACE_OUT)/traces -model $(CURDIR) -jar $(TLA_JAR)
+	flock $(TLC_LOCK) $(TRACE) check -traces $(TRACE_OUT)/traces -model $(CURDIR) -jar $(TLA_JAR) \
+	  $(if $(TRACE_KNOWN),-known $(TRACE_KNOWN))
 
 # Layer 4 of docs/conformance.md: test generation. TLC writes the state
 # graph of TESTGEN_CFG, and hack/tools/trace gen writes one Ginkgo entry
@@ -313,7 +340,7 @@ trace-check: $(TRACE) $(TLA_JAR)
 # "make testgen-run" runs the generated tests with the audit log and the
 # coverage on, then checks their traces (layer 3).
 TESTGEN_CFG   ?= tla-plus/Lifecycle/TestgenLifecycle.cfg
-TESTGEN_FILE  ?= $(TRACE_TREE)/$(TRACE_PKG)/zz_conformance_generated_test.go
+TESTGEN_FILE  ?= $(TRACE_DIR)/$(TRACE_PKG)/zz_conformance_generated_test.go
 TESTGEN_QUOTA := $(shell sed -n 's/^ *Quota = \([0-9]*\).*/\1/p' $(TESTGEN_CFG))
 
 testgen: $(TRACE) $(TLA_JAR)
@@ -326,7 +353,7 @@ testgen: $(TRACE) $(TLA_JAR)
 
 testgen-run:
 	$(MAKE) trace-run TRACE_FOCUS="Conformance generated" TRACE_LABELS= TRACE_COVER=1
-	cd $(TRACE_TREE) && go tool cover -func=$(TRACE_OUT)/cover.out > $(TRACE_OUT)/cover.txt; tail -1 $(TRACE_OUT)/cover.txt
+	cd $(TRACE_DIR) && go tool cover -func=$(TRACE_OUT)/cover.out > $(TRACE_OUT)/cover.txt; tail -1 $(TRACE_OUT)/cover.txt
 	$(MAKE) trace-check
 
 trace-test:

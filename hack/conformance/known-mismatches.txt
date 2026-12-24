@@ -1,0 +1,20 @@
+# The known mismatches of the trace check (docs/conformance.md, layer 3).
+#
+# Each line is a Go regular expression. "trace check -known" matches it
+# against the detail of a mismatch: its lines joined with " | ". A known
+# mismatch does not fail the check. Each expression names the namespace
+# prefix of the tests and all the variables that the write changes, so that
+# another write of the same tests is still a new mismatch.
+#
+# The tests in the namespaces "core-" and "unscheduled-" of the batch/v1
+# Job package run without the Kueue scheduler. They write the Workload
+# status themselves (test/util/integration: SetQuotaReservation). These
+# writes are not writes of Kueue.
+
+# The test writes QuotaReserved and status.admission without Admitted.
+# The Kueue scheduler writes both conditions in one patch (Reserve).
+^no step of Lifecycle explains write \d+: patch Workload/status (core|unscheduled)-[a-z0-9]{5}/\S+ \| reserved\[w\d+\]: FALSE -> TRUE \| admission\[w\d+\]: 0 -> \d+$
+
+# The test removes the reservation (SetQuotaReservation with nil) of an
+# admitted Workload, without an eviction.
+^no step of Lifecycle explains write \d+: patch Workload/status core-[a-z0-9]{5}/\S+ \| reserved\[w\d+\]: TRUE -> FALSE \| admission\[w\d+\]: \d+ -> 0 \| admitted\[w\d+\]: TRUE -> FALSE$

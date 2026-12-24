@@ -17,6 +17,9 @@ type result struct {
 	trace  Trace
 	ok     bool
 	detail []string
+	// known is the pattern of the allow-list that matches the mismatch, or
+	// "" (see readKnown).
+	known string
 }
 
 var (
@@ -32,7 +35,15 @@ func cmdCheck(args []string) (int, error) {
 	jar := fs.String("jar", "", "tla2tools.jar")
 	heap := fs.String("heap", "512m", "the Java heap of each TLC run")
 	work := fs.String("work", "", "the work directory (default: <traces>/tlc)")
+	knownFile := fs.String("known", "", "a file of known mismatches (see readKnown); a known mismatch does not fail the check")
 	fs.Parse(args)
+	var known []*regexp.Regexp
+	if *knownFile != "" {
+		var err error
+		if known, err = readKnown(*knownFile); err != nil {
+			return 0, err
+		}
+	}
 	if *work == "" {
 		*work = filepath.Join(*traces, "tlc")
 	}
@@ -53,7 +64,11 @@ func cmdCheck(args []string) (int, error) {
 		}
 		status := "ok"
 		if !r.ok {
+			r.known = matchKnown(r.detail, known)
 			status = "MISMATCH"
+			if r.known != "" {
+				status = "KNOWN"
+			}
 		}
 		fmt.Printf("%-40s %-8s %3d writes  %s\n", t.Header.Trace, t.Header.Scope, len(t.Lines)-1, status)
 		for _, d := range r.detail {
@@ -67,11 +82,49 @@ func cmdCheck(args []string) (int, error) {
 		return 0, err
 	}
 	for _, r := range results {
-		if !r.ok {
+		if !r.ok && r.known == "" {
 			return 1, nil
 		}
 	}
 	return 0, nil
+}
+
+// readKnown reads a file of known mismatches: one Go regular expression on
+// each line. Empty lines and lines that start with "#" are comments. A
+// mismatch is known if one expression matches its detail lines, joined with
+// " | ", for example:
+//
+//	no step of Lifecycle explains write 4: update Workload/status ns-x/wl | reserved[w1]: FALSE -> TRUE
+func readKnown(path string) ([]*regexp.Regexp, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []*regexp.Regexp
+	for i, l := range strings.Split(string(data), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		re, err := regexp.Compile(l)
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, i+1, err)
+		}
+		out = append(out, re)
+	}
+	return out, nil
+}
+
+// matchKnown returns the first expression that matches the detail of a
+// mismatch, or "".
+func matchKnown(detail []string, known []*regexp.Regexp) string {
+	text := strings.Join(detail, " | ")
+	for _, re := range known {
+		if re.MatchString(text) {
+			return re.String()
+		}
+	}
+	return ""
 }
 
 // checkOne runs TLC on MCTraceLifecycle with the data of one trace.
@@ -146,24 +199,31 @@ func interpret(t Trace, out, outPath string) result {
 
 func summary(results []result) string {
 	var b strings.Builder
-	writes, bad, full := 0, 0, 0
+	writes, bad, known, full := 0, 0, 0, 0
 	for _, r := range results {
 		writes += len(r.trace.Lines) - 1
 		if !r.ok {
 			bad++
+		}
+		if r.known != "" {
+			known++
 		}
 		if r.trace.Header.Scope == "full" {
 			full++
 		}
 	}
 	fmt.Fprintf(&b, "\n# Trace check results\n\n")
-	fmt.Fprintf(&b, "%d traces (%d with the quota check), %d writes, %d mismatches.\n\n", len(results), full, writes, bad)
+	fmt.Fprintf(&b, "%d traces (%d with the quota check), %d writes, %d mismatches (%d known, %d new).\n\n", len(results), full, writes, bad, known, bad-known)
 	fmt.Fprintf(&b, "| Trace | Scope | Workloads | Writes | Result |\n|---|---|---|---|---|\n")
 	for _, r := range results {
 		res := "ok"
 		if !r.ok {
 			res = strings.Join(r.detail, "<br>")
 		}
+		if r.known != "" {
+			res = "known (`" + r.known + "`): " + res
+		}
+		res = strings.ReplaceAll(res, "|", "\\|")
 		fmt.Fprintf(&b, "| %s | %s | %d | %d | %s |\n", r.trace.Header.Trace, r.trace.Header.Scope,
 			len(r.trace.Header.Workloads), len(r.trace.Lines)-1, res)
 	}
