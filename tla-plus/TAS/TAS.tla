@@ -830,10 +830,13 @@ AssignmentShape ==
 \* count on the node and its bound Pods there; the bound Pods of the other
 \* Workloads use their slots. If this fails, Kueue admitted a Workload to
 \* a node where kube-scheduler cannot bind its Pods.
-\* Origin: model requirement, from the intent of TASResidualPodAccounting
-\* (https://github.com/kubernetes-sigs/kueue/pull/16339: TAS charges the
-\* bound Pods after their reservation ends, so that the next snapshot does
-\* not see used capacity as free).
+\* Origin: upstream intent in the code. The TAS snapshot fits each
+\* assignment in the free capacity of each node (leafCapacity.freeCapacity
+\* minus tasUsage in pkg/cache/scheduler/tas_flavor_snapshot.go), and
+\* TASResidualPodAccounting
+\* (https://github.com/kubernetes-sigs/kueue/pull/16339) charges the bound
+\* Pods after their reservation ends, so that the next snapshot does not
+\* see used capacity as free.
 Demand(n) ==
     SumOver([w \in Workloads |->
                 IF Contract!Charged(w) THEN Max(assign[w][n], Bound(w, n)) ELSE Bound(w, n)],
@@ -849,9 +852,10 @@ PodsWithinAssignment ==
 
 \* An unhealthy node entry exists only for a Workload with a reservation:
 \* each release of the reservation also resets it.
-\* Origin: model requirement, by analogy with the eviction
-\* (workload.prepareForEviction resets status.unhealthyNodes). A stale
-\* entry makes the next admission on that node need a second pass.
+\* Origin: upstream intent in the code. Each eviction resets
+\* status.unhealthyNodes (workload.prepareForEviction calls
+\* resetUnhealthyNodes in pkg/workload/evict.go). A stale entry makes the
+\* next admission on that node need a second pass.
 NoStaleUnhealthyNode ==
     \A w \in Workloads : unhealthy[w] # NoNode /\ ~finished[w] => reserved[w]
 
