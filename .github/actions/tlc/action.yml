@@ -16,9 +16,11 @@ inputs:
 runs:
   using: composite
   steps:
+    # Zulu, not Temurin: on 2026-12-24 the Adoptium API (api.adoptium.net),
+    # which setup-java needs for Temurin, was offline.
     - uses: actions/setup-java@v6
       with:
-        distribution: temurin
+        distribution: zulu
         java-version: "25"
     - uses: actions/cache@v6
       with:
