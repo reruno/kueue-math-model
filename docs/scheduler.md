@@ -1,0 +1,194 @@
+# The Scheduler subsystem
+
+`tla-plus/Scheduler/` models the quota decision of the Kueue scheduler for
+one scheduling cycle, and its effects on the Workloads. It is a spec of
+level 3: it refines the contract `Lifecycle` (`ContractSpec`). The header
+of `tla-plus/Scheduler/Scheduler.tla` is the reference. This page gives a
+summary for a reader who learns the spec.
+
+Kueue ref: `kubernetes-sigs/kueue` at
+[`e79c27d20973ccf21853e6f220e5789a8e42dab4`](https://github.com/kubernetes-sigs/kueue/tree/e79c27d20973ccf21853e6f220e5789a8e42dab4).
+Feature gates: the defaults of that ref. These gates change the
+scheduler:
+
+| Gate | State | Effect in the model |
+|---|---|---|
+| `PartialAdmission` | Beta, on | A PodSet with a `minCount` can get a smaller count. |
+| `FlavorFungibility` | Beta, on | `whenCanBorrow` and `whenCanPreempt` select when the scan goes to the next flavor. |
+| `FlavorFungibilityPreserveScanProgress` | Beta, on | The scan can start after the flavors that an earlier cycle tried (model limit 4). |
+| `PrioritySortingWithinCohort` | on | The entries are sorted by the borrowing level, then by the priority. |
+| `RecomputeAssignmentUponPreemptionTargetsOverlap` | Beta, on | On an overlap of the targets, the scheduler computes the assignment again. A Fit becomes a DeferredFit. |
+| `PrioritizePreemptorWorkloads`, `ConfigurablePreemptionLimits`, `FairSharingRefill`, `ConcurrentAdmission` | off | Not modeled. |
+
+## What the spec covers
+
+- ClusterQueues in a Cohort, and a hierarchical Cohort: the quota tree of
+  `pkg/cache/scheduler/resource_node.go` (`SubtreeQuota`, the local
+  quota, `available`, `potentialAvailable`).
+- Nominal quota, borrowing, `borrowingLimit` and `lendingLimit`.
+- More than one ResourceFlavor, the flavor assigner
+  (`fitsResourceQuota`, the preemption oracle, `isPreferred`,
+  `shouldTryNextFlavor`) and flavor fungibility.
+- Partial admission: the binary search of `PodSetReducer` over the counts
+  from `minCount` to `count`.
+- The decision NoFit, Fit or Preempt for each head, the order of the
+  entries, and `processEntry`: the fit check with the earlier preemption
+  targets removed, the reservation of capacity for a preemptor without
+  candidates, the recompute on an overlap, the skip of an entry that no
+  longer fits, and the booking of the usage in the snapshot.
+- The admission: the scheduler assumes the Workload in the cache, and a
+  separate step writes the reservation (the async admission patch).
+- The Job: start with `parallelism` set to the admitted count
+  (`Job.RunWithPodSetsInfo`), stop with the count restored
+  (`Job.RestorePodSetsInfo`), and the Pods.
+
+The choice of the preemption targets belongs to the Preemption spec. Here,
+a target set is any minimal set of candidates that makes the request fit
+(model limit 2).
+
+## Why this level of abstraction
+
+- A scheduling cycle is one atomic step (`Cycle`). The scheduler reads a
+  snapshot, and only the scheduler adds usage to the cache. The other
+  events in a cycle only free quota, and the snapshot does not see them.
+  So an atomic cycle covers the quota decisions of all interleavings.
+- Each component sees the current state, as in `Lifecycle`. The informer
+  lag, the patch errors, deactivation and the event handler are in
+  `Controllers`. `Scheduler` does not extend `Controllers`, because the
+  state space of `Controllers` is large, and the quota decision does not
+  need it.
+- The scheduler cache is derived (rule 9): `grant[w]` and `flavor[w]` are
+  the cache entry of `w`. The usage of each ClusterQueue and Cohort comes
+  from the entries.
+- The setup is one constant record (`Setup`): the tree, the quotas, the
+  Workloads and the policies. A configuration selects one setup from
+  `MCScheduler.tla`.
+
+## Variables: the facts that Kueue tracks
+
+| Variable | Fact |
+|---|---|
+| `reserved[w]` | `w` has `QuotaReserved` (the admission patch committed). |
+| `admission[w]` | The Pod count in `status.admission` of `w`. |
+| `evicted[w]` | `w` has `Evicted=True`. |
+| `finished[w]` | `w` has `Finished=True`. |
+| `suspended[w]` | The Job of `w` is suspended. |
+| `jobDone[w]` | The Job of `w` is complete. |
+| `parallelism[w]` | `spec.parallelism` of the Job of `w`. |
+| `running[w]` | The running Pods of the Job of `w`. |
+| `grant[w]` | The Pod count of the cache entry of `w` (0 if no entry). |
+| `flavor[w]` | The ResourceFlavor of the cache entry of `w`. |
+
+## Actions: the possible next events
+
+| Action | Kueue event |
+|---|---|
+| `Cycle` | One scheduling cycle: the heads, the nomination, the order, `processEntry` for each entry. The scheduler assumes each entry in the mode Fit in the cache. |
+| `Patch(w)` | The async admission patch of `w` commits: `QuotaReserved` and `status.admission`. |
+| `Evict(w)` | A preemption or another eviction of `w` (only with `Setup.evictions`). |
+| `StartJob(w)`, `StopJob(w)` | The job reconciler starts or stops the Job, and sets or restores `parallelism`. |
+| `PodStart(w)`, `PodStop(w)`, `JobComplete(w)` | The Pods and the Job controller. |
+| `ReleaseAfterEviction(w)`, `MarkFinished(w)` | The quota of `w` becomes free, and the cache entry goes away. |
+| `Terminate` | All Workloads are finished: the model stutters (rule 15). |
+
+## Properties
+
+| Property | Kind | Rule |
+|---|---|---|
+| `CohortQuotaSafety` | invariant | The cache usage of the ClusterQueues of a tree is never more than the subtree quota of the root. |
+| `BorrowingLimitSafety` | invariant | A node never uses more than its subtree quota plus its `borrowingLimit`. |
+| `LendingLimitSafety` | invariant | The other ClusterQueues of a tree never use the quota that a ClusterQueue does not lend (`nominal - lendingLimit`). |
+| `GrantWithinBounds` | invariant | A cache entry has a flavor and a count from `minCount` to `count`. |
+| `CacheCoversReservations` | invariant | The cache has an entry with the admitted count for each reservation that is not finished. A finished Workload has no entry. |
+| `IndInv` | inductive invariant | The contract lemmas, the two lemmas above, and the three quota rules. |
+| The contract | refinement and invariants | `ContractSpec`, `QuotaSafety`, `CapacitySafety`, `RunOnlyWithinAdmission`, `RunOnlyWhenAdmitted`, `ConditionsConsistent`, `FinishedIsTerminal`, `UnchargeOnlyWhenDrained`, `Progress`. |
+
+## The change of the contract
+
+Partial admission needed a change of `Lifecycle`:
+
+- The new operator `MinCount(w)` is the smallest count that the scheduler
+  can admit. It is `count[w]` by default, so the other specs do not
+  change. A configuration with partial admission replaces it
+  (`MinCount <- [Lifecycle] MinCountOf`).
+- A reservation can have an admission from `MinCount(w)` to `count[w]`.
+- `StartJob` sets `parallelism` to the admitted count, and `StopJob`
+  restores the count, for a Workload that is not an elastic slot.
+- `TypeOK` and `AdmissionLemma` allow and check the new values.
+- New configurations: `MCLifecycle.partial.cfg`,
+  `MCLifecycle.inductive-partial.cfg` and
+  `MCLifecycle.witness-partial-run.cfg`.
+
+## Configurations
+
+The setups are in `MCScheduler.tla`:
+
+- `SetupFlat`: one Cohort with `cqA` and `cqB`, two flavors, three
+  Workloads. `cqA` has a `borrowingLimit` for `f1`, preempts in its queue
+  and reclaims any borrowed quota. `cqB` lends nothing for `f1`, cannot
+  borrow `f2`, and can preempt while it borrows. `w1` can get a partial
+  admission.
+- `SetupThree`: one Cohort with three ClusterQueues and one flavor. The
+  setup of the finding S1.
+- `SetupTree`: a hierarchical Cohort with a Cohort that has its own
+  quota and a Cohort with a `borrowingLimit`.
+
+| Configuration | Setup | Distinct states | Result |
+|---|---|---|---|
+| `MCScheduler.cfg` | `SetupFlat`, with evictions | 6,620 | No error: 5 Scheduler invariants, `IndInv`, the contract invariants, `ContractSpec` and 2 step properties. |
+| `MCScheduler.three.cfg` | `SetupThree` | 40,900 | No error. |
+| `MCScheduler.tree.cfg` | `SetupTree` | 2,720 | No error. |
+| `MCScheduler.progress.cfg` | `SetupFlat`, no evictions, `FairSpec` | 424 | No error: `ContractProgress`. |
+| `MCScheduler.inductive.cfg` | `SetupFlat` with 2 Workloads | 5,368 start states | No error: `IndInv` is inductive. |
+| 5 broken configurations | `SetupFlat` or `SetupInd` | 2 to 34,554 | Each fails on its own property, as expected. `broken-inductive-lemma` removes the lemma `GrantWithinBounds`. |
+| 6 witness configurations | `SetupFlat` or `SetupTree` | 2 to 117 | Each scenario is reachable: borrowing, partial admission, the second flavor, a Job that runs with a partial admission, a Cohort that borrows from its parent, two admissions in one cycle. |
+| `MCScheduler.finding-fit-after-other-preemptions.cfg` | `SetupThree`, S1 on | 97 | Fails on `CohortQuotaSafety`, as expected. |
+
+## Open finding S1
+
+`FitsRemoves`: the fit check of an entry in the mode Fit also removes the
+targets of the earlier entries of the cycle
+(`simulatePreemptions`). A preemptor books only its own usage, but the
+later entries see the full usage of its victim as free. With three
+ClusterQueues, two Fit entries can then use the quota that the victim
+still holds:
+
+1. The scheduler admits `x` (2 cpu) in `cqA`. The Cohort has 4 cpu.
+2. In one cycle, `e1` (`cqA`, 1 cpu) preempts `x`, and books 1 cpu.
+3. `e0` (`cqB`, 1 cpu) fits with `x` removed. The scheduler admits it.
+4. `e2` (`cqC`, 2 cpu) fits with `x` removed. The scheduler admits it.
+5. The cache charges `x`, `e0` and `e2`: 5 cpu of 4.
+
+A Go unit test at the pinned ref gives the same result. The draft report
+is `findings/2026-12-24-scheduler-fit-after-other-preemptions.md`. The
+correct configurations turn S1 off with `FitsRemovesIfPreempting`, and
+`make findings` checks it.
+
+## Model limits
+
+The header of `Scheduler.tla` lists them. In short:
+
+1. One resource, one PodSet, one resource group. All ClusterQueues list
+   the flavors in the same order.
+2. The preemption targets are any minimal set of candidates. The candidate
+   rules are a superset of the classical rules.
+3. The heads are any set with at most one Workload for each ClusterQueue.
+   The FIFO timestamps are free.
+4. The flavor scan state is free (a superset of the code).
+5. Not modeled: fair sharing and AFS, TAS, DRA, second passes, Concurrent
+   Admission, elastic jobs, AdmissionChecks, deactivation, Workload
+   deletion, WaitForPodsReady, preemption limits, the refill pass, and a
+   failed admission patch.
+6. A Job cannot fail to start, and the LocalQueue is never stopped.
+
+## Operators that other specs can share
+
+These operators are local to `Scheduler.tla` now (rule 4). Move them to a
+shared module when a second spec uses them, for example `Preemption`:
+
+- The quota tree: `SQ`, `LQ`, `PotentialAvailable`, `NodeUsage`,
+  `LocalAvailable`, `ParentShare`, `AvailableOf`, `Available`,
+  `BorrowingWith`, `LowestSubtree`.
+- The snapshot: `CacheUsage`, `SimRemove`.
+- The preemption candidates: `Candidate`, `TargetSets`.
+- The pattern of one `Setup` record for each configuration.

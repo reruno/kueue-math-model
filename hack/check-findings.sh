@@ -1,7 +1,8 @@
 #!/bin/sh
-# Check which open findings each configuration of Controllers and
-# ElasticJob keeps on (the headers of tla-plus/Controllers/Controllers.tla
-# and tla-plus/ElasticJob/ElasticJob.tla list the findings):
+# Check which open findings each configuration of Controllers, ElasticJob
+# and Scheduler keeps on (the headers of tla-plus/Controllers/Controllers.tla,
+# tla-plus/ElasticJob/ElasticJob.tla and tla-plus/Scheduler/Scheduler.tla
+# list the findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -11,7 +12,7 @@
 set -e
 cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler/MCScheduler*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -19,6 +20,13 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
     /^[A-Z]/ { inv = 0 }
     inv && $1 == "PodCapacitySafety" { podcap = 1 }
     END {
+      # The findings of Scheduler (S1). The other findings are not in its
+      # configurations.
+      if (FILENAME ~ /MCScheduler/) {
+        if (ov["FitsRemoves"] != "FitsRemovesIfPreempting") f = f " S1"
+        print f
+        exit
+      }
       # 1 and 6: DropFromCache. The override of 6 also needs
       # RequeueOnPatchFailAlways. Another variant of DropFromCache is a
       # broken variant: it turns 1 off.
