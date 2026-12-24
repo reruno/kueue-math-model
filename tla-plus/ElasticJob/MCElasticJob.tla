@@ -46,11 +46,27 @@ ElasticStart(n) == ElasticInit /\ parallelism[EJ] = n
 ElasticStart1 == ElasticStart(1)
 ElasticStart2 == ElasticStart(2)
 
+\* The start of the configurations of the partial scale-up: ElasticStart(n),
+\* and each Workload that is not a slot has the count 1. The partial
+\* scale-up needs such a Workload: with only the slots, the full count of
+\* a slot always fits (MaxCount <= Quota, and the new slot gets the charge
+\* of the slot that it replaces as a credit). With the count 1, the other
+\* Workload leaves room for a smaller count of a slot.
+PartialStart(n) == ElasticStart(n) /\ \A w \in Contract!NonSlices : count[w] = 1
+PartialStart1 == PartialStart(1)
+PartialStart2 == PartialStart(2)
+PartialStart3 == PartialStart(3)
+
+\* No Workload is evicted or inactive. A state constraint of the broken and
+\* finding configurations of the partial scale-up: their scenarios need
+\* no eviction and no deactivation.
+Undisrupted == \A w \in Workloads : ~evicted[w] /\ active[w]
+
 \* State constraint of MCElasticJob.witness-scale-down-replacement.cfg: the
 \* runs of ShortRun without an eviction and without a deactivation. The
 \* scenario of the witness needs neither. With three Pods, the search to
 \* its depth (20 states) took more than 30 minutes without the constraint.
-UndisruptedShortRun == ShortRun /\ \A w \in Workloads : ~evicted[w] /\ active[w]
+UndisruptedShortRun == ShortRun /\ Undisrupted
 
 -----------------------------------------------------------------------------
 (* Contract overrides *)
@@ -78,6 +94,18 @@ FinishWhenAdmitted(r) ==
     ~\E v \in Slots :
         /\ replFor[v] = r
         /\ reserved[v] /\ ~admitted[v] /\ ~evicted[v] /\ ~finished[v]
+
+\* The job reconciler reads minCount from the current Workload, as
+\* JobReadsCurrent (finding 11 of Controllers off).
+JobReadsCurrentMin(w) == minCount[w]
+
+\* The floor of the partial scale-up is the admitted count of the
+\* replaced slot, not capped at its count: the Pods above the count can
+\* still run (open finding E9 off).
+ReducerFloorAdmitted(w) ==
+    IF MustGrow(w)
+    THEN Min(CacheCopy(replFor[w]).admission, seen[w].count)
+    ELSE seenMin[w]
 
 \* The ungater removes the gate only while the Job runs.
 UngateWhenJobRuns == ~suspended[EJ]
@@ -142,5 +170,20 @@ NoTakeOverOfEvicted ==
         /\ r # NoSlice /\ reserved[w] /\ ~finished[w] /\ finished[r] /\ evicted[r]
         /\ count[w] < admission[r]
         /\ running[EJ] > admission[w]
+
+\* A new slot is admitted with fewer Pods than its count: a partial
+\* scale-up.
+NoPartialScaleUp ==
+    ~\E w \in Slots :
+        replFor[w] # NoSlice /\ admitted[w] /\ ~finished[w] /\ admission[w] < count[w]
+
+\* A scale-up probe is admitted: Kueue created a new slot for the full
+\* count of a slot that was admitted with fewer Pods (probeLvl).
+NoProbeAdmitted == ~\E w \in Slots : probeLvl[w] # 0 /\ admitted[w]
+
+\* The job reconciler must change the count of the selected slot, and the
+\* API server rejects the update: the new count is below the minCount
+\* (issue #19351).
+NoRejectedResize == ~(Kind = "resize" /\ ~ResizeAccepted(Sel, parallelism[EJ]))
 
 =============================================================================

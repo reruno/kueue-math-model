@@ -67,7 +67,10 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
       if (c["WorkloadDeletion"] != "FALSE" && c["StopWaitsForPods"] != "TRUE") f = f " 8"
       if (c["CQDeletion"] != "FALSE" && ov["CQAcceptsAssume"] != "CQAcceptsAssumeIfActive") f = f " 9"
       if (c["WaitForPodsReady"] != "FALSE" && ov["PreemptDT"] != "PreemptKeepsDT") f = f " 10"
-      if (ov["JobCopy"] != "JobReadsCurrent") f = f " 11"
+      # 11 in ElasticJob with PartialScaleUp: the job reconciler also reads
+      # minCount from its copy (JobCopyMin).
+      if (ov["JobCopy"] != "JobReadsCurrent" ||
+          (c["PartialScaleUp"] == "TRUE" && ov["JobCopyMin"] != "JobReadsCurrentMin")) f = f " 11"
       if (ov["PreemptApplies"] != "PreemptAppliesIfNotFinished") f = f " 12"
       if (ov["PreemptAdmitted"] != "PreemptKeepsAdmitted") f = f " 13"
       if (ov["PreemptAppliesToReleased"] != "PreemptAppliesIfReserved") f = f " 14"
@@ -86,7 +89,7 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         print f
         exit
       }
-      # The findings of ElasticJob (E1 to E4, E6 to E8). The override of E2
+      # The findings of ElasticJob (E1 to E4, E6 to E9). The override of E2
       # for the admission patch also turns finding 2 off. E8 needs
       # AdmissionChecks. E7 needs E8, so a configuration with E7 on counts
       # E7 only.
@@ -101,6 +104,8 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         if (e7) f = f " E7"
         if (c["AdmissionChecks"] != "FALSE" && !e7 &&
             ov["FinishOnReservation"] != "FinishWhenAdmitted") f = f " E8"
+        # E9 needs PartialScaleUp.
+        if (c["PartialScaleUp"] == "TRUE" && ov["ReducerFloor"] != "ReducerFloorAdmitted") f = f " E9"
       }
       print f
     }' "$cfg")

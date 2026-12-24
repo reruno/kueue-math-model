@@ -25,7 +25,7 @@ the Kueue code and to the
 |---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
 | 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
-| 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater and the finish of the replaced slot. Refines the contract. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | In progress: 5 open findings of `ElasticJob` (E1 to E4, E6), 6 model limits (see `docs/roadmap.md`). |
+| 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater, the finish of the replaced slot, and the partial scale-up (gate `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`). Refines the contract. Later: partial preemption of slots, a second elastic Job. | In progress: 8 open findings of `ElasticJob` (E1 to E4, E6 to E9), 7 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
 | 3. Features | `tla-plus/ConcurrentAdmission/`: Concurrent Admission (gate `ConcurrentAdmission`, Alpha): the variant controller, the Variant Workloads of each Parent Workload, the migration modes, the copy of the admission to the Parent, the eviction and the deactivation of Parents and Variants. Refines the contract (`docs/concurrent-admission.md`). | In progress: 5 open findings (CA1 to CA5), 7 model limits. |
 | 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Refines the contract (`docs/preemption.md`). Not yet: partial preemption. | In progress: 1 open finding (S1 of `Scheduler`, also here), 6 model limits. |
@@ -199,9 +199,10 @@ line with the measured time.
 
 Results at the current commit (2026-12-24), on a machine with 24 threads
 and the default variables. A correct configuration with a `\* long:` line
-is a long configuration, and `make check` skips it. There are 6 long
+is a long configuration, and `make check` skips it. There are 7 long
 configurations: `MCControllers.three-deactivation-111.cfg` and
 `MCControllers.three-deactivation-122.cfg`, `MCElasticJob.start1.cfg`,
+`MCElasticJob.partial-start1.cfg`,
 `MCConcurrentAdmission.two.cfg`, and `MCControllers.watch.cfg` and
 `MCControllers.watch-checks.cfg`. On the slow CI runner, the longest
 one takes about 13 minutes (see "The time of a CI job").
@@ -279,9 +280,11 @@ copy.
 | `MCElasticJob.progress.cfg` | the same, no disruptions (`ElasticProgressSpec`) | 730 | No error: `ContractJobCompletionFreesQuota`, `ContractProgress` and no deadlock. |
 | `MCElasticJob.errors-start1.cfg` | the same as `MCElasticJob.start1.cfg`, with patch failures and 2 changes of `parallelism`, no deactivation by the user (`CONSTRAINT AllActive`) | 146,925 | No error (1 min 1 s in CI run 51653410181). Before the fix of `KeptAdmission` (2026-12-24), it broke `ContractRunOnlyWithinAdmission` at depth 31: a preemption evicts the old slot, and Kueue finishes it while its Pods run. Upstream intends this order (PR #15661), so the contract changed (`docs/check-performance.md`, step 11). |
 | `MCElasticJob.errors-start2.cfg` | the same, `parallelism` 2 at the start | 46,707 | No error. |
+| `MCElasticJob.partial-start1.cfg` (long) | the partial scale-up (`PartialScaleUp = TRUE`): the elastic Job with 2 slots and the Workload `a` of another Job (count 1), quota 2, counts 1..2, 1 change of `parallelism`, `parallelism` 1 at the start, no deactivation by the user (`CONSTRAINT AllActive`) | 724,967 | No error: the same properties as `MCElasticJob.small.cfg`. 7 min 12 s in CI run 51660130419. |
+| `MCElasticJob.partial-start2.cfg` | the same, `parallelism` 2 at the start | 33,596 | No error. |
 | 1 broken configuration | the bounds of `MCElasticJob.small.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
-| 4 witness configurations | the bounds of `MCElasticJob.small.cfg`, 3 Pods for `witness-scale-down-replacement`, or the bounds of `MCElasticJob.errors-start1.cfg` for `witness-take-over-evicted` | about 2,600 to 110,000 | Each scenario is reachable, as expected. |
-| 7 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7 and E8, or `ElasticProgressSpec` for E6 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
+| 7 witness configurations | the bounds of `MCElasticJob.small.cfg`, 3 Pods for `witness-scale-down-replacement`, the bounds of `MCElasticJob.errors-start1.cfg` for `witness-take-over-evicted`, or the bounds of `MCElasticJob.partial-start1.cfg` for `witness-partial-scale-up` and `witness-probe-admitted` | 4 to 110,000 | Each scenario is reachable, as expected. `witness-partial-scale-up` shows a slot that the scheduler admits with fewer Pods. `witness-rejected-resize` shows a scale-down that the API server rejects. |
+| 8 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7 and E8, `ElasticProgressSpec` for E6, or the partial scale-up with quota 3 and counts 1..3 for E9 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
 
 `Scheduler` (open finding S1 turned off in the correct configurations;
 `docs/scheduler.md` explains the setups):
@@ -395,11 +398,12 @@ details.
 
 ### Open findings of `ElasticJob`
 
-`ElasticJob` models the code of the elastic jobs. In 7 cases, the code
+`ElasticJob` models the code of the elastic jobs. In 8 cases, the code
 breaks the contract or a model requirement. The header of
 `tla-plus/ElasticJob/ElasticJob.tla` explains each case. The reports are
 local drafts in `findings/`. Each trace uses the slots s1 and s2 of one
-Job, with quota 2.
+Job, with quota 2. The trace of E9 also uses the Workload a of another
+Job, with quota 3.
 
 | # | Finding configuration | Trace (sequence of events) | Rule that fails |
 |---|---|---|---|
@@ -410,6 +414,7 @@ Job, with quota 2.
 | E6 | `finding-done-job-keeps-slot` | s1 is admitted with an admission below its count, and the job reconciler creates s2 to replace it. The Job runs on s1 and completes. The job reconciler finishes s2, the slot that `EnsureWorkloadSlices` returns. Then it returns no slot, so it finishes nothing, and s1 keeps its quota for good. | `ContractJobCompletionFreesQuota` |
 | E7 | `finding-unreserve-new-slot` | s1 is admitted, and the Job runs one Pod. s2 replaces s1 and gets a reservation, but its AdmissionChecks are not Ready. Kueue finishes s1 (finding E8). A user stops the LocalQueue, and the Workload reconciler removes the reservation of s2. The Pod still runs with no charged slot. | `ContractRunOnlyWithinAdmission` |
 | E8 | `finding-finish-before-checks` | s1 is admitted, and the Job runs. The user scales the Job up, and the job reconciler creates s2 to replace s1. The admission patch of s2 reserves quota, but the AdmissionChecks of s2 are not Ready. The goroutine of the admission finishes s1. The Job runs, and no slot with a charge is admitted or evicted. The rule for elastic jobs is open upstream (https://github.com/kubernetes-sigs/kueue/issues/9015). | `ContractRunOnlyWhenAdmitted` |
+| E9 | `finding-partial-floor-capped` | The gate of the partial scale-up is on. s1 is admitted with 3 Pods, and the ungater ungates 3 Pods. The user scales the Job down to 1, and the job reconciler changes the count of s1 in place: s1 now charges 1 unit, and 3 Pods still run. The scheduler assumes a (1 unit). The user scales the Job up to 3 before the Job controller deletes the 2 extra Pods. s2 (count 3, `minCount` 1) does not fit. The reducer floor is the granted count of s1, capped at its count: 1. The scheduler admits s2 with 2 Pods and finishes s1. 3 Pods run, and the Job has an admitted count of 2. | `ContractRunOnlyWithinAdmission` |
 
 E5 is not a finding: a scale-down frees the quota at once, before the Job
 controller deletes the extra Pods. This is the intent upstream (KEP-77,
@@ -469,6 +474,10 @@ Workloads w1 and w2 and the nodes n1 to n3.
   (`main`, 2026-12-23).
 - **Feature gates:** the defaults of that ref. `ElasticJobsViaWorkloadSlices`
   is Beta and on. All other `ElasticJobsViaWorkloadSlices*` gates are off.
+  `ElasticJob` (the spec) checks
+  `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp` (Alpha) in both
+  states with the constant `PartialScaleUp`. Only the `partial-*`, the
+  E9 finding and three witness configurations set it on.
   `ConcurrentAdmission` is Alpha and off by default. `ConcurrentAdmission`
   (the spec) models it on, because the subsystem exists only with the gate.
   `TopologyAwareScheduling` and the TAS gates of the node replacement and

@@ -17,6 +17,19 @@
 (*     kueue.x-k8s.io/elastic-job (PodCreate). The ungater removes the     *)
 (*     gate up to the admitted count of the active slot (Ungate).          *)
 (*                                                                         *)
+(* Partial scale-up (PartialScaleUp, KEP-12100): with the gate             *)
+(* ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp and the Job       *)
+(* annotation elastic-job-scale-up-strategy: partial, each slot has a      *)
+(* minCount (minCount). The first slot has minCount = count, so its first  *)
+(* admission is all or nothing. A new slot copies the minCount of the      *)
+(* latest active slot (CreateSlice). If the full count of a slot does not  *)
+(* fit, the scheduler admits the largest count down to its minCount        *)
+(* (PartialFits). While the replaced slot is admitted, the floor is the    *)
+(* granted count of that slot, and the new slot must grow above it. A      *)
+(* slot that is admitted with fewer Pods than its count gets a new slot    *)
+(* for the full count (the scale-up probe, Kind = "create"). The probe has *)
+(* its own name (probeLvl).                                                *)
+(*                                                                         *)
 (* This module extends Controllers. The steps of the scheduler, the cache, *)
 (* the queue, the event handler and the Workload reconciler apply to all   *)
 (* Workloads, also to the slots. The steps of the job reconciler apply to  *)
@@ -29,7 +42,7 @@
 (* informer copy seen in the code).                                        *)
 (*                                                                         *)
 (* Open findings: as in Controllers, plus the findings below. The correct  *)
-(* configurations turn each one off with an override from                 *)
+(* configurations turn each one off with an override from                  *)
 (* MCElasticJob.tla. The reports are drafts in findings/.                  *)
 (*   E1. UngateAllowed: the ungater removes the gate of a Pod also when    *)
 (*       the Job is suspended. Override: UngateWhenJobRuns.                *)
@@ -72,12 +85,20 @@
 (*       AdmissionChecks, the Job runs with no admitted slot               *)
 (*       (Lifecycle!RunOnlyWhenAdmitted). Override: FinishWhenAdmitted.    *)
 (*       Configuration: finding-finish-before-checks.                      *)
+(*   E9. ReducerFloor (PartialScaleUp): the floor of the partial scale-up  *)
+(*       is the granted count of the replaced slot, capped at its count.   *)
+(*       After a scale-down in place and a scale-up before the Job         *)
+(*       controller deletes the extra Pods, the new slot gets a count      *)
+(*       below the running Pods, and Kueue finishes the replaced slot.     *)
+(*       Override: ReducerFloorAdmitted. Configuration:                    *)
+(*       finding-partial-floor-capped.                                     *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors):                              *)
 (*   1. One elastic Job. Its slots are finite: when all slots exist, the   *)
 (*      job reconciler creates no new slot (the create step is not         *)
 (*      enabled).                                                          *)
-(*   2. Out of scope: TAS, partial admission (minCount), partial           *)
+(*   2. Out of scope: TAS, the partial admission of a Job with the         *)
+(*      annotation job-min-parallelism (PartialAdmission), partial         *)
 (*      preemption, MultiKueue, the deletion of a slot, WaitForPodsReady,  *)
 (*      the status lag of the Job (JobStatusLag) and terminating Pods.     *)
 (*   3. The finish of the replaced slot by the scheduler is a strict write *)
@@ -86,24 +107,28 @@
 (*      back between the pop and the finish counts as no change.           *)
 (*   4. The ungater expectations are not modeled: the model has no lag of  *)
 (*      the Pod informer, so the ungater always sees its last ungate.      *)
-(*   5. The scheduler pops a slot again only after the goroutine of its   *)
+(*   5. The scheduler pops a slot again only after the goroutine of its    *)
 (*      last admission finished the replaced slot, and after its last      *)
 (*      admission patch ended (ElasticPop). So limit 1 of Controllers      *)
 (*      stays for the slots: replTarget and copyCount exist once for each  *)
 (*      slot.                                                              *)
 (*   6. The user changes spec.parallelism at most ScaleBudget times.       *)
+(*   7. With PartialScaleUp, the informer has no history                   *)
+(*      (WatchHistory = 0), so that seenMin is the minCount of seen.       *)
 (*                                                                         *)
 (* Deadlock check: in ElasticSpec, every state has a successor, as in      *)
 (* Controllers: Deactivate or Reactivate of a created slot is always       *)
 (* enabled. So TLC cannot report a stuck state there, for example the      *)
 (* state of finding E6. ElasticProgressSpec has no disruption steps. Its   *)
-(* configurations check the liveness properties JobCompletionFreesQuota   *)
+(* configurations check the liveness properties JobCompletionFreesQuota    *)
 (* and Progress, and MCElasticJob.progress.cfg also checks for a deadlock. *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
 (* Feature gates: the defaults of that ref. ElasticJobsViaWorkloadSlices   *)
-(* is Beta and on by default.                                              *)
+(* is Beta and on by default. The constant PartialScaleUp sets             *)
+(* ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp (Alpha, off by    *)
+(* default) together with the annotation of the Job.                       *)
 (* Wiki (background; the code is the truth):                               *)
 (*   https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/              *)
 (*   elastic-jobs.md                                                       *)
@@ -120,11 +145,20 @@ EXTENDS Controllers, Sequences
 
 ASSUME Len(ElasticSlices) > 0
 
-CONSTANT
+CONSTANTS
     \* The number of Scale steps in a run (model limit 6).
-    ScaleBudget
+    ScaleBudget,
+    \* TRUE: the gate ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp
+    \* is on, and the elastic Job has the annotation
+    \* kueue.x-k8s.io/elastic-job-scale-up-strategy: partial
+    \* (ElasticPartialScaleUpEnabled). Then each slot has a minCount. With
+    \* the gate on and the annotation atomic (or no annotation), the slots
+    \* have no minCount, and Kueue does what it does with the gate off.
+    PartialScaleUp
 
 ASSUME ScaleBudget \in Nat
+ASSUME PartialScaleUp \in BOOLEAN
+ASSUME PartialScaleUp => WatchHistory = 0
 
 VARIABLES
     \* The Pods of the elastic Job.
@@ -138,8 +172,22 @@ VARIABLES
     \* @writes: api kueue.x-k8s.io/Workload
     genCurrent,    \* genCurrent[w]: the slot w has the name for the current
                    \* generation of the Job. A create of a slot for this
-                   \* generation gets AlreadyExists. Scale sets all to
-                   \* FALSE.
+                   \* generation, with the same probe level (probeLvl),
+                   \* gets AlreadyExists. Scale sets all to FALSE.
+    probeLvl,      \* probeLvl[w]: the name of the slot w has the suffix
+                   \* scale-up-probe-<probeLvl[w]>: the granted count of the
+                   \* slot that w replaced when Kueue created it (the
+                   \* scale-up probe, NewProbeLvl). 0: no suffix. Always 0
+                   \* without PartialScaleUp.
+    \* @writes: api kueue.x-k8s.io/Workload
+    minCount,      \* minCount[w]: spec.podSets[0].minCount of the slot w. 0:
+                   \* not set. Always 0 without PartialScaleUp. With it, a
+                   \* created slot always has a minCount from 1 to its count.
+    \* @writes: none: the informer of Kueue keeps the copy (see seen in
+    \*       Controllers).
+    seenMin,       \* seenMin[w]: minCount in seen[w], the copy of the
+                   \* informer. The event handler updates it with seen[w]
+                   \* (ElasticHandleEvent).
     \* @writes: none: the scheduler keeps the copy of the replaced slot that
     \*       it took from the snapshot (the entry of w, oldWorkloadSlice).
     replTarget,    \* replTarget[w]: {} if the scheduler holds no copy of a
@@ -153,7 +201,7 @@ VARIABLES
     \* @writes: none: a bound of the model, not a fact of Kueue.
     scales         \* scales: the number of Scale steps so far.
 
-elasticVars == <<gated, genCurrent, replTarget, finishing, scales>>
+elasticVars == <<gated, genCurrent, probeLvl, minCount, seenMin, replTarget, finishing, scales>>
 allVars     == <<vars, elasticVars>>
 
 \* The elastic Job.
@@ -274,17 +322,22 @@ Proceeds ==
     /\ \A w \in NormFinish : finished[w]
     /\ LET k == Kind IN k = "use" \/ (k = "resize" /\ count[Sel] = parallelism[EJ])
 
+\* The latest listed slot with a reservation that is not evicted, or
+\* NoSlice.
+\* @code: pkg/workloadslicing.FindLatestActiveWorkload
+LatestActive ==
+    LET s == {w \in Listed : JobCopy(w).reserved /\ ~JobCopy(w).evicted}
+    IN  IF s = {} THEN NoSlice ELSE Last(s)
+
 \* The slot that the job reconciler starts the suspended Job for. For a
 \* pending probe, it is the admitted slot that the probe replaces, if that
 \* slot is the latest active one.
 \* @code: pkg/controller/jobframework.JobReconciler.admittedSliceReplacedByProbe
-\* @code: pkg/workloadslicing.FindLatestActiveWorkload
 StartTarget ==
-    LET s      == Sel
-        r      == replFor[s]
-        live   == {w \in Listed : JobCopy(w).reserved /\ ~JobCopy(w).evicted}
-    IN  IF r # NoSlice /\ ~JobCopy(s).reserved /\ live # {}
-           /\ Last(live) = r /\ JobCopy(r).admitted /\ ~JobCopy(r).deleting
+    LET s == Sel
+        r == replFor[s]
+    IN  IF r # NoSlice /\ ~JobCopy(s).reserved
+           /\ LatestActive = r /\ JobCopy(r).admitted /\ ~JobCopy(r).deleting
         THEN r ELSE s
 
 \* The copy of a slot that the ungater reads: the informer copy (the cached
@@ -340,12 +393,117 @@ FinishOnReservation(r) == TRUE
 DoneFinishSlots == LET s == Sel IN IF s # NoSlice /\ Proceeds THEN {s} ELSE {}
 
 -----------------------------------------------------------------------------
+(* The minCount of the slots and the name of the scale-up probe            *)
+(* (PartialScaleUp)                                                        *)
+
+\* minCount in JobCopy(w), the copy of the job reconciler. A configuration
+\* that replaces JobCopy also replaces this operator (JobReadsCurrentMin in
+\* MCElasticJob.tla).
+JobCopyMin(w) == seenMin[w]
+
+\* The minCount of a new slot for the count n. The Job integration sets
+\* minCount to the count. If a latest active slot exists, the new slot
+\* copies its minCount, capped at n.
+\* @code: pkg/controller/jobs/job.Job.podSetMinCount
+\* @code: pkg/controller/jobframework.ElasticPartialScaleUpEnabled
+\* @code: pkg/controller/jobframework.prepareWorkloadSliceForScaleUp
+NewMinCount(n) ==
+    IF ~PartialScaleUp THEN 0
+    ELSE LET p == LatestActive IN
+         IF p = NoSlice \/ JobCopyMin(p) = 0 THEN n ELSE Min(JobCopyMin(p), n)
+
+\* The probe level in the name of a new slot for the count n: the granted
+\* count of the latest active slot, if that slot has the count n (a probe
+\* after a partial admission). Else 0: the name has no probe suffix.
+\* @code: pkg/controller/jobframework.prepareWorkloadSliceForScaleUp
+\* @code: pkg/controller/jobframework.newWorkloadName
+\* @code: pkg/workload.ExtractGrantedPodSetCounts
+NewProbeLvl(n) ==
+    IF ~PartialScaleUp THEN 0
+    ELSE LET p == LatestActive IN
+         IF p = NoSlice \/ JobCopy(p).count # n THEN 0
+         ELSE Min(JobCopy(p).admission, JobCopy(p).count)
+
+\* The minCount of the slot w after the job reconciler changes its count
+\* to n. A scale-down below minCount also lowers minCount, but only for an
+\* admitted slot or a slot that replaces another one. Else minCount stays.
+\* @code: pkg/workload.ApplyPodSetCounts
+\* @code: pkg/workload.CanReduceMinCountOnScaleDown
+ResizedMin(w, n) ==
+    IF /\ PartialScaleUp /\ (admitted[w] \/ replFor[w] # NoSlice)
+       /\ n < count[w] /\ minCount[w] > n
+    THEN n ELSE minCount[w]
+
+\* The API server accepts the new count n of w only with minCount <= n
+\* (the validation rule of the PodSet). Else the update fails, and the job
+\* reconciler tries again in each reconcile (issue #19351 for a slot that
+\* is not admitted, issue #20372 for a slot that is evicted or waits for
+\* its AdmissionChecks).
+ResizeAccepted(w, n) == ResizedMin(w, n) <= n
+
+-----------------------------------------------------------------------------
+(* The partial admission of a slot (PartialScaleUp)                        *)
+
+\* The slot that w replaces is in the snapshot: the cache charges it
+\* (cq.Workloads has no covered slot).
+\* @code: pkg/workloadslicing.ReplacedWorkloadSlice
+ReplacedInSnapshot(w) ==
+    LET r == replFor[w] IN r # NoSlice /\ cache[r] # "none" /\ ~Covered(r)
+
+\* The slot that w replaces is admitted in the snapshot. Then the Pods of
+\* that slot can run, and the new slot must grow (mustGrow).
+\* @code: pkg/scheduler.Scheduler.computeAssignmentPlan
+MustGrow(w) == ReplacedInSnapshot(w) /\ CacheCopy(replFor[w]).admitted
+
+\* The smallest count of the reducer: with MustGrow, the granted count of
+\* the replaced slot (its admission, capped at its count), capped at the
+\* count of w. Else the minCount of the copy of w. Open finding E9: after
+\* a scale-down in place, the count of the replaced slot is below its
+\* admission, and the Pods above the count still run until the Job
+\* controller deletes them. If the user scales up before that, the new
+\* slot can get a count below these running Pods. Override:
+\* ReducerFloorAdmitted.
+\* @code: pkg/scheduler.effectiveReducerPodSets
+\* @code: pkg/workload.ExtractGrantedPodSetCounts
+ReducerFloor(w) ==
+    IF MustGrow(w)
+    THEN LET c == CacheCopy(replFor[w]) IN Min(Min(c.admission, c.count), seen[w].count)
+    ELSE seenMin[w]
+
+\* The largest count of w that fits in the snapshot: the free quota plus
+\* the charge of the slot that w replaces (FitsSnapshot).
+PartialCount(w) == Quota - CacheUsage + ReplacedCredit(w)
+
+\* The full count of the slot w does not fit, and a smaller count fits:
+\* the reducer finds the largest count from ReducerFloor(w) up. With
+\* MustGrow, the count must be above the floor: the give-back pass rejects
+\* a result at the floor. With one PodSet, the give-back pass changes
+\* nothing else. With the floor of ReducerFloorAdmitted, a slot at the
+\* floor covers the running Pods, so the rule that it grows keeps no
+\* safety rule. It hides finding E9 when the counts are at most 2.
+\* @code: pkg/scheduler.Scheduler.computeAssignmentPlan
+\* @code: pkg/workload.MinCountsUsable
+\* @code: pkg/scheduler/flavorassigner.PodSetReducer.Reduce
+\* @code: pkg/scheduler/flavorassigner.PodSetReducer.giveBack
+\* @code: pkg/scheduler/flavorassigner.PodSetReducer.aboveBaseline
+PartialFits(w) ==
+    /\ PartialScaleUp /\ IsSlice(w) /\ seenMin[w] # 0
+    /\ ~FitsSnapshot(w)
+    /\ LET n == PartialCount(w)
+           f == ReducerFloor(w)
+       IN  n >= f /\ (MustGrow(w) => n > f)
+
+-----------------------------------------------------------------------------
 (* Initial state                                                           *)
 
 ElasticInit ==
     /\ Init
     /\ gated      = [j \in Jobs |-> 0]
     /\ genCurrent = [w \in Workloads |-> IsSlice(w) /\ created[w]]
+    /\ probeLvl   = [w \in Workloads |-> 0]
+    /\ minCount   = [w \in Workloads |->
+                        IF PartialScaleUp /\ IsSlice(w) /\ created[w] THEN count[w] ELSE 0]
+    /\ seenMin    = minCount
     /\ replTarget = [w \in Workloads |-> {}]
     /\ finishing  = [w \in Workloads |-> FALSE]
     /\ scales     = 0
@@ -354,19 +512,40 @@ ElasticInit ==
 (* The scheduler with the replaced slot                                    *)
 
 \* The scheduler pops w (Pop) and keeps the copy of the slot that w
-\* replaces, if the snapshot charges it.
-\* @code: pkg/workloadslicing.ReplacedWorkloadSlice
+\* replaces, if the snapshot charges it. If the full count of the slot w
+\* does not fit, the scheduler pops it with the largest count that fits
+\* (PartialFits, the partial scale-up).
 \* @code: pkg/workloadslicing.FindReplacedSliceTarget
 ElasticPop(w) ==
     LET r == replFor[w] IN
     /\ ~finishing[w] /\ ~inflight[w]
-    /\ Pop(w)
+    /\ \/ Pop(w)
+       \/ NewHead(w) /\ PartialFits(w) /\ PopAs(w, PartialCount(w))
     /\ replTarget' = [replTarget EXCEPT ![w] =
-                        IF r # NoSlice /\ cache[r] # "none" /\ ~Covered(r)
+                        IF ReplacedInSnapshot(w)
                         THEN {[slot |-> r, obj |-> CacheCopy(r),
                                ok |-> cache[r] = "synced" /\ Synced(r)]}
                         ELSE {}]
-    /\ UNCHANGED <<gated, genCurrent, scales, finishing>>
+    /\ UNCHANGED <<gated, genCurrent, probeLvl, minCount, seenMin, scales, finishing>>
+
+\* The scheduler pops w, and no count of w fits (RejectNoFit). With
+\* PartialScaleUp, a smaller count of a slot can fit (PartialFits).
+\* RejectNoFit of Controllers has the @code fields.
+\* @code: pkg/scheduler.Scheduler.computeAssignmentPlan
+ElasticRejectNoFit(w) ==
+    /\ NewHead(w) /\ ~PartialFits(w)
+    /\ RejectNoFit(w)
+    /\ UNCHANGED elasticVars
+
+\* The event handler gets the update of w (HandleEvent), and the informer
+\* copy gets the minCount of the object (model limit 7: the informer
+\* delivers the current object).
+\* @env: model: HandleEvent of Controllers, which has the fields, and the
+\*       minCount of the copy.
+ElasticHandleEvent(w) ==
+    /\ HandleEvent(w)
+    /\ seenMin' = [seenMin EXCEPT ![w] = minCount[w]]
+    /\ UNCHANGED <<gated, genCurrent, probeLvl, minCount, replTarget, finishing, scales>>
 
 \* The admission patch succeeds. If the scheduler holds a copy of a
 \* replaced slot, the goroutine finishes it next (FinishReplaced).
@@ -374,14 +553,14 @@ ElasticPop(w) ==
 ElasticPatchSucceeds(w) ==
     /\ PatchSucceeds(w)
     /\ finishing' = [finishing EXCEPT ![w] = replTarget[w] # {}]
-    /\ UNCHANGED <<gated, genCurrent, scales, replTarget>>
+    /\ UNCHANGED <<gated, genCurrent, probeLvl, minCount, seenMin, scales, replTarget>>
 
 \* The cycle or the patch ends without a finish of the replaced slot.
 \* @code: pkg/scheduler.Scheduler.admit
 EndWithoutFinish(w) ==
     /\ AssumeFails(w) \/ PatchFails(w) \/ PatchCommitsWithError(w)
     /\ replTarget' = [replTarget EXCEPT ![w] = {}]
-    /\ UNCHANGED <<gated, genCurrent, scales, finishing>>
+    /\ UNCHANGED <<gated, genCurrent, probeLvl, minCount, seenMin, scales, finishing>>
 
 \* The strict finish of the replaced slot r applies: the copy has the
 \* resourceVersion of the API server, and r did not change after the copy.
@@ -411,7 +590,8 @@ FinishReplaced(w) ==
             /\ MarkWrite(r)
     /\ finishing'  = [finishing  EXCEPT ![w] = FALSE]
     /\ replTarget' = [replTarget EXCEPT ![w] = {}]
-    /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, genCurrent, scales>>
+    /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated,
+                   genCurrent, probeLvl, minCount, seenMin, scales>>
 
 \* The finish of the replaced slot fails with a conflict: the slot changed
 \* after the copy. The scheduler only logs the error ("job reconciler will
@@ -424,7 +604,7 @@ FinishReplacedFails(w) ==
     /\ FinishWrites(w, t) /\ ~FinishApplies(t)
     /\ finishing'  = [finishing  EXCEPT ![w] = FALSE]
     /\ replTarget' = [replTarget EXCEPT ![w] = {}]
-    /\ UNCHANGED <<vars, gated, genCurrent, scales>>
+    /\ UNCHANGED <<vars, gated, genCurrent, probeLvl, minCount, seenMin, scales>>
 
 -----------------------------------------------------------------------------
 (* The job reconciler for the elastic Job                                  *)
@@ -460,18 +640,23 @@ ResizeSlice ==
     /\ \A v \in NormFinish : finished[v]
     /\ count[w] # parallelism[EJ]
     /\ StrictWrite(w)
-    /\ count' = [count EXCEPT ![w] = parallelism[EJ]]
+    /\ ResizeAccepted(w, parallelism[EJ])
+    /\ count'    = [count    EXCEPT ![w] = parallelism[EJ]]
+    /\ minCount' = [minCount EXCEPT ![w] = ResizedMin(w, parallelism[EJ])]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
                    deleting, gone, dt, created, replFor>>
-    /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, elasticVars>>
+    /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, genCurrent, probeLvl, seenMin,
+                   replTarget, finishing, scales>>
     /\ MarkWrite(w)
 
 \* The job reconciler creates the next free slot for spec.parallelism.
 \* prepareWorkloadSlice lists the slots again: with no listed slot, the new
 \* slot replaces none; with one, it replaces that slot; with more, the
-\* create fails. A create for the current generation gets AlreadyExists,
-\* and Kueue ignores it. For a done Job, reconcileFinishedJob returns first
-\* (it has no slot to finish).
+\* create fails. A create for the current generation and the same probe
+\* level (NewProbeLvl) gets AlreadyExists, and Kueue ignores it. With
+\* PartialScaleUp, the new slot gets its minCount (NewMinCount). For a
+\* done Job, reconcileFinishedJob returns first (it has no slot to
+\* finish).
 \* @code: pkg/controller/jobframework.JobReconciler.handleJobWithNoWorkload
 \* @code: pkg/controller/jobframework.prepareWorkloadSlice
 \* @code: pkg/workload.Create
@@ -482,15 +667,20 @@ CreateSlice ==
         /\ Kind = "create" /\ ~jobDone[EJ]
         /\ \A v \in NormFinish : finished[v]
         /\ Cardinality(Listed) <= 1
-        /\ ~\E v \in Slots : genCurrent[v]
-        /\ created'    = [created    EXCEPT ![w] = TRUE]
-        /\ count'      = [count      EXCEPT ![w] = parallelism[EJ]]
-        /\ replFor'    = [replFor    EXCEPT ![w] =
-                            IF Listed = {} THEN NoSlice ELSE CHOOSE v \in Listed : TRUE]
-        /\ genCurrent' = [genCurrent EXCEPT ![w] = TRUE]
+        /\ LET n == parallelism[EJ]
+               l == NewProbeLvl(n)
+           IN  /\ ~\E v \in Slots : genCurrent[v] /\ probeLvl[v] = l
+               /\ created'    = [created    EXCEPT ![w] = TRUE]
+               /\ count'      = [count      EXCEPT ![w] = n]
+               /\ replFor'    = [replFor    EXCEPT ![w] =
+                                   IF Listed = {} THEN NoSlice ELSE CHOOSE v \in Listed : TRUE]
+               /\ genCurrent' = [genCurrent EXCEPT ![w] = TRUE]
+               /\ probeLvl'   = [probeLvl   EXCEPT ![w] = l]
+               /\ minCount'   = [minCount   EXCEPT ![w] = NewMinCount(n)]
         /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
                        deleting, gone, dt>>
-        /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, replTarget, finishing, scales>>
+        /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, seenMin, replTarget, finishing,
+                       scales>>
         /\ MarkWrite(w)
 
 \* The job reconciler finishes a slot of the done Job (DoneFinishSlots).
@@ -534,7 +724,7 @@ Scale ==
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    finished, deleting, gone, dt, created, replFor>>
     /\ UNCHANGED <<stopping, statusActive, terminating, schedVars, seen, stale, hist, cqVars,
-                   gated, replTarget, finishing>>
+                   gated, probeLvl, minCount, seenMin, replTarget, finishing>>
 
 \* The Job controller creates a Pod with the scheduling gate, up to
 \* spec.parallelism. Kueue adds the gate (the Pod webhook).
@@ -546,7 +736,8 @@ PodCreate ==
     /\ gated'        = [gated        EXCEPT ![EJ] = @ + 1]
     /\ statusActive' = [statusActive EXCEPT ![EJ] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, running, jobDone, parallelism, terminating,
-                   schedVars, seen, stale, hist, cqVars, genCurrent, scales, replTarget, finishing>>
+                   schedVars, seen, stale, hist, cqVars,
+                   genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing>>
 
 \* The ungater removes the gate of one Pod, if the active slot allows one
 \* more running Pod. It does not examine the Job.
@@ -559,7 +750,8 @@ Ungate ==
     /\ gated'   = [gated   EXCEPT ![EJ] = @ - 1]
     /\ running' = [running EXCEPT ![EJ] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, statusActive,
-                   terminating, schedVars, seen, stale, hist, cqVars, genCurrent, scales,
+                   terminating, schedVars, seen, stale, hist, cqVars,
+                   genCurrent, probeLvl, minCount, seenMin, scales,
                    replTarget, finishing>>
 
 \* The Job controller deletes one Pod of a suspended Job, or one Pod above
@@ -577,7 +769,8 @@ PodStopE ==
             /\ UNCHANGED gated
     /\ statusActive' = [statusActive EXCEPT ![EJ] = @ - 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, terminating,
-                   schedVars, seen, stale, hist, cqVars, genCurrent, scales, replTarget,
+                   schedVars, seen, stale, hist, cqVars,
+                   genCurrent, probeLvl, minCount, seenMin, scales, replTarget,
                    finishing>>
 
 \* The Pods of the elastic Job complete, and the Job gets a terminal
@@ -591,7 +784,8 @@ JobCompleteE ==
     /\ gated'        = [gated        EXCEPT ![EJ] = 0]
     /\ statusActive' = [statusActive EXCEPT ![EJ] = 0]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, terminating, schedVars, seen,
-                   stale, hist, cqVars, genCurrent, scales, replTarget, finishing>>
+                   stale, hist, cqVars,
+                   genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -603,7 +797,8 @@ JobCompleteE ==
 WorkloadStep(w) ==
     \/ ElasticPop(w) \/ ElasticPatchSucceeds(w) \/ EndWithoutFinish(w)
     \/ FinishReplaced(w) \/ FinishReplacedFails(w)
-    \/ /\ \/ Assume(w) \/ DropAccounted(w) \/ RejectNoFit(w) \/ HandleEvent(w)
+    \/ ElasticRejectNoFit(w) \/ ElasticHandleEvent(w)
+    \/ /\ \/ Assume(w) \/ DropAccounted(w)
           \/ AdmitAfterChecks(w) \/ Preempt(w) \/ ObservePreemption(w)
           \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
           \/ Deactivate(w) \/ Reactivate(w) \/ TriggerDeactivation(w)
@@ -653,7 +848,8 @@ ElasticSpec == ElasticInit /\ [][ElasticNext]_allVars
 ElasticProgressWorkloadStep(w) ==
     \/ ElasticPop(w) \/ ElasticPatchSucceeds(w) \/ EndWithoutFinish(w)
     \/ FinishReplaced(w) \/ FinishReplacedFails(w)
-    \/ /\ \/ Assume(w) \/ DropAccounted(w) \/ RejectNoFit(w) \/ HandleEvent(w)
+    \/ ElasticRejectNoFit(w) \/ ElasticHandleEvent(w)
+    \/ /\ \/ Assume(w) \/ DropAccounted(w)
           \/ AdmitAfterChecks(w)
           \/ ~IsSlice(w) /\ (StartJob(w) \/ PodStart(w) \/ SyncJobStatus(w)
                             \/ JobComplete(w) \/ MarkFinished(w))
@@ -691,6 +887,10 @@ ElasticTypeOK ==
     /\ TypeOK
     /\ gated      \in [Jobs -> 0..MaxCount]
     /\ genCurrent \in [Workloads -> BOOLEAN]
+    /\ probeLvl   \in [Workloads -> 0..MaxCount]
+    /\ minCount   \in [Workloads -> 0..MaxCount]
+    /\ seenMin    \in [Workloads -> 0..MaxCount]
+    /\ \A w \in Workloads : minCount[w] <= count[w]
     /\ finishing  \in [Workloads -> BOOLEAN]
     /\ scales     \in 0..ScaleBudget
     /\ \A w \in Workloads :

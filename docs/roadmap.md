@@ -13,7 +13,7 @@ the level below it.
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 14 open findings, 9 model limits. |
-| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs, 7 open findings (E1 to E4, E6 to E8), 6 model limits. |
+| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 7 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
 | 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, and keep the contract? | In progress: 1 open finding (S1, the same code as in `Scheduler`), 6 model limits (`docs/preemption.md`). |
 
@@ -442,8 +442,19 @@ contract (`ContractSpec`):
   after a scale-down in place (`ScaledDownWhileReserved`).
 - The Job controller creates gated Pods. The ungater removes the gate up
   to the admitted count of the active slot (`Ungate`).
+- The partial scale-up (gate
+  `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`, Alpha, off;
+  the constant `PartialScaleUp`). A slot gets a `minCount`
+  (`NewMinCount`). If the full count of a new slot does not fit, the
+  scheduler admits the largest count down to a floor (`PartialFits`,
+  `ReducerFloor`). A partially admitted slot gets a probe slot (the
+  `create` step), with a name suffix (`probeLvl`). A scale-down
+  of a slot that is not admitted and replaces no slot keeps its
+  `minCount`, so the API server rejects it (`ResizeAccepted`). The
+  contract does not change: it already allows an admitted count from 1 to
+  the count of a slot.
 
-The open findings E1 to E4 and E6 to E8, and the model limits 1 to 6 are in
+The open findings E1 to E4 and E6 to E9, and the model limits 1 to 7 are in
 the header of `ElasticJob.tla`. The README has a summary of the findings.
 E5 (a scale-down frees the quota before the extra Pods stop) is the
 intended behavior, so the contract changed instead.
@@ -464,13 +475,22 @@ The configurations:
   `ContractProgress` and the deadlock under `ElasticProgressSpec` (no
   disruptions). In `ElasticSpec`, a deactivation is always possible, so
   the deadlock check cannot find a stuck state there.
+- `MCElasticJob.partial-start1.cfg` and `MCElasticJob.partial-start2.cfg`
+  check the partial scale-up with the gate on, one part for each start
+  count. A second Workload `a` (count 1) competes for the quota, because
+  a full slot always fits without it. All other configurations set the
+  gate off.
 
 Not done yet:
 
 - An inductive invariant and an inductive configuration for `ElasticJob`.
 - A liveness configuration of `ElasticJob` with the disruptions (a fair
   spec). The progress configuration has no disruptions.
-- A configuration with a second Job that competes for the quota.
+- A configuration with a second elastic Job that competes for the quota.
+  The partial scale-up configurations have a second Workload that is not
+  elastic.
+- A progress configuration with the partial scale-up. With two slots, a
+  partially admitted slot cannot get its probe slot (model limit 1).
 - The properties `FinishTargetsReplaced`, `UngateWithinGrant`,
   `SlicesConverge` and `ReplacementResolves` of the plan.
 - A check of the deactivation together with two scale steps or with
