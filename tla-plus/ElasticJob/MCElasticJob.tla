@@ -31,6 +31,12 @@ TwoSlots == <<"s1", "s2">>
 ShortRunDepth == 20
 ShortRun == TLCGet("level") <= ShortRunDepth
 
+\* State constraint of MCElasticJob.witness-scale-down-replacement.cfg: the
+\* runs of ShortRun without an eviction and without a deactivation. The
+\* scenario of the witness needs neither. With three Pods, the search to
+\* its depth (20 states) took more than 30 minutes without the constraint.
+UndisruptedShortRun == ShortRun /\ \A w \in Workloads : ~evicted[w] /\ active[w]
+
 -----------------------------------------------------------------------------
 (* Contract overrides *)
 
@@ -98,5 +104,16 @@ NoScaleDownInPlace ==
     ~\E w \in Slots :
         /\ reserved[w] /\ ~finished[w] /\ count[w] < admission[w]
         /\ running[EJ] > Contract!JobCharge(EJ)
+
+\* A scale-down changed the count of a pending replacement, and Kueue
+\* finished the larger slot that it replaces: the extra Pods still run
+\* above the admitted count of the new slot (the order of the tests of
+\* PR #16771).
+NoScaleDownByReplacement ==
+    ~\E w \in Slots :
+        LET r == replFor[w] IN
+        /\ r # NoSlice /\ reserved[w] /\ ~finished[w] /\ finished[r]
+        /\ count[w] < admission[r]
+        /\ running[EJ] > admission[w]
 
 =============================================================================
