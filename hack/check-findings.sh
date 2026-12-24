@@ -32,7 +32,9 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
       if (c["JobStatusLag"] != "FALSE") f = f " 4"
       if (c["EvictInFlight"] != "FALSE") f = f " 5"
       if (c["TerminatingPods"] != "FALSE" && podcap) f = f " 7"
-      if (c["WorkloadDeletion"] != "FALSE" && ov["FinalizerRemovable"] != "FinalizerRemovableIfDrained") f = f " 8"
+      # 8: before Kubernetes 1.36, write 3 of Job.Stop does not wait for
+      # status.active = 0 (StopWaitsForPods = FALSE).
+      if (c["WorkloadDeletion"] != "FALSE" && c["StopWaitsForPods"] != "TRUE") f = f " 8"
       if (c["CQDeletion"] != "FALSE" && ov["CQAcceptsAssume"] != "CQAcceptsAssumeIfActive") f = f " 9"
       if (c["WaitForPodsReady"] != "FALSE" && ov["PreemptDT"] != "PreemptKeepsDT") f = f " 10"
       if (ov["JobCopy"] != "JobReadsCurrent") f = f " 11"

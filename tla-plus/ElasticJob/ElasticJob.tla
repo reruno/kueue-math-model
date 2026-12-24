@@ -509,7 +509,7 @@ Scale ==
     /\ scales'     = scales + 1
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    finished, deleting, gone, dt, created, replFor>>
-    /\ UNCHANGED <<statusActive, terminating, schedVars, seen, stale, hist, cqVars,
+    /\ UNCHANGED <<stopping, statusActive, terminating, schedVars, seen, stale, hist, cqVars,
                    gated, replTarget, finishing>>
 
 \* The Job controller creates a Pod with the scheduling gate, up to
@@ -521,7 +521,7 @@ PodCreate ==
     /\ running[EJ] + gated[EJ] < parallelism[EJ]
     /\ gated'        = [gated        EXCEPT ![EJ] = @ + 1]
     /\ statusActive' = [statusActive EXCEPT ![EJ] = @ + 1]
-    /\ UNCHANGED <<wlVars, suspended, running, jobDone, parallelism, terminating,
+    /\ UNCHANGED <<wlVars, suspended, stopping, running, jobDone, parallelism, terminating,
                    schedVars, seen, stale, hist, cqVars, genCurrent, scales, replTarget, finishing>>
 
 \* The ungater removes the gate of one Pod, if the active slot allows one
@@ -534,7 +534,7 @@ Ungate ==
     /\ UngateAllowed
     /\ gated'   = [gated   EXCEPT ![EJ] = @ - 1]
     /\ running' = [running EXCEPT ![EJ] = @ + 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, statusActive,
+    /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, statusActive,
                    terminating, schedVars, seen, stale, hist, cqVars, genCurrent, scales,
                    replTarget, finishing>>
 
@@ -552,7 +552,7 @@ PodStopE ==
        ELSE /\ running' = [running EXCEPT ![EJ] = @ - 1]
             /\ UNCHANGED gated
     /\ statusActive' = [statusActive EXCEPT ![EJ] = @ - 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, terminating,
+    /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, terminating,
                    schedVars, seen, stale, hist, cqVars, genCurrent, scales, replTarget,
                    finishing>>
 
@@ -566,7 +566,7 @@ JobCompleteE ==
     /\ running'      = [running      EXCEPT ![EJ] = 0]
     /\ gated'        = [gated        EXCEPT ![EJ] = 0]
     /\ statusActive' = [statusActive EXCEPT ![EJ] = 0]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, terminating, schedVars, seen,
+    /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, terminating, schedVars, seen,
                    stale, hist, cqVars, genCurrent, scales, replTarget, finishing>>
 
 -----------------------------------------------------------------------------

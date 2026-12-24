@@ -57,11 +57,6 @@ DropFromCacheKeepBoth(w) ==
 \* conflict if the Workload became inactive.
 PatchAppliesIfActive(w) == active[w]
 
-\* Open finding 8 off: the job reconciler removes the finalizer of a
-\* deleted Workload only when the Job is stopped (status.active = 0), as
-\* reconcileEvicted does.
-FinalizerRemovableIfDrained(w) == JobInactive(w) \/ jobDone[JobOf(w)]
-
 \* Open finding 9 off: the cache accepts an assumed Workload only into an
 \* active ClusterQueue.
 CQAcceptsAssumeIfActive == cqMem = "active"
@@ -210,8 +205,8 @@ NoRetryOfInadmissible ==
 NotAllFinished == ~Done
 
 \* A deleted Workload still has a reservation while the Pods of its
-\* suspended Job stop. With FinalizerRemovableIfDrained, the quota stays
-\* charged until the Pods are gone.
+\* suspended Job stop. With StopWaitsForPods, the quota stays charged
+\* until the Pods are gone.
 NoDrainAfterDeletion ==
     ~\E w \in Workloads :
         deleting[w] /\ Charged(w) /\ suspended[w] /\ running[w] > 0
@@ -223,6 +218,10 @@ NoTerminatingCQWithReservation ==
 
 \* DeactivationTarget makes the Workload reconciler deactivate a Workload.
 NoDeactivationByTarget == ~\E w \in Workloads : dt[w] /\ ~active[w]
+
+\* With StopWaitsForPods, the API server rejects write 3 of Job.Stop, and
+\* the Pods of the Job stop while the Job keeps the stopping annotation.
+NoPodsStopBeforeRestore == ~\E w \in Workloads : stopping[w] /\ running[w] = 0
 
 -----------------------------------------------------------------------------
 (* Liveness checks with less fairness                                      *)
@@ -255,8 +254,9 @@ FreeQuotaWrite(w) ==
 \* - WF_ HandleEvent(w): a strict write needs the current copy of w
 \*   (StrictWrite), and only the event handler makes it current.
 \* - WF_ StopJob(w) and WF_ PodStop(w): ReleaseAfterEviction and, with
-\*   FinalizerRemovableIfDrained, ReleaseDeleted wait until the Job is
-\*   suspended and its Pods stopped. A user write to the Workload does not
+\*   StopWaitsForPods, ReleaseDeleted wait until the Job is suspended and
+\*   its Pods stopped. With StopWaitsForPods, StopJob(w) runs again after
+\*   the Pods stop (write 3). A user write to the Workload does not
 \*   disable these steps of the Job (they are not strict writes), so weak
 \*   fairness is enough.
 \* - WF_ SyncJobStatus(w), only with JobStatusLag: JobInactive reads
@@ -329,7 +329,9 @@ ObjType ==
      deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
-     suspended: BOOLEAN, running: 0..MaxCount,
+     suspended: BOOLEAN,
+     stopping: IF StopWaitsForPods THEN BOOLEAN ELSE {FALSE},
+     running: 0..MaxCount,
      jobDone: BOOLEAN, statusActive: 0..MaxCount,
      terminating: IF TerminatingPods THEN 0..MaxCount ELSE {0},
      queue: QueueStates,
@@ -387,6 +389,7 @@ AssignLocal(f) ==
     /\ replFor      = [w \in Workloads |-> NoSlice]
     /\ parallelism  = [w \in Workloads |-> f[w].count]
     /\ suspended    = [w \in Workloads |-> f[w].suspended]
+    /\ stopping     = [w \in Workloads |-> f[w].stopping]
     /\ running      = [w \in Workloads |-> f[w].running]
     /\ jobDone      = [w \in Workloads |-> f[w].jobDone]
     /\ statusActive = [w \in Workloads |-> f[w].statusActive]

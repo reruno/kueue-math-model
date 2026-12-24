@@ -148,9 +148,8 @@ VARIABLES
                 \* kueue.x-k8s.io/workload-slice-replacement-for: the slot
                 \* that w replaces, or NoSlice.
     \* The Job object j (see Jobs) and its Pods.
-    suspended,  \* suspended[j]: the Job is stopped, as Kueue sees it
-                \* (Job.IsSuspended: spec.suspend and no stopping
-                \* annotation). See StopJob.
+    suspended,  \* suspended[j]: spec.suspend of the Job: the Job
+                \* controller stops its Pods. See StopJob.
     running,    \* running[j]: the active Pods of the Job: created and not
                 \* terminating. Here status.active is always equal to it.
                 \* For the elastic Job, only the Pods without the
@@ -492,15 +491,15 @@ FailToStart(w) ==
 \* (reconcileNotAdmittedJob).
 \* For batch/v1, Job.Stop does three API writes: (1) spec.suspend=true
 \* and the stopping annotation, (2) status.startTime=nil, (3) restore the
-\* PodSet info and remove the annotation. The model merges them into one
-\* step, because no modeled fact changes between them:
-\*   - Kueue sees the Job as suspended (Job.IsSuspended) only after write
-\*     3, and reconcileEvicted releases the quota only after stopJob
-\*     returns without an error. So `suspended` changes at write 3.
-\*   - After write 1, the Job controller creates no Pod and can delete
-\*     Pods. Fewer running Pods do not enable a Kueue step: the release
-\*     still waits for write 3.
-\*   - Writes 2 and 3 change only fields that the model does not track.
+\* PodSet info and remove the annotation. This step is write 1: the Job
+\* controller then creates no Pod and deletes the Pods (PodStop). Writes 2
+\* and 3 change no fact of the contract. Kueue sees the Job as suspended
+\* (Job.IsSuspended) only after write 3, and it starts the Job, releases
+\* the quota or removes the finalizer only after that. On Kubernetes 1.36
+\* and later, the API server rejects write 3 while status.active > 0, so
+\* the Pods stop between write 1 and write 3. The contract does not track
+\* write 3: it allows these steps of Kueue already after write 1, which is
+\* more than Kueue does. Controllers models write 3 (StopWaitsForPods).
 StopJob(w) ==
     /\ ~suspended[JobOf(w)] /\ JobNotDone(w) /\ ~finished[w]
     /\ evicted[w] \/ (~IsSlice(w) /\ ~admitted[w]) \/ deleting[w]

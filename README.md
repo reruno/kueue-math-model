@@ -185,7 +185,7 @@ copy.
 
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
-| `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures, `SYMMETRY` | 129,382 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties. |
+| `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures, `SYMMETRY` | 140,272 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties. |
 | `MCControllers.checks.cfg` | the same, with AdmissionChecks | 126,663 | No error. |
 | `MCControllers.liveness.cfg` | the same as `MCControllers.cfg`, no symmetry | 258,368 | No error: 5 liveness properties of the contract and of the controllers, each with only the fairness that it needs (`...IfFair`). |
 | `MCControllers.checks-liveness.cfg` | the same as `MCControllers.checks.cfg`, no symmetry | 252,932 | No error. |
@@ -193,10 +193,10 @@ copy.
 | `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 75,874 | No error: the liveness properties. |
 | `MCControllers.three.cfg` (long) | 3 Workloads, quota 3, no AdmissionChecks, `SYMMETRY` | 27,268,012 | No error: the safety properties and `ContractSpec`. |
 | `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 488 | No error: `Progress` of the contract. |
-| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 1,595,074 | No error: `IndInv` is inductive. |
-| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 2,261,602 | No error. |
-| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 824,397 | No error: the safety properties, `IndInv` and `ContractSpec`. |
-| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 219,293 | No error: the liveness properties and `ContractDeletionFreesQuotaIfFair`. |
+| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 2,408,026 | No error: `IndInv` is inductive. |
+| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 3,435,562 | No error. |
+| `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 941,658 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 240,793 | No error: the liveness properties and `ContractDeletionFreesQuotaIfFair`. |
 | `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 404,023 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
 | `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 123,052 | No error: the liveness properties. |
 | `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 576,822 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
@@ -204,7 +204,7 @@ copy.
 | `MCControllers.watch.cfg` (long) | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,233,478 | No error: the safety properties, `IndInv` and `ContractSpec`. |
 | `MCControllers.watch-checks.cfg` (long) | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,010,807 | No error. `make check-full` runs it. |
 | 13 broken configurations | 1 or 2 Workloads, quota 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
-| 10 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
+| 11 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
 | 15 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
 
 `ElasticJob` (all open findings turned off in the correct configurations):
@@ -248,7 +248,7 @@ TLC reports (quota 2).
 | 5 | `finding-evict-in-flight` | The preemptor evicts the assumed w1 from its cache copy. The job reconciler releases the quota. The scheduler admits w2. The late admission patch of w1 reserves the quota again. | `QuotaSafety` |
 | 6 | `finding-reactivation-during-patch` | The scheduler assumes w1. The user deactivates w1, and the event handler removes the assumed entry. The user reactivates w1. The patch of w1 commits, and the scheduler admits w2. | `QuotaSafety` |
 | 7 | `finding-terminating-pods` | Kueue evicts w1 and stops its Job. A Pod terminates, and `status.active` is 0. Kueue releases the quota, admits w1 again, and two new Pods start while the old Pod terminates. | `PodCapacitySafety` (model requirement) |
-| 8 | `finding-workload-deletion` | w1 runs 2 Pods. A user deletes w1. The job reconciler suspends the Job and removes the finalizer in the same reconcile, while the 2 Pods still run. The cache forgets w1, and the scheduler admits w2. A Pod of w2 starts. | `CapacitySafety` |
+| 8 | `finding-workload-deletion` | Kubernetes before 1.36 (`StopWaitsForPods = FALSE`). w1 runs 2 Pods. A user deletes w1. The job reconciler suspends the Job and removes the finalizer in the same reconcile, while the 2 Pods still run. The cache forgets w1, and the scheduler admits w2. A Pod of w2 starts. | `CapacitySafety` |
 | 9 | `finding-cq-deletion` | The scheduler pops w1. A user deletes the ClusterQueue, and the reconciler removes the finalizer because the cache is empty. The cache accepts the assumed w1 into the terminating ClusterQueue, and the patch commits. | `NoReservationInDeletedCQ` (model rule) |
 | 10 | `finding-stale-preemption` | w1 is admitted. A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts w1 from its older copy, and the apply removes `DeactivationTarget` while w1 is active. | `DeactivationTargetKept` (model rule) |
 | 11 | `finding-job-reads-stale-copy` | w1 is admitted. The preemptor evicts w1. Before the informer delivers the eviction, the job reconciler reads the older copy of w1 (admitted, not evicted) and starts the Job. | `ContractSpec` |

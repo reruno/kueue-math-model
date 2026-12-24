@@ -62,9 +62,12 @@ Model limits of level 1. Each limit removes behaviors:
    `Complete` only after its terminating Pods are gone. Then Kueue can
    release the quota before the Job is `Complete`. This belongs to the
    terminating Pods, which the contract does not count.
-3. `StopJob` is one step. For batch/v1, `Job.Stop` does three API writes.
-   The comment of `StopJob` explains why no modeled fact changes between
-   them.
+3. `StopJob` is write 1 of `Job.Stop` (batch/v1 does three API writes).
+   The contract does not track write 3, after which Kueue sees the Job as
+   suspended. On Kubernetes 1.36 and later, write 3 waits for
+   `status.active = 0`; `Controllers` models it (`StopWaitsForPods`). The
+   contract allows the steps of Kueue already after write 1, which is
+   more than Kueue does.
 4. Workload deletion: the Job stays, and the job reconciler does not
    create a new Workload for it. A user cannot delete a finished Workload.
    A deleted Workload can still get a reservation from an admission patch
@@ -103,6 +106,11 @@ component sees and writes:
 - The job reconciler releases the quota when `status.active` of the Job is
   0. The Job controller can write `status.active` later than the Pods
   change. Deleted Pods can terminate for some time.
+- `Job.Stop` keeps the stopping annotation until its write 3 succeeds
+  (`stopping`). With `StopWaitsForPods` (Kubernetes 1.36 and later, the
+  default of the model), the API server rejects write 3 while
+  `status.active > 0`, so Kueue sees the Job as suspended (`IsSuspended`)
+  only after its Pods stop.
 
 With the default gates, every status write of Kueue to a Workload is a
 Server-Side Apply with the field manager `kueue-admission`. A strict write
@@ -199,7 +207,7 @@ pin, but no envtest trace yet.
 | 5 | The preemptor evicts an assumed Workload from its cache copy. The eviction write also writes the reservation. Kueue releases it, and the late admission patch reserves the quota again without a quota check. Upstream issue #11480, scenario 2. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:533` | `EvictInFlight = FALSE` | `finding-evict-in-flight` | `QuotaSafety` |
 | 6 | A Workload becomes inactive while its admission patch is in flight. The event handler deletes its assumed entry. The user reactivates it, the patch commits, and the cache does not charge it. | `handleFinishedOrInactiveWorkload`, `pkg/controller/core/workload_controller.go:1785`; `deleteWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1079` | `DropFromCacheKeepAssumed` with `RequeueOnPatchFailAlways` | `finding-reactivation-during-patch` | `QuotaSafety` |
 | 7 | `status.active` does not count terminating Pods. Kueue releases the quota while the Pods of an evicted Job terminate. | `Job.IsActive`, `pkg/controller/jobs/job/job_controller.go:168` | `TerminatingPods = FALSE` | `finding-terminating-pods` | `PodCapacitySafety` (model requirement) |
-| 8 | A user deletes a Workload. The job reconciler suspends the Job and removes the finalizer in the same reconcile, without a wait for the Pods. The delete event frees the quota in the cache, and the scheduler admits another Workload while the Pods run. The same shape: `ensureMatchingWorkload` for a Job that no Workload matches. | `reconcileDeletedWorkload`, `pkg/controller/jobframework/reconciler.go:695`; `ensureMatchingWorkload`, `reconciler.go:1507` and `:1513` | `FinalizerRemovableIfDrained` (with `WorkloadDeletion`) | `finding-workload-deletion` | `CapacitySafety` |
+| 8 | A user deletes a Workload. The job reconciler suspends the Job and removes the finalizer in the same reconcile, without a wait for the Pods. The delete event frees the quota in the cache, and the scheduler admits another Workload while the Pods run. The same shape: `ensureMatchingWorkload` for a Job that no Workload matches. | `reconcileDeletedWorkload`, `pkg/controller/jobframework/reconciler.go:695`; `ensureMatchingWorkload`, `reconciler.go:1507` and `:1513` | `StopWaitsForPods = TRUE` (with `WorkloadDeletion`; the finding needs Kubernetes before 1.36) | `finding-workload-deletion` | `CapacitySafety` |
 | 9 | The scheduler pops a Workload from the active ClusterQueue. The ClusterQueue reconciler sees an empty cache and removes the finalizer of the deleted ClusterQueue. The cache accepts the assumed Workload into the terminating ClusterQueue, and the admission patch commits a reservation in a ClusterQueue that is gone. | `assumeWorkload`, `pkg/scheduler/scheduler.go:1445`; `addOrUpdateWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1001`; `Reconcile`, `pkg/controller/core/clusterqueue_controller.go:164` | `CQAcceptsAssumeIfActive` (with `CQDeletion`) | `finding-cq-deletion` | `NoReservationInDeletedCQ` (model rule) |
 | 10 | A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts the Workload from its older cache copy with a loose SSA of the same field manager, and the apply removes `DeactivationTarget`. The Workload stays active, and Kueue admits it again. The same apply also removes `requeueState` (the PodsReady backoff); the model does not track it. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:584`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:109`; `triggerDeactivation`, `pkg/controller/core/workload_controller.go:1619` | `PreemptKeepsDT` (with `WaitForPodsReady`) | `finding-stale-preemption` | `DeactivationTargetKept` (model rule) |
 | 11 | The preemptor evicts an admitted Workload. Before the informer delivers the eviction, the job reconciler reads the older copy (admitted, not evicted) and starts the Job. The Job write is strict on the Job only, so the API server accepts it. The next event stops the Job again. | `reconcileSuspendedJob`, `pkg/controller/jobframework/reconciler.go:820`; `startJob`, `reconciler.go:822` | `JobReadsCurrent` | `finding-job-reads-stale-copy` | `ContractSpec` (`CanStart`) |
@@ -231,7 +239,10 @@ finding 8, the restore of the Pod template in `Job.Stop` fails
 while `status.active > 0` if the kube-apiserver gate
 `MutableSchedulingDirectivesForSuspendedJobs` is on (Beta, on by default
 from Kubernetes 1.36). This blocks the finding by accident, for
-`batch/v1` Jobs only. For finding 9, a ClusterQueue that a user creates
+`batch/v1` Jobs only. The model has this rule since 2026-12-24
+(`StopWaitsForPods`, on in the correct configurations), so
+`finding-workload-deletion` sets it to `FALSE`, and the correct deletion
+configurations check the code behavior of `FinalizerRemovable` itself. For finding 9, a ClusterQueue that a user creates
 again charges the Workload again (`AddClusterQueue`,
 `pkg/cache/scheduler/cache.go:546`), so a recreate does not overcommit.
 The model does not create the ClusterQueue again.
@@ -301,10 +312,24 @@ a time, from the top:
 5. With `TerminatingPods`, the Pods that a suspended Job deletes in the
    step `JobComplete` do not terminate first.
 6. Workload deletion: the job reconciler does not create a new Workload
-   for the Job (`handleJobWithNoWorkload`). `StopJob` succeeds at once.
-   If the kube-apiserver gate `MutableSchedulingDirectivesForSuspendedJobs`
-   is on, the restore write of `Job.Stop` for a `batch/v1` Job fails while
-   `status.active > 0`, so the finalizer stays until the Pods stop.
+   for the Job (`handleJobWithNoWorkload`). The stop of the Job
+   (2026-12-24): with the constant `StopWaitsForPods` (Kubernetes 1.36
+   and later, the gate `MutableSchedulingDirectivesForSuspendedJobs` on),
+   the API server rejects write 3 of `Job.Stop` while `status.active > 0`
+   (https://github.com/kubernetes-sigs/kueue/issues/18004). The Job keeps
+   the stopping annotation (`stopping`), Kueue does not see it as
+   suspended (`IsSuspended`), and `StopJob` runs again after the Pods
+   stop. So the finalizer of a deleted Workload stays until
+   `status.active = 0`, and finding 8 needs `StopWaitsForPods = FALSE`.
+   The correct configurations set `TRUE`, the version of the pin
+   (Kubernetes 1.37). `MCControllers.witness-stop-waits-for-pods.cfg`
+   shows the Pods that stop while the Job keeps the annotation. Still
+   limits:
+   - Write 2 of `Job.Stop` (`status.startTime`) is part of write 1.
+   - The model has only `batch/v1` Jobs. The rule does not apply to the
+     other integrations (JobSet, Pod groups).
+   - The open PR https://github.com/kubernetes-sigs/kueue/pull/18005
+     changes the order of the writes. When it merges, port it.
 7. ClusterQueue deletion: one ClusterQueue, and it is not created again.
    The stop policy (`Hold`, `HoldAndDrain`) is not a variable. Since
    2026-12-24 the model has the writes of a stop to a Workload at any

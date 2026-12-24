@@ -85,9 +85,10 @@
 (*      TerminatingPods = TRUE.                                            *)
 (*   8. FinalizerRemovable: the job reconciler removes the finalizer of a  *)
 (*      deleted Workload right after it suspends the Job, and the delete   *)
-(*      event frees the quota in the cache while the Pods run. Override:   *)
-(*      FinalizerRemovableIfDrained (with WorkloadDeletion).               *)
-(*      Configuration: finding-workload-deletion.                          *)
+(*      event frees the quota in the cache while the Pods run. Only before *)
+(*      Kubernetes 1.36 (or with the gate of StopWaitsForPods off):        *)
+(*      constant StopWaitsForPods = TRUE turns it off. Configuration:      *)
+(*      finding-workload-deletion (StopWaitsForPods = FALSE).              *)
 (*   9. CQAcceptsAssume: the ClusterQueue reconciler saw an empty cache    *)
 (*      and removed the finalizer, and then the scheduler assumes a        *)
 (*      Workload that it popped before. The reservation commits into a     *)
@@ -149,13 +150,11 @@
 (*      deletes them and completes the Job).                               *)
 (*   6. Workload deletion: the job reconciler does not create a new        *)
 (*      Workload for a Job without a Workload (handleJobWithNoWorkload).   *)
-(*      StopJob succeeds at once. For a batch/v1 Job with the              *)
-(*      kube-apiserver gate MutableSchedulingDirectivesForSuspendedJobs on *)
-(*      (Beta, on by default from Kubernetes 1.36), the restore write of   *)
-(*      Job.Stop fails while status.active > 0, so the finalizer stays     *)
-(*      until status.active = 0 (finding 8 then does not occur). The gate  *)
-(*      does not help other integrations (JobSet, Pod groups) on any       *)
-(*      version.                                                           *)
+(*      The Job.Stop of a batch/v1 Job only: with StopWaitsForPods, the    *)
+(*      restore write fails while status.active > 0, so the finalizer      *)
+(*      stays until status.active = 0, and finding 8 needs                 *)
+(*      StopWaitsForPods = FALSE. The model has no other integration       *)
+(*      (JobSet, Pod groups), where the API server rule does not apply.    *)
 (*   7. ClusterQueue deletion: one ClusterQueue. It is not created again.  *)
 (*      The stop policy (Hold, HoldAndDrain) is not a variable: a stop can *)
 (*      happen at any time. The model has its writes to a Workload         *)
@@ -262,6 +261,12 @@ CONSTANTS
                       \* commits.
     TerminatingPods,  \* TRUE if a deleted Pod terminates for some time (a
                       \* grace period) before it is gone.
+    StopWaitsForPods, \* TRUE if the API server rejects write 3 of Job.Stop
+                      \* (the restore of the Pod template) while
+                      \* status.active > 0: Kubernetes 1.36 and later, with
+                      \* the gate MutableSchedulingDirectivesForSuspendedJobs
+                      \* (Beta, on by default). The model pins Kubernetes
+                      \* 1.37, so the correct configurations set TRUE.
     WorkloadDeletion, \* TRUE if a user can delete a Workload object while
                       \* its Job stays (see Lifecycle).
     CQDeletion,       \* TRUE if a user can delete the ClusterQueue.
@@ -285,6 +290,7 @@ ASSUME
     /\ JobStatusLag \in BOOLEAN
     /\ EvictInFlight \in BOOLEAN
     /\ TerminatingPods \in BOOLEAN
+    /\ StopWaitsForPods \in BOOLEAN
     /\ WorkloadDeletion \in BOOLEAN
     /\ CQDeletion \in BOOLEAN
     /\ WaitForPodsReady \in BOOLEAN
@@ -327,6 +333,11 @@ VARIABLES
     \* The Job object j (see Lifecycle!Jobs).
     \* @writes: api batch/Job
     suspended,     \* suspended[j]: spec.suspend of the Job.
+    stopping,      \* stopping[j]: the Job has the annotation
+                   \* kueue.x-k8s.io/stopping: write 1 of Job.Stop is done,
+                   \* and write 3 is not (see StopJob). Kueue does not see
+                   \* the Job as suspended then (IsSuspended). Always FALSE
+                   \* if StopWaitsForPods is FALSE.
     jobDone,       \* jobDone[j]: the Job has a terminal condition.
     statusActive,  \* statusActive[j]: status.active of the Job, as the Job
                    \* controller last wrote it.
@@ -445,7 +456,7 @@ VARIABLES
 
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt, created, replFor>>
-jobVars   == <<suspended, running, jobDone, statusActive, terminating,
+jobVars   == <<suspended, stopping, running, jobDone, statusActive, terminating,
               parallelism>>
 schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
@@ -454,7 +465,7 @@ vars      == <<wlVars, jobVars, schedVars, seen, stale, hist, cqVars>>
 \* The variables that Lifecycle does not have, except stale and hist. A
 \* step that reuses a step of Lifecycle keeps them unchanged, and
 \* MarkWrite changes stale and hist.
-codeVars  == <<gone, dt, statusActive, terminating, schedVars, seen, cqVars>>
+codeVars  == <<gone, dt, stopping, statusActive, terminating, schedVars, seen, cqVars>>
 
 \* The contract. All its constants and variables have the same names here,
 \* so the refinement mapping is the identity on them.
@@ -736,14 +747,32 @@ QueueAfterEvent(w) ==
 \* Workload. Override: PatchAppliesIfActive.
 PatchApplies(w) == TRUE
 
+\* Kueue sees the Job j as suspended: spec.suspend is set, and the Job
+\* has no stopping annotation (write 3 of Job.Stop is done).
+\* @code: pkg/controller/jobs/job.Job.IsSuspended
+IsSuspended(j) == suspended[j] /\ ~stopping[j]
+
+\* The API server rejects write 3 of Job.Stop for the Job j: the write
+\* changes the Pod template (it removes the annotation and the label that
+\* Kueue added at the start), and the gate
+\* MutableSchedulingDirectivesForSuspendedJobs (Beta, on by default from
+\* Kubernetes 1.36) allows a change of the template of a suspended Job only
+\* with status.active = 0 (shouldAllowMutablePodTemplate in
+\* pkg/registry/batch/job/strategy.go of k8s.io/kubernetes v1.37.4).
+\* Upstream: https://github.com/kubernetes-sigs/kueue/issues/18004; the
+\* open PR https://github.com/kubernetes-sigs/kueue/pull/18005 defers
+\* write 3 until the Job has no active Pods.
+RestoreFails(j) == StopWaitsForPods /\ statusActive[j] > 0
+
 \* The job reconciler sees the Job as stopped.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* @code: pkg/controller/jobs/job.Job.IsActive
 \* Note: reconcileEvicted waits for !job.IsActive(). IsActive is
 \*       status.active != 0. status.active does not count terminating
 \*       Pods (Kubernetes Job controller, Controller.syncJob:
-\*       job.Status.Active = active, from FilterActivePods).
-JobInactive(w) == suspended[JobOf(w)] /\ statusActive[JobOf(w)] = 0
+\*       job.Status.Active = active, from FilterActivePods). stopJob
+\*       returns the error of write 3 before this check (IsSuspended).
+JobInactive(w) == IsSuspended(JobOf(w)) /\ statusActive[JobOf(w)] = 0
 
 \* The Workload reconciler sets Admitted only for an active Workload. Do
 \* not use the name CanAdmit: it is an operator of Lifecycle.
@@ -851,7 +880,10 @@ BulkAfterNoFit(w) ==
 \* Job is suspended (or done). It does not examine status.active:
 \* reconcileDeletedWorkload removes the finalizer in the same reconcile,
 \* right after stopJob returns without an error. reconcileEvicted waits
-\* for !job.IsActive(); this branch does not. The same shape: for a running
+\* for !job.IsActive(); this branch does not. With StopWaitsForPods, stopJob
+\* returns the error of write 3 while status.active > 0, so the finalizer
+\* stays until then (IsSuspended), and the finding needs
+\* StopWaitsForPods = FALSE (Kubernetes before 1.36). The same shape: for a running
 \* Job that stops to match its Workload, ensureMatchingWorkload stops the
 \* Job (stopJobWithoutMatchingWorkload), then deletes the Workload and
 \* removes the finalizer (deleteNotMatchingWorkloads, workload.Delete).
@@ -865,8 +897,8 @@ BulkAfterNoFit(w) ==
 \*       MutableSchedulingDirectivesForSuspendedJobs off, the second Job
 \*       starts while status.active of the first Job is 1.
 \* Open finding 8: the contract releases the quota only when the Pods
-\* drained (Lifecycle!CanRemove). Override: FinalizerRemovableIfDrained.
-FinalizerRemovable(w) == suspended[JobOf(w)] \/ jobDone[JobOf(w)]
+\* drained (Lifecycle!CanRemove). Turned off by StopWaitsForPods = TRUE.
+FinalizerRemovable(w) == IsSuspended(JobOf(w)) \/ jobDone[JobOf(w)]
 
 \* The scheduler processes at most one head of the ClusterQueue in a cycle.
 \* While a popped Workload waits for Assume, the scheduler pops no other
@@ -1053,6 +1085,7 @@ Init ==
     /\ created      = [w \in Workloads |-> Contract!CreatedAtStart(w)]
     /\ replFor      = [w \in Workloads |-> NoSlice]
     /\ suspended    = [j \in Jobs |-> TRUE]
+    /\ stopping     = [j \in Jobs |-> FALSE]
     /\ running      = [j \in Jobs |-> 0]
     /\ jobDone      = [j \in Jobs |-> FALSE]
     /\ statusActive = [j \in Jobs |-> 0]
@@ -1663,7 +1696,7 @@ DeleteWorkload(w) ==
 \*       reconcileEvicted first.
 StartJob(w) ==
     LET c == JobCopy(w) IN
-    /\ suspended[JobOf(w)] /\ ~jobDone[JobOf(w)] /\ ~finished[w]
+    /\ IsSuspended(JobOf(w)) /\ ~jobDone[JobOf(w)] /\ ~finished[w]
     /\ c.admitted /\ ~c.evicted /\ ~c.deleting /\ ~c.finished
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = FALSE]
     /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale, hist>>
@@ -1678,6 +1711,7 @@ StartJob(w) ==
 \*       fails. Finish calls PatchAdmissionStatus (strict).
 FailToStart(w) ==
     /\ Contract!FailToStart(w)
+    /\ IsSuspended(JobOf(w))
     /\ StrictWrite(w)
     /\ UNCHANGED codeVars
     /\ MarkWrite(w)
@@ -1685,18 +1719,35 @@ FailToStart(w) ==
 \* The job reconciler stops the Job of a copy that is evicted, not
 \* admitted, or deleted. It does not stop the elastic Job for a slot that
 \* is not admitted: the scheduling gate holds the new Pods.
+\* Job.Stop does three API writes: (1) spec.suspend=true and the stopping
+\* annotation, (2) status.startTime=nil, (3) restore the Pod template and
+\* remove the annotation. Write 2 changes no fact of the model, so the
+\* step merges it with write 1. Write 3 is part of the step if it
+\* succeeds. With StopWaitsForPods, the API server rejects write 3 while
+\* status.active > 0 (RestoreFails): the Job keeps the annotation
+\* (stopping), and Kueue does not see it as suspended. The job reconciler
+\* calls Job.Stop again in each reconcile: writes 1 and 2 change nothing
+\* then, and write 3 succeeds after status.active is 0. A retry that
+\* fails again changes nothing, so the model has no step for it.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileNotAdmittedJob
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileDeletedWorkload
 \* @code: pkg/controller/jobframework.JobReconciler.stopJob
 \* @code: pkg/controller/jobs/job.Job.Stop
+\* Note: Job.Stop does write 1 only if !IsSuspended, and returns the error
+\*       of write 3 ("restore info").
 StopJob(w) ==
-    LET c == JobCopy(w) IN
-    /\ ~suspended[JobOf(w)] /\ ~jobDone[JobOf(w)]
+    LET c == JobCopy(w)
+        j == JobOf(w)
+    IN
+    /\ ~IsSuspended(j) /\ ~jobDone[j]
     /\ ~c.finished
     /\ c.evicted \/ (~IsSlice(w) /\ ~c.admitted) \/ c.deleting
-    /\ suspended' = [suspended EXCEPT ![JobOf(w)] = TRUE]
-    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale, hist>>
+    /\ ~(stopping[j] /\ RestoreFails(j))
+    /\ suspended' = [suspended EXCEPT ![j] = TRUE]
+    /\ stopping'  = [stopping  EXCEPT ![j] = RestoreFails(j)]
+    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, statusActive, terminating,
+                   gone, dt, schedVars, seen, cqVars, stale, hist>>
 
 \* The job reconciler releases the quota of an evicted Workload when it
 \* sees the Job as stopped. For a deleted Workload, the job reconciler
@@ -1807,11 +1858,13 @@ PodStart(w) ==
     /\ running[w] < count[w]
     /\ running'      = [running      EXCEPT ![w] = @ + 1]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] + 1)]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, terminating, schedVars, seen, stale, hist, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, jobDone, terminating, schedVars, seen, stale,
+                   hist, cqVars>>
 
-\* The Job controller deletes a Pod of a suspended Job. The Pod is not
-\* active when its deletion starts. With TerminatingPods, the Pod
-\* terminates until PodGone.
+\* The Job controller deletes a Pod of a suspended Job. It reads
+\* spec.suspend, so it also deletes the Pods of a Job with the stopping
+\* annotation. The Pod is not active when its deletion starts. With
+\* TerminatingPods, the Pod terminates until PodGone.
 \* @env: kubernetes: the Job controller deletes the Pods of a suspended
 \*       Job (Controller.manageJob, deleteJobPods).
 PodStop(w) ==
@@ -1820,7 +1873,8 @@ PodStop(w) ==
     /\ terminating'  = [terminating  EXCEPT ![w] =
                           IF TerminatingPods THEN @ + 1 ELSE @]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] - 1)]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, schedVars, seen, stale, hist, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, jobDone, schedVars, seen, stale, hist,
+                   cqVars>>
 
 \* A terminating Pod is gone. In TLC runs with TerminatingPods, the count
 \* has no upper bound: a Job can run and stop again while old Pods
@@ -1829,7 +1883,7 @@ PodStop(w) ==
 PodGone(w) ==
     /\ terminating[w] > 0
     /\ terminating' = [terminating EXCEPT ![w] = @ - 1]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, running, jobDone, statusActive,
+    /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, running, jobDone, statusActive,
                    schedVars, seen, stale, hist, cqVars>>
 
 \* The Job controller writes status.active from the Pods.
@@ -1839,7 +1893,7 @@ SyncJobStatus(w) ==
     /\ JobStatusLag
     /\ statusActive[w] # running[w]
     /\ statusActive' = [statusActive EXCEPT ![w] = running[w]]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, running, jobDone, terminating,
+    /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, running, jobDone, terminating,
                    schedVars, seen, stale, hist, cqVars>>
 
 \* The Pods of the Job complete. The Job controller writes the terminal
@@ -1855,7 +1909,8 @@ JobComplete(w) ==
     /\ jobDone'      = [jobDone      EXCEPT ![w] = TRUE]
     /\ running'      = [running      EXCEPT ![w] = 0]
     /\ statusActive' = [statusActive EXCEPT ![w] = 0]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, terminating, schedVars, seen, stale, hist, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, terminating, schedVars, seen, stale, hist,
+                   cqVars>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -1992,6 +2047,7 @@ TypeOK ==
     /\ gone         \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
     /\ dt           \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
     /\ suspended    \in [Jobs -> BOOLEAN]
+    /\ stopping     \in [Jobs -> IF StopWaitsForPods THEN BOOLEAN ELSE {FALSE}]
     /\ running      \in [Jobs -> 0..MaxCount]
     /\ jobDone      \in [Jobs -> BOOLEAN]
     /\ statusActive \in [Jobs -> 0..MaxCount]
@@ -2073,7 +2129,7 @@ Local(w) ==
      admission |-> admission[w], admitted |-> admitted[w],
      evicted |-> evicted[w], finished |-> finished[w],
      deleting |-> deleting[w], gone |-> gone[w], dt |-> dt[w],
-     suspended |-> suspended[w], running |-> running[w],
+     suspended |-> suspended[w], stopping |-> stopping[w], running |-> running[w],
      jobDone |-> jobDone[w], statusActive |-> statusActive[w],
      terminating |-> terminating[w],
      queue |-> queue[w], cache |-> cache[w], inflight |-> inflight[w],
@@ -2123,6 +2179,15 @@ LocalLemmas(r) ==
     /\ JobStatusLag \/ r.statusActive = r.running
     /\ r.jobDone => r.statusActive = 0
     /\ TerminatingPods \/ r.terminating = 0
+    \* The stop of the Job (StopJob). Without the status lag, write 3
+    \* succeeds only with no running Pods, and no Pod starts after it. Only
+    \* the stop of an admitted Workload with running Pods leaves the
+    \* annotation, after an eviction or a deletion. Kueue releases the
+    \* quota only after write 3.
+    /\ StopWaitsForPods \/ ~r.stopping
+    /\ r.stopping => r.suspended
+    /\ r.stopping /\ ~r.jobDone => r.admitted /\ (r.evicted \/ r.deleting)
+    /\ StopWaitsForPods /\ ~JobStatusLag /\ r.suspended /\ ~r.stopping => r.running = 0
     \* The deletion and DeactivationTarget.
     /\ WorkloadDeletion \/ (~r.deleting /\ ~r.gone)
     /\ r.gone => r.deleting /\ pending
