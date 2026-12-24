@@ -112,7 +112,8 @@ Gobra proofs for selected Go functions. Not planned in detail yet.
 
 | When | Job | Fails if |
 |---|---|---|
-| Each push and PR | `make check-full` | A configuration does not give its expected result. |
+| Each push and PR | `make check` (all configurations except the long ones) | A configuration does not give its expected result. |
+| Nightly | `make check-full` (all configurations) | A configuration does not give its expected result. |
 | Nightly | Layer 1 against `kubernetes-sigs/kueue` `main` | A referenced function changed after the pinned ref. |
 | Nightly | Layer 3 against `main` | A trace is not a behavior of the spec. |
 | Weekly | Layer 4 against `main` | A generated test fails, or its trace fails layer 3. |

@@ -72,13 +72,15 @@ TLC_POOL = flock $(TLC_LOCK) $(MEM_SCOPE) \
 
 # The checks. The lint runs first, because it takes a second. Each lint
 # problem fails. The modes of hack/tlc.sh:
-# - check-quick (about 6 minutes): the review loop. The state search of
+# - check-quick (about 14 minutes): the review loop. The state search of
 #   each configuration without the liveness properties, all broken,
 #   witness and finding configurations, and a simulation of the long
 #   safety configurations.
-# - check (about 25 minutes): each change. All configurations, but not the
-#   long ones (a "\* long:" line).
-# - check-full (about 2 hours): before each push. All configurations.
+# - check (about 17 minutes from an empty cache): before each commit and
+#   each push. All configurations, but not the long ones (a "\* long:"
+#   line).
+# - check-full (more than 1 hour): each night in CI, and before a bump of
+#   the pinned Kueue ref. All configurations.
 check-quick: LINT_FLAGS := -strict
 check-quick: lint findings $(TLA_JAR)
 	@$(TLC_POOL) quick $(TLC_CFGS)

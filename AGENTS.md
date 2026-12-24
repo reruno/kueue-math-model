@@ -157,10 +157,11 @@ not decide what Kueue must do.
 2. If the PR changes observable behavior or a rule, update the spec, its
    comments and the `.cfg` files. A pure refactor needs no model change.
 3. Run `make check-quick` for a fast result. While you work on one
-   subsystem, add `SPEC=<Subsystem>`. Then run `make check`. Before a
-   push, run `make check-full`. The cache of results skips the
-   configurations whose inputs did not change
-   (`docs/check-performance.md`).
+   subsystem, add `SPEC=<Subsystem>`. Run `make check` before each commit
+   and each push. The cache of results skips the configurations whose
+   inputs did not change (`docs/check-performance.md`). `make check-full`
+   also runs the long configurations. It runs each night in CI. Run it
+   also before you bump the pinned Kueue ref.
 4. If TLC finds a violation, write a finding (see "Reports: errata and
    findings"). Classify it: model mistake, open requirement, or behavior of
    the code.
@@ -230,8 +231,8 @@ events.
 | Task | Command |
 |---|---|
 | Run the quick checks for a review (no liveness properties, simulation of the long configurations) | `make check-quick` |
-| Run the checks for each change (skips the long configurations) | `make check` |
-| Run all checks, before each push | `make check-full` |
+| Run the checks before each commit and push (skips the long configurations) | `make check` |
+| Run all checks (each night in CI, and before a bump of the pinned Kueue ref) | `make check-full` |
 | Run all TLA+ checks | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
 | Check the open findings that each `Controllers` and `ElasticJob` configuration keeps on | `make findings` |
@@ -243,6 +244,7 @@ events.
 | Run the checks of one subsystem only | `make check-quick SPEC=<Subsystem>` (also `check`) |
 | Run all configurations again, without the cache of results | `make check CACHE=0` |
 | Change the memory limit of the checks (default `7G`; see `README.md`) | `make check TLC_MEM=5G` |
+| Share one lock with other worktrees on the same machine, so that only one TLC run or pool goes at a time | `make check TLC_LOCK=<path>/states.lock` |
 | Change the Java heap or the TLC threads of `make tlc` (defaults `3g` and `16`) | `make tlc CFG=<file> TLC_HEAP=6g TLC_WORKERS=8` |
 | Download the pinned tools | `make tools` |
 | Delete TLC output | `make clean` |
