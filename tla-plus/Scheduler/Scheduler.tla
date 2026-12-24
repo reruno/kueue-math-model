@@ -657,7 +657,7 @@ Contract == INSTANCE Lifecycle WITH
     created          <- [w \in W |-> TRUE],
     replFor          <- [w \in W |-> "none"]
 
-ContractSpec == Contract!Spec
+ContractSpec == Contract!RefinementSpec
 
 -----------------------------------------------------------------------------
 (* The other components. Each step reuses the contract step and keeps the  *)

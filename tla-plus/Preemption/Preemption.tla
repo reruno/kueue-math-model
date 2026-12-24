@@ -835,7 +835,7 @@ IndInv == TypeOK /\ Contract!IndBody /\ SchedulerLemma
 
 \* Every behavior of this spec is a behavior of Lifecycle.
 \* Origin: the three-level plan (docs/roadmap.md).
-ContractSpec == Contract!Spec
+ContractSpec == Contract!RefinementSpec
 
 ContractFinishedIsTerminal      == Contract!FinishedIsTerminal
 ContractUnchargeOnlyWhenDrained == Contract!UnchargeOnlyWhenDrained

@@ -918,7 +918,7 @@ Progress == <>Done
 
 \* The refinement: each step is a step of Lifecycle for the Parents, or
 \* leaves the facts of the Parents unchanged.
-ContractSpec == Contract!Spec
+ContractSpec == Contract!RefinementSpec
 
 \* The contract invariants and properties, under their own names, so that a
 \* .cfg file can list them and TLC names the rule that fails.

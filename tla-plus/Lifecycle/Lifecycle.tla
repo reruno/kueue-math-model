@@ -723,6 +723,17 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* Spec in the form that a lower-level spec checks as its refinement
+\* (ContractSpec). The two formulas are equal: [A]_v is A \/ UNCHANGED v,
+\* so [UNCHANGED vars \/ Next]_vars is Next \/ UNCHANGED vars. Only the
+\* order differs. TLC evaluates [A]_v from left to right, A first. Most
+\* steps of a lower-level spec do not change the facts of the contract
+\* (for example, the steps of the cache and of the queue), so TLC then
+\* compares the variables and does not evaluate Next. In Controllers,
+\* the check of Next on each step was more than half of the work of TLC
+\* (docs/check-performance.md, step 10).
+RefinementSpec == Init /\ [][UNCHANGED vars \/ Next]_vars
+
 \* Fairness for the cleanup steps: the job reconciler, the Workload
 \* reconciler and the Job controller keep working. Evictions, reservations
 \* and user actions get no fairness. The job reconciler finishes an
@@ -973,9 +984,14 @@ InactiveNeverAdmitted ==
 \* finish of the replaced slot does not lower it (KeptAdmission, see
 \* RunOnlyWithinAdmission). Without an elastic Job, this is "the quota of w is
 \* uncharged only when its Job has no running Pods".
+\* The admitted counts depend only on wlVars. So a step that keeps wlVars
+\* keeps the property, and UNCHANGED wlVars comes first: TLC evaluates the
+\* disjunction from left to right, and does not compute the counts for
+\* this step (docs/check-performance.md, step 10).
 UnchargeOnlyWhenDrained ==
-    [][\A j \in Jobs :
-          JobAdmittedCount(j)' < JobAdmittedCount(j) => running[j] <= JobAdmittedCount(j)']_vars
+    [][\/ UNCHANGED wlVars
+       \/ \A j \in Jobs :
+             JobAdmittedCount(j)' < JobAdmittedCount(j) => running[j] <= JobAdmittedCount(j)']_vars
 
 \* A Workload becomes finished only when its Job is done, or when the
 \* admitted count of the other Workloads of its Job still covers the

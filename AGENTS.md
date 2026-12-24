@@ -59,11 +59,14 @@ not decide what Kueue must do.
 3. Follow the three levels in `docs/roadmap.md`. `Lifecycle` is the
    contract. A lower-level or feature spec must keep the contract: check
    the refinement (`Contract == INSTANCE Lifecycle`, then
-   `PROPERTY ContractSpec` with `ContractSpec == Contract!Spec`) and the
-   contract invariants. If a feature needs a change of the contract, change
-   `Lifecycle` first, and keep all its checks passing. Do not give a guard
-   that a configuration replaces the same name as an operator of
-   `Lifecycle`, so that the override applies to one module only.
+   `PROPERTY ContractSpec` with `ContractSpec == Contract!RefinementSpec`)
+   and the contract invariants. `RefinementSpec` is `Spec` with
+   `UNCHANGED vars` first, so that TLC checks the refinement faster
+   (`docs/check-performance.md`, step 10). If a feature needs a change of
+   the contract, change `Lifecycle` first, and keep all its checks
+   passing. Do not give a guard that a configuration replaces the same
+   name as an operator of `Lifecycle`, so that the override applies to one
+   module only.
    If a step of a lower-level spec does what a contract step does, reuse
    the contract step: `Contract!Step(w)`, then the extra writes, then
    `UNCHANGED` of the other variables (see `Deactivate` in `Controllers`).

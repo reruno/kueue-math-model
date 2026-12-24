@@ -2012,7 +2012,7 @@ ProgressSpec ==
 
 \* Every behavior of this spec is a behavior of Lifecycle.
 \* Origin: the three-level plan (docs/roadmap.md).
-ContractSpec == Contract!Spec
+ContractSpec == Contract!RefinementSpec
 
 \* The contract invariants and properties, under their own names, so that a
 \* .cfg file can list them and TLC names the rule that fails.

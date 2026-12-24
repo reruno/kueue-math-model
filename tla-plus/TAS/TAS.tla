@@ -912,7 +912,7 @@ Progress == <>Done
 -----------------------------------------------------------------------------
 (* The contract properties, for the configurations                         *)
 
-ContractSpec                    == Contract!Spec
+ContractSpec                    == Contract!RefinementSpec
 ContractQuotaSafety             == Contract!QuotaSafety
 ContractCapacitySafety          == Contract!CapacitySafety
 ContractRunOnlyWithinAdmission  == Contract!RunOnlyWithinAdmission
