@@ -198,7 +198,11 @@ clean:
 # run is fast. Each step runs in DRIFT_SCOPE: a memory limit of DRIFT_MEM
 # and no swap, if systemd-run is available. CI has no systemd session of
 # the user, so it sets DRIFT_SCOPE to empty.
-KUEUE     ?= ../kueue-main
+# KUEUE is next to this checkout in kueue-workspace. A worktree under
+# branches/ has no ../kueue-main, so the default then comes from the
+# workspace of the Git directory (<workspace>/.git/modules/kueue-math-model).
+# Without a Kueue repository, make lint checks only the format.
+KUEUE     ?= $(if $(wildcard ../kueue-main/.git),../kueue-main,$(abspath $(shell git rev-parse --git-common-dir 2>/dev/null)/../../../kueue-main))
 KUEUE_URL ?= https://github.com/kubernetes-sigs/kueue.git
 KUEUE_REF := $(shell sed -n 's|.*kubernetes-sigs/kueue/tree/\([0-9a-f]\{40\}\).*|\1|p' README.md | head -1)
 BASE      ?= $(KUEUE_REF)
