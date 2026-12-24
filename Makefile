@@ -244,3 +244,87 @@ drift-test:
 
 $(DRIFT): hack/tools/go.mod $(wildcard hack/tools/drift/*.go)
 	cd hack/tools && go build -o $(DRIFT) ./drift
+
+# Layer 3 of docs/conformance.md: trace validation of Lifecycle. The
+# targets run Kueue envtest integration tests with the API server audit
+# log on, convert the log to traces (hack/tools/trace), and check each
+# trace with TLC (tla-plus/Lifecycle/MCTraceLifecycle.tla).
+# - TRACE_TREE: a Kueue worktree at the pinned ref. "make trace-tree"
+#   makes it from KUEUE, applies hack/conformance/kueue-audit.patch (the
+#   audit log of envtest) and compiles the CRDs.
+# - TRACE_PKG, TRACE_FOCUS, TRACE_LABELS: the test package and the Ginkgo
+#   filters. One package at a time: the tests and TLC share TLC_LOCK.
+# - TRACE_OUT: the audit logs (audit/), the traces and the results.
+# For example:
+#   make trace TRACE_TREE=../branches/kueue-math-model-conformance
+TRACE_TREE   ?= $(abspath $(KUEUE)/../branches/kueue-math-model-conformance)
+TRACE_PKG    ?= ./test/integration/singlecluster/controller/jobs/job/
+TRACE_FOCUS  ?= Interacting with scheduler
+TRACE_LABELS ?= !slow
+TRACE_OUT    ?= $(CURDIR)/states/trace
+TRACE_GO_ENV ?= GOMAXPROCS=4 GOFLAGS=-mod=vendor
+KUBEBUILDER_ASSETS ?= $(lastword $(sort $(wildcard $(HOME)/.local/share/kubebuilder-envtest/k8s/*-linux-amd64)))
+TRACE        := $(CURDIR)/bin/trace
+
+.PHONY: trace trace-tree trace-run trace-check trace-test testgen testgen-run
+
+# TRACE_COVER=1 also measures the statement coverage of COVER_PKGS (Go
+# coverage blocks) and writes $(TRACE_OUT)/cover.out and cover.txt.
+COVER_PKGS ?= sigs.k8s.io/kueue/pkg/controller/jobframework,sigs.k8s.io/kueue/pkg/controller/jobs/job,sigs.k8s.io/kueue/pkg/controller/core,sigs.k8s.io/kueue/pkg/scheduler,sigs.k8s.io/kueue/pkg/workload
+TRACE_COVER_FLAGS = $(if $(filter 1,$(TRACE_COVER)),-coverpkg=$(COVER_PKGS) -coverprofile=$(TRACE_OUT)/cover.out)
+
+trace: trace-run trace-check
+
+trace-tree:
+	@set -e; if [ ! -d $(TRACE_TREE) ]; then \
+	  git -C $(KUEUE) worktree add --detach $(TRACE_TREE) $(KUEUE_REF); \
+	  git -C $(TRACE_TREE) apply $(CURDIR)/hack/conformance/kueue-audit.patch; \
+	fi; \
+	mkdir -p $(TRACE_TREE)/config/components/crd/_output; \
+	kubectl kustomize $(TRACE_TREE)/config/components/crd > $(TRACE_TREE)/config/components/crd/_output/crds-with-webhooks.yaml; \
+	kubectl kustomize $(TRACE_TREE)/config/components/crd/alpha > $(TRACE_TREE)/config/components/crd/_output/crds-alpha.yaml
+
+# Run the tests with the audit log on. Each API server writes one
+# audit-*.log in $(TRACE_OUT)/audit.
+trace-run:
+	@test -d $(TRACE_TREE) || { echo "Run make trace-tree first"; exit 2; }
+	@rm -rf $(TRACE_OUT)/audit; mkdir -p $(TRACE_OUT)/audit
+	cd $(TRACE_TREE) && flock $(TLC_LOCK) env $(TRACE_GO_ENV) \
+	  KUBEBUILDER_ASSETS=$(KUBEBUILDER_ASSETS) PROJECT_DIR=$(TRACE_TREE)/ \
+	  KUEUE_AUDIT_DIR=$(TRACE_OUT)/audit KUEUE_AUDIT_POLICY=$(CURDIR)/hack/conformance/audit-policy.yaml \
+	  go test -count=1 -p 1 -timeout 60m $(TRACE_COVER_FLAGS) $(TRACE_PKG) -args \
+	  -ginkgo.focus="$(TRACE_FOCUS)" -ginkgo.label-filter="$(TRACE_LABELS)" -ginkgo.v
+
+# Convert the audit logs to traces, and check each trace with TLC.
+trace-check: $(TRACE) $(TLA_JAR)
+	@rm -rf $(TRACE_OUT)/traces
+	$(TRACE) convert -audit $(TRACE_OUT)/audit -out $(TRACE_OUT)/traces
+	flock $(TLC_LOCK) $(TRACE) check -traces $(TRACE_OUT)/traces -model $(CURDIR) -jar $(TLA_JAR)
+
+# Layer 4 of docs/conformance.md: test generation. TLC writes the state
+# graph of TESTGEN_CFG, and hack/tools/trace gen writes one Ginkgo entry
+# for each step of a test between stable states into TRACE_TREE.
+# "make testgen-run" runs the generated tests with the audit log and the
+# coverage on, then checks their traces (layer 3).
+TESTGEN_CFG   ?= tla-plus/Lifecycle/TestgenLifecycle.cfg
+TESTGEN_FILE  ?= $(TRACE_TREE)/$(TRACE_PKG)/zz_conformance_generated_test.go
+TESTGEN_QUOTA := $(shell sed -n 's/^ *Quota = \([0-9]*\).*/\1/p' $(TESTGEN_CFG))
+
+testgen: $(TRACE) $(TLA_JAR)
+	@mkdir -p $(TRACE_OUT)/testgen
+	cd $(dir $(TESTGEN_CFG)) && flock $(TLC_LOCK) java -Xmx1g -XX:+UseParallelGC -DTLA-Library=$(TLA_LIBRARY) \
+	  -cp $(TLA_JAR) tlc2.TLC -workers 2 -cleanup -metadir $(TRACE_OUT)/testgen/states \
+	  -dump dot,actionlabels $(TRACE_OUT)/testgen/states.dot \
+	  -config $(notdir $(TESTGEN_CFG)) MCLifecycle.tla > $(TRACE_OUT)/testgen/tlc.out
+	$(TRACE) gen -dot $(TRACE_OUT)/testgen/states.dot -quota $(TESTGEN_QUOTA) -out $(TESTGEN_FILE)
+
+testgen-run:
+	$(MAKE) trace-run TRACE_FOCUS="Conformance generated" TRACE_LABELS= TRACE_COVER=1
+	cd $(TRACE_TREE) && go tool cover -func=$(TRACE_OUT)/cover.out > $(TRACE_OUT)/cover.txt; tail -1 $(TRACE_OUT)/cover.txt
+	$(MAKE) trace-check
+
+trace-test:
+	cd hack/tools && go test ./trace
+
+$(TRACE): hack/tools/go.mod $(wildcard hack/tools/trace/*.go)
+	cd hack/tools && go build -o $(TRACE) ./trace

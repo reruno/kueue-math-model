@@ -1,0 +1,24 @@
+diff --git a/test/integration/framework/framework.go b/test/integration/framework/framework.go
+index 20f39e4f6..9e8ab1a5b 100644
+--- a/test/integration/framework/framework.go
++++ b/test/integration/framework/framework.go
+@@ -185,6 +185,19 @@ func (f *Framework) newTestEnv() (*envtest.Environment, *tailBuffer) {
+ 		testEnv.ControlPlane.GetAPIServer().Configure().Append("enable-admission-plugins", strings.Join(f.APIServerAdmissionPlugins, ","))
+ 	}
+ 
++	// Conformance harness (kueue-math-model, layer 3): if KUEUE_AUDIT_DIR is
++	// set, the API server writes an audit log there, one file for each
++	// control plane. KUEUE_AUDIT_POLICY names the audit policy file.
++	if dir := os.Getenv("KUEUE_AUDIT_DIR"); dir != "" {
++		logPath := filepath.Join(dir, fmt.Sprintf("audit-%d-%d.log", os.Getpid(), time.Now().UnixNano()))
++		testEnv.ControlPlane.GetAPIServer().Configure().
++			Append("audit-policy-file", os.Getenv("KUEUE_AUDIT_POLICY")).
++			Append("audit-log-path", logPath).
++			Append("audit-log-format", "json").
++			Append("audit-log-maxsize", "0").
++			Append("audit-log-mode", "blocking")
++	}
++
+ 	var apiServerErr *tailBuffer
+ 	if level, err := strconv.Atoi(os.Getenv("API_LOG_LEVEL")); err == nil && level > 0 {
+ 		testEnv.ControlPlane.GetAPIServer().Configure().Append("v", strconv.Itoa(level))
