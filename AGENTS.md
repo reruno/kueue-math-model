@@ -151,7 +151,7 @@ not decide what Kueue must do.
 ## Workflow for a Kueue PR
 
 1. Find the model actions that the PR touches: run
-   `make drift HEAD=<commit of the PR>`. The report lists the steps whose
+   `make drift PR=<number of the PR>`. The report lists the steps whose
    code changed. You can also search the `@code` fields in `tla-plus/` for
    the Go functions of the PR.
 2. If the PR changes observable behavior or a rule, update the spec, its
@@ -236,6 +236,8 @@ events.
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
 | Check the open findings that each `Controllers` and `ElasticJob` configuration keeps on | `make findings` |
 | List the steps whose Kueue code changed after the pinned ref | `make drift` (`HEAD=<ref>`, default `upstream/main`) |
+| List the steps that a Kueue PR changes (fetches the PR from `kubernetes-sigs/kueue`) | `make drift PR=<n>` |
+| Run the unit tests of the drift tool | `make drift-test` |
 | Show the Kueue writers of each fact and the steps that cover them | `make coverage` (writes `drift-coverage.md`) |
 | Run only the correct configurations | `make tla-correct` |
 | Run only the broken, witness and finding configurations | `make tla-broken` |

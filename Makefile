@@ -154,30 +154,46 @@ clean:
 	rm -rf states tla-plus/*/*_TTrace_*
 
 # The drift tool (docs/drift-detection.md). It compares the Kueue code at
-# BASE and HEAD, and writes drift-report.md. The exit code is 1 if the
+# BASE and HEAD, and writes drift-report.md. make fails if the
 # report has a HIGH item. For example:
 #   make drift HEAD=upstream/main
 #   make drift BASE=<old-sha> HEAD=<pinned-sha>   (a run on past data)
+#   make drift PR=<n>                             (a Kueue PR)
+# PR=<n> fetches main and the head of the PR from KUEUE_URL into the
+# repository KUEUE (only FETCH_HEAD changes there). BASE is then the merge
+# base of the PR and main, so that the report shows only the changes of the
+# PR.
 # The source trees stay in DRIFT_DIR, one for each commit, so that the next
-# run is fast. If systemd-run is available, each step runs with a memory
-# limit of DRIFT_MEM and no swap.
+# run is fast. Each step runs in DRIFT_SCOPE: a memory limit of DRIFT_MEM
+# and no swap, if systemd-run is available. CI has no systemd session of
+# the user, so it sets DRIFT_SCOPE to empty.
 KUEUE     ?= ../kueue-main
+KUEUE_URL ?= https://github.com/kubernetes-sigs/kueue.git
 KUEUE_REF := $(shell sed -n 's|.*kubernetes-sigs/kueue/tree/\([0-9a-f]\{40\}\).*|\1|p' README.md | head -1)
 BASE      ?= $(KUEUE_REF)
 HEAD      ?= upstream/main
+PR        ?=
 DRIFT_DIR ?= $(HOME)/.cache/kueue-drift
 DRIFT_MEM ?= 2500M
 DRIFT     := $(CURDIR)/bin/drift
 DRIFT_ENV := GOMAXPROCS=4 GOMEMLIMIT=1800MiB GOTMPDIR=$(DRIFT_DIR)/tmp
-DRIFT_RUN := $(DRIFT_ENV) $(if $(shell command -v systemd-run),systemd-run --user --scope -q -p MemoryMax=$(DRIFT_MEM) -p MemorySwapMax=0 --)
+DRIFT_SCOPE ?= $(if $(shell command -v systemd-run),systemd-run --user --scope -q -p MemoryMax=$(DRIFT_MEM) -p MemorySwapMax=0 --)
+DRIFT_RUN := $(DRIFT_ENV) $(DRIFT_SCOPE)
 
 .PHONY: drift drift-test lint coverage
 
 drift: $(DRIFT)
 	@set -e; mkdir -p $(DRIFT_DIR)/tmp $(DRIFT_DIR)/trees; \
 	pin=$$(git -C $(KUEUE) rev-parse $(KUEUE_REF)); \
-	base=$$(git -C $(KUEUE) rev-parse $(BASE)); \
-	head=$$(git -C $(KUEUE) rev-parse $(HEAD)); \
+	if [ -n "$(PR)" ]; then \
+	  git -C $(KUEUE) fetch -q $(KUEUE_URL) main; main=$$(git -C $(KUEUE) rev-parse FETCH_HEAD); \
+	  git -C $(KUEUE) fetch -q $(KUEUE_URL) refs/pull/$(PR)/head; head=$$(git -C $(KUEUE) rev-parse FETCH_HEAD); \
+	  base=$$(git -C $(KUEUE) merge-base $$main $$head); \
+	  echo "== PR $(PR): base $$base (the merge base with main), head $$head"; \
+	else \
+	  base=$$(git -C $(KUEUE) rev-parse $(BASE)); \
+	  head=$$(git -C $(KUEUE) rev-parse $(HEAD)); \
+	fi; \
 	for r in $$pin $$base $$head; do \
 	  t=$(DRIFT_DIR)/trees/$$r; \
 	  [ -d $$t ] && continue; \

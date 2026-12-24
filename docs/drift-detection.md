@@ -180,14 +180,54 @@ HIGH  sigs.k8s.io/kueue/pkg/controller/foo.(*Reconciler).Reconcile
 
 ## Modes
 
-| Mode | Base | Head | When | Use |
-|---|---|---|---|---|
-| Ref bump | The pinned ref | `upstream/main` | Weekly, or before a planned bump | Make the list of model changes for a bump. |
-| PR | The merge base of the PR | The head of the PR | When a Kueue PR opens or changes | Before a review: which model actions the PR touches. |
-| Nightly | The pinned ref | `upstream/main` | Each night in CI | Show how far the model is behind Kueue. |
+| Mode | Base | Head | When | Use | Command |
+|---|---|---|---|---|---|
+| Ref bump | The pinned ref | `upstream/main` | Weekly, or before a planned bump | Make the list of model changes for a bump. | `make drift` |
+| PR | The merge base of the PR | The head of the PR | When a Kueue PR opens or changes | Before a review: which model actions the PR touches. | `make drift PR=<n>` |
+| Nightly | The pinned ref | `main` | Each night in CI | Show how far the model is behind Kueue. | `.github/workflows/drift.yml` |
 
-The PR mode uses the same program with other refs. For a PR, the report also
-gives the reviewer a list of the model rules that the PR can break.
+The PR mode uses the same program with other refs. The first design also
+gave the reviewer a list of the model rules that the PR can break. That
+part is not built: the report names the steps, and the rules of a step
+are in its spec.
+
+### The PR mode
+
+`make drift PR=<n>` does these steps:
+
+1. Fetch `main` and `refs/pull/<n>/head` from `KUEUE_URL` (default
+   `https://github.com/kubernetes-sigs/kueue.git`) into the repository
+   `KUEUE`. The fetch writes only `FETCH_HEAD`: it adds no branch and no
+   tag.
+2. Use the merge base of the PR and `main` as the base, and the head of
+   the PR as the head. So the report shows only the changes of the PR, also
+   when `main` moved after the pinned ref.
+3. Resolve the `@code` fields at the pinned ref, as in the other modes.
+
+A PR that is based on an old commit of `main` also shows the changes of
+`main` between that commit and the pinned ref. Rebase the PR, or read the
+commits of each item. `make drift` fails if the report has a HIGH item.
+
+### The nightly job
+
+`.github/workflows/drift.yml` runs each night at 04:00 UTC, and on a
+manual run (`workflow_dispatch`). The manual run takes an optional PR
+number: then it runs the PR mode. The job:
+
+1. Clones `main` of `kubernetes-sigs/kueue` (a bare clone with the full
+   history, about 140 MB), because the report lists the commits of each
+   change.
+2. Runs `make drift` with `DRIFT_SCOPE=` (the runner has no systemd
+   session of the user).
+3. Adds `drift-report.md` to the job summary, and uploads it as the
+   artifact `drift-report`.
+
+A HIGH item gives a warning, not a failure. The reason: the nightly job
+compares `main` with the pinned ref, so a HIGH item stays until the next
+bump of the pin. A failure would repeat each night, and a person stops
+reading a check that always fails. The job fails only if the tool cannot
+make the report, for example if the build of the Kueue source fails. The
+job opens no issue and writes nothing to `kubernetes-sigs/kueue`.
 
 ## Reverse search and the baseline
 
@@ -282,9 +322,25 @@ The prototype differs from the design in these points:
    packages that the model does not cover, and `inside` lists the
    exceptions.
 5. The hash ignores empty lines and indentation, because `go/printer`
-   prints a removed comment line as an empty line.
+   prints a removed comment line as an empty line. It also ignores the
+   statements that only log, record a metric or send an event (`quiet` in
+   `hack/tools/drift/source.go`): a call of `Info` or `Error` on a
+   logger, the assignment of a logger, a call into the `metrics` package,
+   and `Eventf` of a recorder. These statements change no fact of the
+   model. The check uses names only, because the tool hashes the source
+   without types.
 6. An ERROR item does not stop the tool, and it does not change the exit
    code.
+7. The report starts with the list of the commits behind the HIGH and
+   MEDIUM items, with the number of steps of each commit. A person triages
+   each commit one time. A commit is in the list only if it changed the
+   hash of the function: `git log -L` also finds the commits that changed
+   only a comment or a log line of the function, and the tool removes
+   them.
+8. A `@code` function that exists at neither ref is not compared, and the
+   header counts it. This happens on past data: the links resolve at the
+   pinned ref, and a function that moved to another package after the
+   range exists at neither ref of the range.
 
 The first run on past data: base `e6bf1d141` (2026-12-06), head the
 pinned ref, 301 commits.

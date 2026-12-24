@@ -1,0 +1,77 @@
+# The drift of the model against Kueue (docs/drift-detection.md).
+#
+# - Each night: compare Kueue main with the pinned ref (README.md). The
+#   report lists the model steps whose Kueue code changed after the pin.
+# - On a manual run with a PR number: compare that kubernetes-sigs/kueue PR
+#   with its merge base on main.
+#
+# The report goes to the job summary and to an artifact. A HIGH item gives
+# a warning, not a failure: the drift stays until the next bump of the pin,
+# so a failure would repeat each night and hide new failures. The job fails
+# only if the tool cannot make the report. The workflow writes nothing to
+# kubernetes-sigs/kueue.
+name: drift
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "A kubernetes-sigs/kueue PR number. Empty: main against the pinned ref."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Kueue can need a newer Go than the drift tool.
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: hack/tools/go.mod
+          cache-dependency-path: hack/tools/go.sum
+      # The report lists the commits of each change, so it needs the
+      # history of main from the pinned ref.
+      - name: Get Kueue
+        run: git clone -q --bare --no-tags --single-branch https://github.com/kubernetes-sigs/kueue.git "$RUNNER_TEMP/kueue"
+      - name: Make the drift report
+        env:
+          PR: ${{ inputs.pr }}
+        run: |
+          case "$PR" in
+            "") ;;
+            *[!0-9]*) echo "::error::The PR input must be a number."; exit 2 ;;
+          esac
+          # make fails also if the report has a HIGH item. Only the tool
+          # writes drift-report.md, so a report with a HIGH item is a
+          # warning, and a failure without a report is an error.
+          rc=0
+          make drift KUEUE="$RUNNER_TEMP/kueue" HEAD=main PR="$PR" \
+            DRIFT_DIR="$RUNNER_TEMP/drift" DRIFT_SCOPE= || rc=$?
+          if [ -n "$PR" ]; then
+            echo "Kueue PR: https://github.com/kubernetes-sigs/kueue/pull/$PR" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -s drift-report.md ]; then
+            cat drift-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            if grep -qE '^\| HIGH \| [1-9]' drift-report.md 2>/dev/null; then
+              echo "::warning::The drift report has HIGH items: a model step can need a change. See the job summary."
+            else
+              exit "$rc"
+            fi
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: drift-report
+          path: drift-report.md
+          if-no-files-found: ignore
