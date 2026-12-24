@@ -490,7 +490,7 @@ without the setup of the job, which takes about 30 seconds):
 | | `three-deactivation-222` | 352,811 | 1 min 42 s (N2) |
 | `MCElasticJob` (long) | `start1` (long) | 2,046,690 | 7 min 16 s (V3); 12 min 46 s (N2, run 51643419101) |
 | | `start2` | 14,548 | 6 s (N2) |
-| `MCElasticJob.errors` (long) | `errors-start1` | 110,528 to the violation | 49 s (N2): `ContractRunOnlyWithinAdmission` breaks |
+| `MCElasticJob.errors` (long) | `errors-start1` | 146,925 | 1 min 1 s (run 51653410181, after the fix of `KeptAdmission`); before the fix, 110,528 states to the violation of `ContractRunOnlyWithinAdmission` |
 | | `errors-start2` | 46,707 | 21 s (N2) |
 | `MCConcurrentAdmission.two` (long) | not split | 4,862,978 | 10 min 7 s (N2) |
 
@@ -506,10 +506,13 @@ long configurations first in the mode `full`.
 while the smaller replacement slot waits for its admission patch. Then
 the replacement is admitted, and the job reconciler finishes the old slot
 while its 2 Pods still run.
-`KeptAdmission` (`Lifecycle`) does not cover an evicted slot. It is not
-classified yet. The runs of the old `MCElasticJob.errors` stopped at
-other counterexamples first (fixed on 2026-12-24), so they did not show
-it.
+`KeptAdmission` (`Lifecycle`) did not cover an evicted slot. Each step
+matches the code, and upstream intends the order: an admitted replacement
+takes over the Pods of an evicted slot (PR #15661). So `KeptAdmission`
+now also covers an evicted slot, and the witness
+`MCElasticJob.witness-take-over-evicted.cfg` reaches the order. The runs
+of the old `MCElasticJob.errors` stopped at other counterexamples first
+(fixed on 2026-12-24), so they did not show it.
 
 Coverage that the split removes (the header of each part says it too):
 

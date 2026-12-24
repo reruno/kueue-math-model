@@ -203,14 +203,17 @@ JobChargeWithout(w) ==
 \* The admitted Pod count that the slot v keeps from the slot r that it
 \* replaces, after a scale-down of v while v waited for its reservation:
 \* r is finished (or in the set X of slots to count as finished), r was
-\* admitted and not evicted, and the count of v is below the admission of
-\* r. Kueue finishes r after the reservation of v, and the extra Pods of
-\* the Job run until the Job controller deletes them, as after a
-\* scale-down in place. Else 0.
+\* admitted, and the count of v is below the admission of r. Kueue
+\* finishes r after the reservation of v, and the extra Pods of the Job
+\* run until the Job controller deletes them, as after a scale-down in
+\* place. Else 0.
+\* r can be evicted: an admitted replacement takes over the Pods of an
+\* evicted slot, and Kueue finishes that slot without a stop of the Job
+\* (PR #15661).
 KeptAdmission(v, X) ==
     LET r == replFor[v] IN
     IF /\ r # NoSlice /\ (finished[r] \/ r \in X)
-       /\ admitted[r] /\ ~evicted[r] /\ count[v] < admission[r]
+       /\ admitted[r] /\ count[v] < admission[r]
     THEN admission[r] ELSE 0
 
 \* The admitted Pod count of w while its quota is charged, with the slots
@@ -846,7 +849,13 @@ CapacitySafety ==
 \* slice admitted with a count below the previous assignment's size [...]
 \* while the Pods above the new count still exist until the Job
 \* controller deletes them", and "After a scale-down from 3 to 2, index 2
-\* still runs in r2 until it is deleted".
+\* still runs in r2 until it is deleted". For a replaced slot that is
+\* evicted: PR #15661
+\* (https://github.com/kubernetes-sigs/kueue/pull/15661), unit test
+\* "EvictedOriginWithReservedReplacement_ReplacementAdmitted" of
+\* EnsureWorkloadSlices: "Once the replacement is admitted, it takes over
+\* the origin's Pods, so the origin is finished with a "SliceReplaced"
+\* reason and the replacement is selected."
 RunOnlyWithinAdmission ==
     \A j \in Jobs :
         running[j] > 0 => running[j] <= JobAdmittedCount(j)

@@ -277,10 +277,10 @@ copy.
 | `MCElasticJob.start1.cfg` (long) | the same as `MCElasticJob.small.cfg`, all runs, `parallelism` 1 at the start, at most one inactive slot (`CONSTRAINT AtMostOneInactive`) | 2,046,690 | No error. 7 min 16 s on a fast runner, about 13 minutes on a slow runner. |
 | `MCElasticJob.start2.cfg` | the same as `MCElasticJob.small.cfg`, all runs, `parallelism` 2 at the start | 14,548 | No error. |
 | `MCElasticJob.progress.cfg` | the same, no disruptions (`ElasticProgressSpec`) | 730 | No error: `ContractJobCompletionFreesQuota`, `ContractProgress` and no deadlock. |
-| `MCElasticJob.errors-start1.cfg` | the same as `MCElasticJob.start1.cfg`, with patch failures and 2 changes of `parallelism`, no deactivation by the user (`CONSTRAINT AllActive`) | about 110,000 to the violation | Breaks `ContractRunOnlyWithinAdmission` at depth 31 (2026-12-24): a preemption evicts the old slot, and Kueue finishes it while its Pods run (`docs/check-performance.md`, step 11). Not classified yet. |
+| `MCElasticJob.errors-start1.cfg` | the same as `MCElasticJob.start1.cfg`, with patch failures and 2 changes of `parallelism`, no deactivation by the user (`CONSTRAINT AllActive`) | 146,925 | No error (1 min 1 s in CI run 51653410181). Before the fix of `KeptAdmission` (2026-12-24), it broke `ContractRunOnlyWithinAdmission` at depth 31: a preemption evicts the old slot, and Kueue finishes it while its Pods run. Upstream intends this order (PR #15661), so the contract changed (`docs/check-performance.md`, step 11). |
 | `MCElasticJob.errors-start2.cfg` | the same, `parallelism` 2 at the start | 46,707 | No error. |
 | 1 broken configuration | the bounds of `MCElasticJob.small.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
-| 3 witness configurations | the bounds of `MCElasticJob.small.cfg`, or 3 Pods for `witness-scale-down-replacement` | about 2,600 to 29,000 | Each scenario is reachable, as expected. |
+| 4 witness configurations | the bounds of `MCElasticJob.small.cfg`, 3 Pods for `witness-scale-down-replacement`, or the bounds of `MCElasticJob.errors-start1.cfg` for `witness-take-over-evicted` | about 2,600 to 110,000 | Each scenario is reachable, as expected. |
 | 7 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7 and E8, or `ElasticProgressSpec` for E6 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
 
 `Scheduler` (open finding S1 turned off in the correct configurations;

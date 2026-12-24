@@ -131,4 +131,16 @@ NoScaleDownByReplacement ==
         /\ count[w] < admission[r]
         /\ running[EJ] > admission[w]
 
+\* As NoScaleDownByReplacement, but a preemption evicted the larger slot
+\* before the new slot was admitted. The admitted new slot takes over the
+\* Pods of the evicted slot, and the job reconciler finishes the evicted
+\* slot without a stop of the Job (evictedSliceOwningPods skips it,
+\* normalizeActiveSlices finishes it, PR #15661).
+NoTakeOverOfEvicted ==
+    ~\E w \in Slots :
+        LET r == replFor[w] IN
+        /\ r # NoSlice /\ reserved[w] /\ ~finished[w] /\ finished[r] /\ evicted[r]
+        /\ count[w] < admission[r]
+        /\ running[EJ] > admission[w]
+
 =============================================================================
