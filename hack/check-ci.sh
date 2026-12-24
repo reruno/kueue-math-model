@@ -13,14 +13,16 @@
 #    failed, download the TLC logs of the failed jobs to states/ci/<run>.
 # 5. Delete the temporary branch, also when the script stops early.
 #
-# Variables: MODE (check or full, default check), CI_REMOTE (default
-# origin). The exit code is 0 only if the run passed.
+# Variables: MODE (check, full or deep, default check), CI_REMOTE (default
+# origin). The exit code is 0 only if the run passed. The mode deep runs
+# for hours (README.md, "The time of a CI job"), and the script waits for
+# it.
 
 set -euo pipefail
 
 mode=${MODE:-check}
 remote=${CI_REMOTE:-origin}
-case $mode in check|full) ;; *) echo "MODE must be check or full" >&2; exit 2;; esac
+case $mode in check|full|deep) ;; *) echo "MODE must be check, full or deep" >&2; exit 2;; esac
 
 url=$(git remote get-url "$remote")
 repo=$(printf '%s\n' "$url" | sed -E 's#^(git@github.com:|https://github.com/)##; s#\.git$##')

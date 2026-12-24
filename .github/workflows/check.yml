@@ -9,6 +9,9 @@
 #   does.
 # - A manual run: the mode of the input "mode" (default full). "make
 #   check-ci" starts a manual run with mode check on a temporary branch.
+#   The mode deep runs only the deep configurations, which take hours
+#   (README.md, "The time of a CI job"). The nightly drift workflow runs
+#   them; a manual run is for a check of a change to them.
 name: check
 
 on:
@@ -20,9 +23,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check (skip the long configurations) or full"
+        description: "check (skip the long configurations), full or deep (only the deep configurations)"
         type: choice
-        options: [full, check]
+        options: [full, check, deep]
         default: full
 
 permissions:
@@ -63,8 +66,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The check mode skips the long configurations, so the list leaves
-      # them out. Each correct configuration gets its own job; the broken,
-      # witness and finding configurations run in groups (make ci-matrix).
+      # them out. The modes check and full skip the deep configurations,
+      # and the mode deep has only them. Each correct configuration gets
+      # its own job; the broken, witness and finding configurations run in
+      # groups (make ci-matrix).
       - id: list
         env:
           EVENT: ${{ github.event_name }}
@@ -88,8 +93,10 @@ jobs:
     # Each CI job takes 15 minutes or less (README.md, "The time of a CI
     # job"). The limit is two times that, so that a slow runner does not
     # stop a job that keeps the rule. A configuration that grows above it
-    # fails here: split it.
-    timeout-minutes: 30
+    # fails here: split it. A deep configuration takes hours, so the mode
+    # deep has a limit of 350 minutes (the limit of GitHub for one job is
+    # 360 minutes).
+    timeout-minutes: ${{ needs.configurations.outputs.mode == 'deep' && 350 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -100,7 +107,12 @@ jobs:
       # the slower Neoverse-N2), so the log shows it.
       - name: Show the CPU
         run: lscpu | grep -E 'Model name|^CPU\(s\)'
+      # In the mode deep, the step stops before the job: a job that
+      # reaches its limit is cancelled, and a cancelled job uploads no TLC
+      # log. A step that reaches its limit fails, so the log shows how far
+      # TLC got.
       - uses: ./.github/actions/tlc
+        timeout-minutes: ${{ needs.configurations.outputs.mode == 'deep' && 340 || 30 }}
         with:
           mode: ${{ needs.configurations.outputs.mode }}
           cfgs: ${{ matrix.entry.cfgs }}

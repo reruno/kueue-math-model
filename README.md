@@ -74,15 +74,15 @@ verifies its SHA-256.
 | Target | Action |
 |---|---|
 | `make check-quick` | Only if GitHub is not available: run the quick checks on this machine (about 13 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
-| `make check-ci` | The default check when GitHub is available, while you work and before each commit and each push: the checks of `make check` in GitHub Actions, one job for each configuration (about 10 minutes). It pushes HEAD and the changes of the tracked files to a temporary branch `ci/...`, waits for the run, and deletes the branch. Untracked files are not in the check. `MODE=full` runs all configurations, as `make check-full` does. |
+| `make check-ci` | The default check when GitHub is available, while you work and before each commit and each push: the checks of `make check` in GitHub Actions, one job for each configuration (about 10 minutes). It pushes HEAD and the changes of the tracked files to a temporary branch `ci/...`, waits for the run, and deletes the branch. Untracked files are not in the check. `MODE=full` runs all configurations except the deep ones, as `make check-full` does. `MODE=deep` runs only the deep configurations (see "The time of a CI job"), for hours. |
 | `make check` | The checks of `make check-ci` on this machine: all checks except the long configurations (about 21 minutes from an empty cache). Use it if GitHub is not available. |
-| `make check-full` | Run all checks, also the long configurations (not measured on this machine after the split of 2026-12-24; in CI, `make check-ci MODE=full` takes about 16 minutes). CI runs it each night. Run it also before a bump of the pinned Kueue ref. |
-| `make tla` | Run all TLA+ checks. |
+| `make check-full` | Run all checks, also the long configurations, but not the deep configurations (not measured on this machine after the split of 2026-12-24; in CI, `make check-ci MODE=full` takes about 16 minutes). CI runs it each night. Run it also before a bump of the pinned Kueue ref. |
+| `make tla` | Run all TLA+ checks, but not the deep configurations. |
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
 | `make tla-broken` | Run each broken, witness and finding configuration. TLC must find a violation of the property in its first line. |
 | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` | Run one configuration, and show the full TLC output and the trace. |
-| `make pool MODE=<quick\|check\|full> CFGS=<files>` | Run some configurations in one mode, without the lint. CI uses it. |
-| `make list-cfgs` | Print the configurations of `MODE` as a JSON list. The check mode leaves out the long configurations. |
+| `make pool MODE=<quick\|check\|full\|deep> CFGS=<files>` | Run some configurations in one mode, without the lint. CI uses it. The mode `deep` runs only the deep configurations, and the other modes skip them. |
+| `make list-cfgs` | Print the configurations of `MODE` as a JSON list. The check mode leaves out the long configurations. The modes check and full leave out the deep configurations, and the mode deep has only them. |
 | `make ci-matrix` | Print the CI matrix of `MODE`: one job for each correct configuration, and the broken, witness and finding configurations in groups of about `CI_GROUP` (default 8). |
 | `make lint` | Check the annotation fields against the Kueue code at the pinned ref (`docs/annotations.md`). |
 | `make drift` | List the model steps whose Kueue code changed between the pinned ref and `HEAD` (default `upstream/main`), in `drift-report.md` (`docs/drift-detection.md`). |
@@ -197,9 +197,35 @@ Each part is a configuration, so `make list-cfgs` and `make ci-matrix`
 find it. Give a part that takes more than about 5 minutes a `\* long:`
 line with the measured time.
 
+**The deep mode.** The split by pairs of features loses the combinations
+of the features. The deep configurations check these combinations: each
+one is the configuration before the split, with all its features
+together. Their first line is `\* deep: <reason>`. The modes check, full
+and quick skip them, and only the mode deep runs them
+(`make pool MODE=deep`, `make check-ci MODE=deep`). The nightly drift
+job (`.github/workflows/drift.yml`) runs them, with a limit of 350
+minutes for each job, on `ubuntu-24.04-arm`. A failure there fails its
+job, but it does not stop the automatic bump of the pin, and it blocks no
+daily work. There are 3 deep configurations:
+
+| Deep configuration | Parts of the split | Combinations that only the deep mode checks | Size |
+|---|---|---|---|
+| `MCControllers.three.cfg` | `three-active`, `three-deactivation-111`, `-122`, `-222` | Three Workloads with the deactivation: the counts 1, 1 and 2, quota 3, two inactive Workloads at the same time, and `IndInv` | More than 29 million states. The old run stopped after 109 minutes. |
+| `MCElasticJob.cfg` | `start1`, `start2` | Two inactive slots at the same time with the start count 1 | 2,739,267 states, about 17 minutes on a slow runner |
+| `MCElasticJob.errors.cfg` | `errors-start1`, `errors-start2` | The deactivation together with two scale steps or with patch errors | More than 7.9 million states. The old runs stopped at violations after 36 and 104 minutes. |
+
+The sizes are from the old runs of 2026-12-24 (before the split, on
+`ubuntu-latest`). The deep jobs run in parallel, so the nightly deep run
+takes as long as the longest one. The expected time is about 1.5 to 4
+hours, for `MCControllers.three.cfg` (`docs/check-performance.md`, "The
+deep mode"; not measured yet). If a deep configuration grows above
+350 minutes, it fails in the nightly run: make its bounds smaller or
+split it again.
+
 Results at the current commit (2026-12-24), on a machine with 24 threads
 and the default variables. A correct configuration with a `\* long:` line
-is a long configuration, and `make check` skips it. There are 6 long
+is a long configuration, and `make check` skips it. The tables below do
+not list the deep configurations. There are 6 long
 configurations: `MCControllers.three-deactivation-111.cfg` and
 `MCControllers.three-deactivation-122.cfg`, `MCElasticJob.start1.cfg`,
 `MCConcurrentAdmission.two.cfg`, and `MCControllers.watch.cfg` and

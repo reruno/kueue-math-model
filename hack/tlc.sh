@@ -5,9 +5,14 @@
 #   hack/tlc.sh run <mode> <cfg>       run one configuration (pool uses it)
 #
 # Modes:
-#   full   run each configuration as it is.
-#   check  as full, but skip the long configurations (a "\* long:" line).
-#   quick  the review loop:
+#   full   run each configuration as it is, but skip the deep
+#          configurations (a "\* deep:" line).
+#   check  as full, but skip also the long configurations (a "\* long:"
+#          line).
+#   deep   run only the deep configurations, as they are. They combine
+#          the features that the split parts check only in pairs, and take
+#          hours (README.md, "The time of a CI job").
+#   quick  the review loop (skips the deep configurations):
 #          - delete the liveness properties (LIVENESS below) from each
 #            correct configuration, so that TLC does only the state search;
 #          - skip the long liveness configurations: the safety
@@ -39,6 +44,7 @@ LIVENESS='CacheReleasesQuota|CacheReleasesQuotaIfFair|ContractDeactivationFreesQ
 
 is_expect() { case $1 in *.broken-*|*.witness-*|*.finding-*) return 0;; esac; return 1; }
 is_long() { grep -q '^\\\* long:' "$1"; }
+is_deep() { grep -q '^\\\* deep:' "$1"; }
 # The configuration checks a liveness property (a name in LIVENESS). Some
 # configurations check them under Spec, with the fairness in the property
 # (see MCControllers.tla), so the specification does not show it.
@@ -210,7 +216,10 @@ run_one() {
 	local runcfg="$dir/$(basename "$cfg")"
 
 	if ! is_expect "$cfg"; then
-		if [ "$mode" != full ] && is_long "$cfg"; then
+		if [ "$mode" != deep ] && is_deep "$cfg"; then
+			printf 'SKIP  %-9s %s (deep)\n' "" "$cfg"
+			return 0
+		elif [ "$mode" != full ] && is_long "$cfg"; then
 			if [ "$mode" = check ] || is_live "$cfg"; then
 				printf 'SKIP  %-9s %s (long)\n' "" "$cfg"
 				return 0
@@ -295,6 +304,12 @@ pool() {
 	local -A cost=()
 	start=$(date +%s)
 	budget=$(to_mb "$TLC_MEM")
+	# The mode deep runs only the deep configurations.
+	if [ "$mode" = deep ]; then
+		local -a deep=()
+		for cfg in "$@"; do ! is_expect "$cfg" && is_deep "$cfg" && deep+=("$cfg"); done
+		set -- "${deep[@]}"
+	fi
 	echo "== TLC: $# configurations, mode $mode, up to $JOBS at a time in $TLC_MEM"
 	while read -r cfg; do pending+=("$cfg"); done < <(
 		for cfg in "$@"; do echo "$(weight "$mode" "$cfg") $cfg"; done | sort -rn | cut -d' ' -f2)

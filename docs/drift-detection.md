@@ -258,6 +258,8 @@ Safe means all of these:
 - `make findings` passes.
 - The full mode of TLC passes with the new pin: all configurations,
   also the long ones, as `make check-ci MODE=full` before a bump by hand.
+  The deep configurations are not a condition (see "The deep mode of
+  TLC").
 
 The steps:
 
@@ -281,6 +283,32 @@ the matrix, the time is the time of the longest configuration, as in the
 check workflow. The matrix has about 66 jobs, and GitHub runs 20 jobs of
 the account at a time, so the run can wait for other runs. The bump changes only comments and links, so a TLC failure
 means that `main` fails also without the bump.
+
+### The deep mode of TLC
+
+Each night, the workflow also runs the deep mode of TLC on `main`
+(`README.md`, "The time of a CI job"). The deep configurations combine
+the features that the split parts check only in pairs, for example the
+deactivation by the user together with three Workloads at quota 3. Each
+of them takes hours.
+
+1. The job `deep-configurations` lists them (`make ci-matrix MODE=deep`).
+   Only the nightly run (`schedule`) starts it.
+2. The jobs `deep` run one deep configuration each, on
+   `ubuntu-24.04-arm`, with a limit of 350 minutes. The TLC step has a
+   limit of 340 minutes: a step that reaches its limit fails, and the job
+   then uploads the TLC log. A job that reaches its own limit is
+   cancelled and uploads nothing.
+
+The jobs `deep` do not wait for the drift report, and the job `bump` does
+not wait for them. So a deep configuration never stops or delays the bump:
+the full mode stays the check of the bump. A failed deep configuration
+fails its own job, and the job uploads the TLC log as the artifact
+`tlc-deep-log-<n>`. The run of the workflow then shows a failure, also
+when the bump passed. The concurrency group `drift` keeps the next run
+in the queue until the deep jobs end. To check a change to a deep
+configuration, run `make check-ci MODE=deep` (`check.yml` with the mode
+`deep`).
 
 Why the workflow runs the checks itself: a push with `GITHUB_TOKEN`
 starts no other workflow, so the check workflow does not run on the bump

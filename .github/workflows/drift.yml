@@ -21,6 +21,12 @@
 # workflow. The job fails also if the tool cannot make the report, or if
 # the push fails for a reason other than a new commit on main. The
 # workflow writes nothing to kubernetes-sigs/kueue.
+#
+# Each night, the workflow also runs the deep mode of TLC on main: the
+# deep configurations combine the features that the split parts check only
+# in pairs, and take hours (README.md, "The time of a CI job"). The bump
+# does not wait for them and does not depend on them: the full mode stays
+# the check of the bump. A failed deep configuration fails its own job.
 name: drift
 
 on:
@@ -183,6 +189,54 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: tlc-log-${{ strategy.job-index }}
+          path: states/logs/
+
+  # The deep mode of TLC on main, one job for each deep configuration
+  # (make ci-matrix MODE=deep). Only the nightly run starts it: a manual
+  # run of check.yml with the mode deep ("make check-ci MODE=deep") checks
+  # a change to it. The jobs do not wait for the drift report, and the
+  # bump does not wait for them. A failed configuration fails its job and
+  # uploads the TLC log, as in the job tlc.
+  deep-configurations:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      cfgs: ${{ steps.list.outputs.cfgs }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        run: echo "cfgs=$(make -s ci-matrix MODE=deep)" >> "$GITHUB_OUTPUT"
+
+  deep:
+    name: deep (${{ matrix.entry.name }})
+    needs: deep-configurations
+    # The runner of the job tlc. A deep configuration takes hours: 350
+    # minutes is the limit of the mode deep in check.yml (the limit of
+    # GitHub for one job is 360 minutes).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(needs.deep-configurations.outputs.cfgs) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Show the CPU
+        run: lscpu | grep -E 'Model name|^CPU\(s\)'
+      # The step stops before the job: a job that reaches its limit is
+      # cancelled, and a cancelled job uploads no TLC log. A step that
+      # reaches its limit fails, so the log shows how far TLC got.
+      - uses: ./.github/actions/tlc
+        timeout-minutes: 340
+        with:
+          mode: deep
+          cfgs: ${{ matrix.entry.cfgs }}
+          jobs: ${{ matrix.entry.jobs }}
+      - name: Upload the TLC log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tlc-deep-log-${{ strategy.job-index }}
           path: states/logs/
 
   # Commit the new pin and push it to main. The checkout is the commit of

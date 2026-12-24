@@ -514,7 +514,12 @@ now also covers an evicted slot, and the witness
 of the old `MCElasticJob.errors` stopped at other counterexamples first
 (fixed on 2026-12-24), so they did not show it.
 
-Coverage that the split removes (the header of each part says it too):
+Coverage that the split removes from the modes check and full (the
+header of each part says it too). The deep mode keeps it: the deep
+configurations `MCControllers.three.cfg`, `MCElasticJob.cfg` and
+`MCElasticJob.errors.cfg` are the configurations before the split, with
+the new constants (for example `StopWaitsForPods`). Only the nightly
+drift job runs them (see "The deep mode" below).
 
 - `MCControllers`: with three Workloads, the deactivation with the counts
   1, 1 and 2, the deactivation at quota 3, and two inactive Workloads at
@@ -525,6 +530,47 @@ Coverage that the split removes (the header of each part says it too):
   slot is inactive at a time. `MCElasticJob.start2.cfg` and
   `MCElasticJob.small.cfg` (the runs of at most 20 states) check two
   inactive slots.
+
+### The deep mode (2026-12-24)
+
+The split keeps each job of the modes check and full at 15 minutes or
+less, but it checks some features only in pairs (see the list above). The
+deep mode checks the combinations again, so no real behavior is lost:
+
+- The configurations before the split come back with a `\* deep:` line:
+  `MCControllers.three.cfg`, `MCElasticJob.cfg` and
+  `MCElasticJob.errors.cfg`. They have the constants of the parts, also
+  `StopWaitsForPods = TRUE`, the `INIT` of all start values (`Spec` or
+  `ElasticInit`), and no `AllActive` or `AtMostOneInactive` constraint.
+  `MCControllers.three.cfg` also checks `IndInv`.
+- `hack/tlc.sh` skips them in the modes quick, check and full. The mode
+  `deep` runs only them. `make ci-matrix MODE=deep` gives one job for
+  each of them, and no group of broken, witness and finding
+  configurations.
+- Only the nightly drift job runs them in CI
+  (`.github/workflows/drift.yml`, the jobs `deep`), with a limit of 350
+  minutes for each job. The bump of the pin does not wait for them. A
+  manual run of `check.yml` with the mode `deep` (`make check-ci
+  MODE=deep`) checks a change to them.
+
+The expected time of the nightly deep run is the time of
+`MCControllers.three.cfg`: more than 29 million states. A V3 runner finds
+about 230,000 to 400,000 states of `Controllers` each minute, and an N2
+runner about 130,000 to 210,000. So the run takes about 1.5 to 4 hours,
+if the count of states is not much more than 29 million. If it grows
+above 350 minutes, the job fails: make the bounds smaller.
+
+The first manual run of the mode deep (run 51656708351, cancelled after
+21 minutes on purpose):
+
+| Deep configuration | Result | CPU |
+|---|---|---|
+| `MCElasticJob.cfg` | No error: 2,739,267 states (the sum of the parts), 8 min 19 s | Neoverse-V3 |
+| `MCControllers.three.cfg` | No error in 21 minutes, cancelled | Neoverse-N2 |
+| `MCElasticJob.errors.cfg` | No error in 21 minutes, cancelled | Neoverse-V3 |
+
+The times of the other two are not measured yet: the first nightly runs
+give them.
 
 ## Tested and rejected
 

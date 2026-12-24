@@ -172,7 +172,8 @@ not decide what Kueue must do.
       there, not with a local `make tlc`.
    2. Before you bump the pinned Kueue ref, run `make check-ci MODE=full`.
       This mode also runs the long configurations. CI also runs it each
-      night.
+      night. The deep configurations (a `\* deep:` line) run only in
+      `make check-ci MODE=deep` and in the nightly drift job.
    3. If GitHub is not available, run `make check` (the same checks on
       this machine), `make check-quick SPEC=<Subsystem>` while you work,
       and `make tlc CFG=<file>` for one trace. Run one local TLC run at a
@@ -246,11 +247,12 @@ events.
 | Task | Command |
 |---|---|
 | Run the checks while you work and before each commit and push, in GitHub Actions (the default when GitHub is available; pushes a temporary branch `ci/...`; skips the long configurations; downloads the TLC logs of failed jobs to `states/ci/<run>/`) | `make check-ci` |
-| Run all checks in GitHub Actions (before a bump of the pinned Kueue ref; CI also runs it each night) | `make check-ci MODE=full` |
+| Run all checks in GitHub Actions, but not the deep configurations (before a bump of the pinned Kueue ref; CI also runs it each night) | `make check-ci MODE=full` |
+| Run only the deep configurations in GitHub Actions: the combinations of features that the split parts check only in pairs (a `\* deep:` line; hours, limit 350 minutes for each job; the nightly drift job runs them; run it after a change to a deep configuration) | `make check-ci MODE=deep` |
 | Run the checks of `make check-ci` on this machine (only if GitHub is not available) | `make check` |
 | Run the quick checks on this machine while you work (only if GitHub is not available; no liveness properties, simulation of the long configurations) | `make check-quick` |
-| Run all checks on this machine | `make check-full` |
-| Run all TLA+ checks | `make tla` |
+| Run all checks on this machine, but not the deep configurations | `make check-full` |
+| Run all TLA+ checks, but not the deep configurations | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
 | Check the open findings that each `Controllers`, `ElasticJob`, `Scheduler`, `ConcurrentAdmission`, `Preemption` and `TAS` configuration keeps on | `make findings` |
 | List the steps whose Kueue code changed after the pinned ref | `make drift` (`HEAD=<ref>`, default `upstream/main`) |

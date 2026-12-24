@@ -83,9 +83,13 @@ TLC_POOL = flock $(TLC_LOCK) $(MEM_SCOPE) \
 #   safety configurations.
 # - check (about 17 minutes from an empty cache): before each commit and
 #   each push. All configurations, but not the long ones (a "\* long:"
-#   line).
+#   line) and not the deep ones.
 # - check-full (more than 1 hour): each night in CI, and before a bump of
-#   the pinned Kueue ref. All configurations.
+#   the pinned Kueue ref. All configurations, but not the deep ones.
+# - deep (MODE=deep of make pool and make check-ci): only the deep
+#   configurations (a "\* deep:" line). They combine the features that
+#   the split parts check only in pairs, and take hours. Only the nightly
+#   drift job runs them in CI (README.md, "The time of a CI job").
 check-quick: LINT_FLAGS := -strict
 check-quick: lint findings $(TLA_JAR)
 	@$(TLC_POOL) quick $(TLC_CFGS)
@@ -127,14 +131,14 @@ tla-correct: $(TLA_JAR)
 tla-broken: $(TLA_JAR)
 	@$(TLC_POOL) full $(TLC_EXPECT)
 
-# Run the configurations in one mode of hack/tlc.sh (quick, check or
-# full), without the lint. CI runs one configuration in each job:
+# Run the configurations in one mode of hack/tlc.sh (quick, check, full
+# or deep), without the lint. CI runs one configuration in each job:
 #   make pool MODE=check CFGS=tla-plus/Lifecycle/MCLifecycle.cfg
 MODE ?= check
 pool: $(TLA_JAR)
 	@$(TLC_POOL) $(MODE) $(TLC_CFGS)
 
-# Run the checks of MODE (check or full) in GitHub Actions, one job for
+# Run the checks of MODE (check, full or deep) in GitHub Actions, one job for
 # each configuration (hack/check-ci.sh). The script pushes HEAD and the
 # changes of the tracked files to a temporary branch ci/..., waits for the
 # run, and deletes the branch. It needs gh with access to the repository.
@@ -143,10 +147,13 @@ check-ci:
 
 # Print the configurations of MODE as a JSON list (the CI matrix). The
 # check mode skips the long configurations, so CI starts no job for them.
+# The modes check and full skip the deep configurations, and the mode deep
+# has only them.
 TLC_LONG = $(shell grep -l '^\\\* long:' /dev/null $(TLC_CORRECT))
+TLC_DEEP = $(shell grep -l '^\\\* deep:' /dev/null $(TLC_CORRECT))
+TLC_MODE_CFGS = $(if $(filter deep,$(MODE)),$(TLC_DEEP),$(filter-out $(TLC_DEEP) $(if $(filter check,$(MODE)),$(TLC_LONG)),$(TLC_CFGS)))
 list-cfgs:
-	@printf '%s\n' $(if $(filter check,$(MODE)),$(filter-out $(TLC_LONG),$(TLC_CFGS)),$(TLC_CFGS)) \
-	  | sed 's/.*/"&"/' | paste -sd, | sed 's/.*/[&]/'
+	@printf '%s\n' $(TLC_MODE_CFGS) | sed 's/.*/"&"/' | paste -sd, | sed 's/.*/[&]/'
 
 # Print the CI matrix of MODE as a JSON list of jobs {name, cfgs, jobs}.
 # Each correct configuration gets its own job. The broken, witness and
@@ -159,12 +166,13 @@ list-cfgs:
 # In the mode full, the long configurations come first: GitHub starts the
 # jobs in the order of the list, and the account runs at most 20 jobs at
 # the same time, so a long job at the end makes the run longer.
+# The mode deep has one job for each deep configuration, and no groups.
 CI_GROUP ?= 8
 ci-matrix:
-	@{ for c in $(if $(filter check,$(MODE)),,$(TLC_LONG)) $(filter-out $(TLC_LONG),$(TLC_CORRECT)); do \
+	@{ for c in $(filter $(TLC_LONG),$(TLC_MODE_CFGS)) $(filter-out $(TLC_LONG) $(TLC_EXPECT),$(TLC_MODE_CFGS)); do \
 	    printf '{"name":"%s","cfgs":"%s","jobs":1}\n' "$$(basename $$c .cfg)" "$$c"; \
 	  done; \
-	  printf '%s\n' $(TLC_EXPECT) | sort | awk -v n=$(CI_GROUP) -f hack/ci-groups.awk; \
+	  $(if $(filter deep,$(MODE)),,printf '%s\n' $(TLC_EXPECT) | sort | awk -v n=$(CI_GROUP) -f hack/ci-groups.awk;) \
 	} | paste -sd, | sed 's/.*/[&]/'
 
 # Run one configuration and show the full TLC output, for example

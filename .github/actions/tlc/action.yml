@@ -4,7 +4,7 @@ name: Run TLC
 description: Run TLC configurations in one mode of hack/tlc.sh on a standard runner.
 inputs:
   mode:
-    description: The mode of hack/tlc.sh (quick, check or full).
+    description: The mode of hack/tlc.sh (quick, check, full or deep).
     required: true
   cfgs:
     description: The configurations to run, separated by spaces.
