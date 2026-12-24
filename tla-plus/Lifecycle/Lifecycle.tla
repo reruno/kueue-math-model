@@ -16,8 +16,9 @@
 (* Scope: one ClusterQueue, one ResourceFlavor, one resource, no Cohort.   *)
 (* One Pod uses one unit of quota. Each Workload has one PodSet and its    *)
 (* own Job (a batch/v1 Job), except the Workload slots of the one elastic  *)
-(* Job (ElasticSlices): they share one Job. Out of scope: Job deletion,    *)
-(* Pod failures,                                                           *)
+(* Job (ElasticSlices): they share one Job. A Pod can fail at any time     *)
+(* (PodFail), and the Job controller creates a new Pod. The Job does not   *)
+(* count the failures (no backoffLimit). Out of scope: Job deletion,       *)
 (* preemption policy (an eviction can happen at any time),                 *)
 (* requeue backoff (a delay, so the interleavings cover it), terminating   *)
 (* Pods (Kueue releases the quota when status.active is 0, and the Job     *)
@@ -575,6 +576,16 @@ PodStop(j) ==
     /\ running' = [running EXCEPT ![j] = @ - 1]
     /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
 
+\* A Pod of the Job j fails, or an actor outside Kueue deletes it: the
+\* kubelet, or the taint manager after a node failure. The Pod leaves
+\* status.active. The Job controller creates a new Pod later (PodStart).
+\* The feature specs that model the nodes (TAS) need this step.
+PodFail(j) ==
+    /\ j \in Jobs
+    /\ running[j] > 0
+    /\ running' = [running EXCEPT ![j] = @ - 1]
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
+
 \* The Pods of the Job complete, and the Job gets a terminal condition.
 \* The Job controller can also complete a suspended Job: it deletes the
 \* active Pods, and then examines the completion with active == 0. If
@@ -654,7 +665,7 @@ ProgressStep(w) ==
 DisruptionStep(w) ==
     \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
-    \/ StopJob(w) \/ PodStop(w) \/ ReleaseAfterEviction(w)
+    \/ StopJob(w) \/ PodStop(w) \/ PodFail(w) \/ ReleaseAfterEviction(w)
     \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
 
 \* The steps of the elastic Job.

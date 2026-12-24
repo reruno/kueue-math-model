@@ -359,7 +359,7 @@ contract. Some features need the contract to grow first:
 | Partial scale-up | Both of the above. |
 | Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. |
 | Concurrent Admission | Several ResourceFlavors; Variant Workloads for one Parent Workload. |
-| TAS | Topology domains and node capacity, in addition to quota. |
+| TAS | A Pod that fails while the Job runs (`PodFail`). The topology domains and the node capacity stay in the TAS spec. |
 
 Grow the contract only when the first feature needs it.
 
@@ -437,6 +437,46 @@ Not done yet:
   `SlicesConverge` and `ReplacementResolves` of the plan.
 - A full run of the long configurations `MCElasticJob.errors.cfg` and
   (after the fixes of 2026-12-23) `MCElasticJob.cfg`.
+
+### Level 3: TAS (in progress)
+
+`tla-plus/TAS/TAS.tla` models Topology-Aware Scheduling. `docs/tas.md`
+explains the abstraction, the mapping to the code and the gates. The
+spec refines the contract directly, and does not extend `Controllers`:
+the TAS rules do not need the informer copy or the async admission patch.
+
+The contract grew by one step: `PodFail` (`Lifecycle.tla`). A Pod of a
+running Job leaves `status.active` without a stop of the Job: the kubelet
+fails it, or the taint manager deletes it after a node failure. The Job
+controller creates a new Pod later (`PodStart`). The contract does not
+count the failures (no `backoffLimit`). `PodFail` only lowers `running`,
+so all contract invariants and `IndInv` stay true.
+
+What the spec has:
+
+- The topology assignment in `status.admission` at the hostname level,
+  and the choice of any assignment that the TAS algorithm can return
+  (`Placements`): a required or preferred level, the free capacity of
+  the TAS cache, and the spreading rule (`TASTopologySpreading`).
+- The TAS cache as derived state: the usage of the assignments and the
+  residual Pods (`TASResidualPodAccounting`).
+- The gated, pending, running and terminating Pods on each node, the
+  ungater, and kube-scheduler.
+- Node failure and recovery, the node controller (`unhealthyNodes`, late
+  Pods), the second pass of the scheduler (`ReplaceNode`), and the
+  fail-fast eviction.
+
+The open findings T1 and T2 and the model limits are in the header of
+`TAS.tla`.
+
+Not done yet:
+
+- Node taints (`TASReplaceNodeOnNodeTaints`), node deletion, and
+  `TASKeepNodeWithSucceededPods`.
+- PodSet groups, slices and several PodSets.
+- Preemption that frees topology domains.
+- The informer lag of the node controller and the ungater (a TAS spec
+  that extends `Controllers`).
 
 ## Quality checks for each spec
 

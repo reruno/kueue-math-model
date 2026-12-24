@@ -1,7 +1,8 @@
 #!/bin/sh
-# Check which open findings each configuration of Controllers and
-# ElasticJob keeps on (the headers of tla-plus/Controllers/Controllers.tla
-# and tla-plus/ElasticJob/ElasticJob.tla list the findings):
+# Check which open findings each configuration of Controllers, ElasticJob
+# and TAS keeps on (the headers of tla-plus/Controllers/Controllers.tla,
+# tla-plus/ElasticJob/ElasticJob.tla and tla-plus/TAS/TAS.tla list the
+# findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -11,7 +12,7 @@
 set -e
 cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg TAS/MCTAS*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -19,6 +20,15 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg; do
     /^[A-Z]/ { inv = 0 }
     inv && $1 == "PodCapacitySafety" { podcap = 1 }
     END {
+      # The findings of TAS (T1 to T3). TAS does not extend Controllers, so
+      # the findings of Controllers do not apply.
+      if (FILENAME ~ /MCTAS/) {
+        if (ov["UnreserveUnhealthy"] != "UnreserveClearsNodes") f = f " T1"
+        if (ov["SecondPassPicksAnyNode"] != "ReplaceAfterLatePodsFail") f = f " T2"
+        if (ov["CoveredResidual"] != "CoveredResidualOverCount") f = f " T3"
+        print f
+        exit
+      }
       # 1 and 6: DropFromCache. The override of 6 also needs
       # RequeueOnPatchFailAlways. Another variant of DropFromCache is a
       # broken variant: it turns 1 off.
