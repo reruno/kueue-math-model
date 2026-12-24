@@ -1,9 +1,10 @@
 #!/bin/sh
 # Check which open findings each configuration of Controllers, ElasticJob,
-# Scheduler and ConcurrentAdmission keeps on (the headers of the specs
+# Scheduler, ConcurrentAdmission and Preemption keeps on (the headers of
 # tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla,
-# tla-plus/Scheduler/Scheduler.tla and
-# tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla list the findings):
+# tla-plus/Scheduler/Scheduler.tla,
+# tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla and
+# tla-plus/Preemption/Preemption.tla list the findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -13,8 +14,9 @@
 set -e
 cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler/MCScheduler*.cfg \
-    ConcurrentAdmission/MCConcurrentAdmission*.cfg; do
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
+           Scheduler/MCScheduler*.cfg ConcurrentAdmission/MCConcurrentAdmission*.cfg \
+           Preemption/MCPreemption*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
@@ -26,6 +28,14 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler
       # configurations.
       if (FILENAME ~ /MCScheduler/) {
         if (ov["FitsRemoves"] != "FitsRemovesIfPreempting") f = f " S1"
+        print f
+        exit
+      }
+      # The findings of Preemption: S1 of Scheduler, in the operator
+      # ReserveFits. Preemption does not extend Controllers, so it has none
+      # of the other findings.
+      if (FILENAME ~ /MCPreemption/) {
+        if (ov["ReserveFits"] != "ReserveFitsWithTargets") f = f " S1"
         print f
         exit
       }

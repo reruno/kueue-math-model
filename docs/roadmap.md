@@ -15,6 +15,7 @@ the level below it.
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 13 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs, 5 open findings (E1 to E4, E6), 6 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
+| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, and keep the contract? | In progress: 1 open finding (S1, the same code as in `Scheduler`), 6 model limits (`docs/preemption.md`). |
 
 ### Level 1: the contract (done)
 
@@ -358,7 +359,7 @@ contract. Some features need the contract to grow first:
 | Elastic jobs (first) | A count that changes after admission; several Workloads (slices) for one Job. |
 | Partial admission | An admitted count between `minCount` and `count`. Done for `Scheduler` (`MinCount`). |
 | Partial scale-up | Both of the above. |
-| Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. |
+| Partial preemption | Priorities, a preemption policy, and a shrink of an admitted count. The priorities and the policies are in `Preemption`, not in the contract. The shrink is not done (`docs/preemption.md`). |
 | Concurrent Admission | Several ResourceFlavors; Variant Workloads for one Parent Workload. |
 | TAS | Topology domains and node capacity, in addition to quota. |
 
@@ -503,6 +504,33 @@ Not done yet:
   (`deleteStaleVariants`, `cleanupParentAndVariants`,
   `lastAcceptableFlavorName`), the preemption gates, and the queue order.
 - A full run of `MCConcurrentAdmission.two.cfg` (long).
+
+### Level 3: preemption (in progress)
+
+`tla-plus/Preemption/Preemption.tla` models how the Kueue scheduler
+selects and evicts preemption targets: the classical target search, the
+scheduling cycle with the overlap recompute and the deferred fit, the
+eviction writes, and the sticky preemptor of the queue. It refines the
+contract directly, as `Controllers` does. The contract does not change.
+The details, the properties and the configurations are in
+`docs/preemption.md`.
+
+The split with `Scheduler`: `Scheduler` has the flavor assigner, the
+quota tree and the limits, and it takes any minimal target set.
+`Preemption` has one flavor and one Cohort level, and it has the real
+target rules. Both specs model the same fit check of `processEntry`, so
+both have the open finding S1.
+
+Not done yet:
+
+- Partial preemption (gate `PartialPreemption`, Alpha, off). It needs two
+  new contract steps: a Kueue eviction of one Pod, and a shrink of the
+  admission down to the running Pods.
+- Fair Sharing preemption, the preemption limits, and a hierarchical
+  Cohort.
+- The real target rules in `Scheduler` (model limit 2 of `Scheduler`):
+  move the operators of the target search to a shared module when
+  `Scheduler` uses them (rule 4).
 
 ## Quality checks for each spec
 
