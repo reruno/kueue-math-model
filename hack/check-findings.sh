@@ -1,9 +1,9 @@
 #!/bin/sh
-# Check which open findings each configuration of Controllers, ElasticJob
-# and ConcurrentAdmission keeps on (the headers of the specs
-# tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla
-# and tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla list the
-# findings):
+# Check which open findings each configuration of Controllers, ElasticJob,
+# Scheduler and ConcurrentAdmission keeps on (the headers of the specs
+# tla-plus/Controllers/Controllers.tla, tla-plus/ElasticJob/ElasticJob.tla,
+# tla-plus/Scheduler/Scheduler.tla and
+# tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla list the findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -13,7 +13,7 @@
 set -e
 cd "$(dirname "$0")/../tla-plus"
 rc=0
-for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
+for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg Scheduler/MCScheduler*.cfg \
     ConcurrentAdmission/MCConcurrentAdmission*.cfg; do
   on=$(awk '
     $2 == "<-" { ov[$1] = $3 }
@@ -22,6 +22,13 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
     /^[A-Z]/ { inv = 0 }
     inv && $1 == "PodCapacitySafety" { podcap = 1 }
     END {
+      # The findings of Scheduler (S1). The other findings are not in its
+      # configurations.
+      if (FILENAME ~ /MCScheduler/) {
+        if (ov["FitsRemoves"] != "FitsRemovesIfPreempting") f = f " S1"
+        print f
+        exit
+      }
       # 1 and 6: DropFromCache. The override of 6 also needs
       # RequeueOnPatchFailAlways. Another variant of DropFromCache is a
       # broken variant: it turns 1 off.
