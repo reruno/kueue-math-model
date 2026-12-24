@@ -407,8 +407,8 @@ AssignLocal(f) ==
     \* Every set that satisfies BulkLemma.
     /\ bulkMoved    \in SUBSET {Hash(f[v].seen, v) :
                                  v \in {x \in Workloads :
-                                          f[x].queue = "inadm" \/ f[x].deleting
-                                                 \/ f[x].cache # "none"}}
+                                          (f[x].queue = "inadm" \/ f[x].deleting)
+                                          /\ f[x].cache = "none"}}
     \* Without CQDeletion, only one value is possible (IndInvGlobal). The
     \* sets are small, so that TLC does not test the other values.
     /\ cqObj        \in IF CQDeletion THEN CQObjStates ELSE {"live"}

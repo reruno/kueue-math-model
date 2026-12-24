@@ -2256,16 +2256,21 @@ CopyLemmas(r) ==
 ObjInv(r)   == LocalLemmas(r) /\ StoppingLemma(r)
 LocalInv(r) == ObjInv(r) /\ CopyLemmas(r) /\ CacheLemma(r)
 
-\* The Workloads that can keep a hash in the bulk-move map: a Workload in
-\* the inadmissible list (a NoFit put it there, or the hash keeps it
-\* there), a deleted Workload (the event of the deletion takes it out of
-\* the queue without a move back to the heap), or a Workload in the cache
-\* (the event of its reservation takes it out of the inadmissible list
-\* without a move back to the heap; the bulk move of a NoFit can put a
-\* Workload with a patch in flight in the list). Without an elastic Job,
-\* the count of a copy never changes.
+\* The Workloads that keep a hash in the bulk-move map: a Workload with no
+\* cache entry that is in the inadmissible list or deleted. A NoFit adds
+\* the hash of such a Workload: the scheduler did not assume it. Such a
+\* Workload leaves the list only with a move back to the heap, which
+\* clears the map, or with the event of its deletion (then it is deleted,
+\* and its removal moves the list back). It gets no cache entry, because
+\* the scheduler pops only from the heap. Without an elastic Job, the
+\* count of a copy never changes, so its hash stays. A Workload with a
+\* patch in flight can also go to the list (the bulk move of a NoFit),
+\* but the event of its reservation takes it out of the list without a
+\* move, so it does not keep the hash. Before 2026-12-24, the lemma also
+\* accepted the hash of any Workload with a cache entry: the inductive
+\* start states were 1.8 times more (docs/check-performance.md, step 8).
 BulkHolders ==
-    {v \in Workloads : queue[v] = "inadm" \/ deleting[v] \/ cache[v] # "none"}
+    {v \in Workloads : (queue[v] = "inadm" \/ deleting[v]) /\ cache[v] = "none"}
 
 \* Each hash in the bulk-move map is the hash of a Workload of
 \* BulkHolders: every other step that takes the last such Workload out of

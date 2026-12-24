@@ -154,7 +154,7 @@ always deactivate or reactivate a Workload, so every state has a
 successor. The liveness properties check that nothing waits for good.
 
 Results at the current commit (2026-12-24), on a machine with 24 threads
-and the default variables. `make check-full` runs 107 configurations. A
+and the default variables. `make check-full` runs 115 configurations. A
 correct configuration with a `\* long:` line is a long configuration, and
 `make check` skips it. There are 5 long configurations:
 `MCControllers.three.cfg` (about 33 minutes), `MCElasticJob.cfg` (6 min
@@ -162,9 +162,11 @@ correct configuration with a `\* long:` line is a long configuration, and
 yet), and `MCControllers.watch.cfg` and `MCControllers.watch-checks.cfg`
 (about 8 minutes each in the pool). `MCElasticJob.small.cfg` checks the
 same bounds in the runs of at most 20 states. From an empty cache, `make
-check` ran 102 configurations in 21 min 5 s. The longest runs were
-`MCControllers.inductive-nochecks.cfg` (11 min 49 s) and
-`MCControllers.inductive.cfg` (6 min 10 s).
+check` ran 110 configurations in 19 min 52 s. The longest runs were
+`MCControllers.inductive-nochecks.cfg` (9 min 14 s) and
+`MCControllers.inductive.cfg` (5 min 0 s). The counts of the long
+configurations below are from before the variable `stopping` of
+`Controllers` (2026-12-24): nobody ran them again after it.
 The safety configurations of `Controllers` use `SYMMETRY`, and each
 liveness property gets only the fairness that it needs (see
 `docs/check-performance.md`). Before these changes, `make check` ran 90
@@ -194,21 +196,21 @@ copy.
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
 | `MCControllers.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, patch failures, `SYMMETRY` | 140,272 | No error: the refinement `ContractSpec`, 11 invariants, 3 step properties. |
-| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 126,663 | No error. |
-| `MCControllers.liveness.cfg` | the same as `MCControllers.cfg`, no symmetry | 258,368 | No error: 5 liveness properties of the contract and of the controllers, each with only the fairness that it needs (`...IfFair`). |
-| `MCControllers.checks-liveness.cfg` | the same as `MCControllers.checks.cfg`, no symmetry | 252,932 | No error. |
-| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 473,013 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
-| `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 75,874 | No error: the liveness properties. |
+| `MCControllers.checks.cfg` | the same, with AdmissionChecks | 138,620 | No error. |
+| `MCControllers.liveness.cfg` | the same as `MCControllers.cfg`, no symmetry | 280,128 | No error: 5 liveness properties of the contract and of the controllers, each with only the fairness that it needs (`...IfFair`). |
+| `MCControllers.checks-liveness.cfg` | the same as `MCControllers.checks.cfg`, no symmetry | 276,824 | No error. |
+| `MCControllers.terminating.cfg` | the same as `MCControllers.cfg`, with terminating Pods (`CONSTRAINT TerminatingBound`) | 534,483 | No error: the safety properties and `ContractSpec`, except `PodCapacitySafety` (open finding 7). |
+| `MCControllers.terminating-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, terminating Pods | 82,034 | No error: the liveness properties. |
 | `MCControllers.three.cfg` (long) | 3 Workloads, quota 3, no AdmissionChecks, `SYMMETRY` | 27,268,012 | No error: the safety properties and `ContractSpec`. |
 | `MCControllers.progress.cfg` | 2 Workloads, with AdmissionChecks, no disruptions | 488 | No error: `Progress` of the contract. |
-| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 2,408,026 | No error: `IndInv` is inductive. |
-| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 3,435,562 | No error. |
+| `MCControllers.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 1,343,244 | No error: `IndInv` is inductive. |
+| `MCControllers.inductive-nochecks.cfg` | the same, no AdmissionChecks | 1,864,932 | No error. |
 | `MCControllers.deletion.cfg` | the same as `MCControllers.cfg`, with Workload deletion | 941,658 | No error: the safety properties, `IndInv` and `ContractSpec`. |
 | `MCControllers.deletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, Workload deletion | 240,793 | No error: the liveness properties and `ContractDeletionFreesQuotaIfFair`. |
-| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 404,023 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
-| `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 123,052 | No error: the liveness properties. |
-| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 576,822 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
-| `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 159,972 | No error: the liveness properties. |
+| `MCControllers.cqdeletion.cfg` | the same as `MCControllers.cfg`, with ClusterQueue deletion | 436,693 | No error: the safety properties, `IndInv`, `ContractSpec` and `NoReservationInDeletedCQ`. |
+| `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 130,132 | No error: the liveness properties. |
+| `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 633,647 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
+| `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 171,072 | No error: the liveness properties. |
 | `MCControllers.watch.cfg` (long) | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,233,478 | No error: the safety properties, `IndInv` and `ContractSpec`. |
 | `MCControllers.watch-checks.cfg` (long) | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,010,807 | No error. `make check-full` runs it. |
 | 13 broken configurations | 1 or 2 Workloads, quota 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |

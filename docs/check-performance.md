@@ -1,6 +1,6 @@
 # Check performance: where the time goes and how to make it shorter
 
-Status: steps 1 to 7 are done (2026-12-23 and 2026-12-24). The other
+Status: steps 1 to 8 are done (2026-12-23 and 2026-12-24). The other
 steps are proposals.
 
 The time of the TLC runs limits the work on the model. This file records
@@ -269,8 +269,38 @@ The last row is the current state. Before the three commits, the sum of
 the run times was 3,223 s (see "Results"). Most of the growth comes from
 the two inductive runs: `MCControllers.inductive-nochecks` took 11 min
 49 s and `MCControllers.inductive` 6 min 10 s in the pool. The bounds of
-the existing configurations did not change. To get below 20 minutes, a
-stronger `BulkLemma` can make the inductive start states fewer again.
+the existing configurations did not change. Step 8 made the inductive
+start states fewer again.
+
+### Step 8: a stronger `BulkLemma` (2026-12-24)
+
+The variable `stopping` of `Controllers` (the stop of a Job that waits
+for its Pods) made the inductive start states 1.5 times more. The old
+`BulkLemma` accepted in `bulkMoved` the hash of each Workload with a cache
+entry. The new lemma accepts only the hash of a Workload with no cache
+entry that is in the inadmissible list or deleted
+(`BulkHolders` in `tla-plus/Controllers/Controllers.tla` tells why this is
+enough). `AssignLocal` in `MCControllers.tla` makes only these sets.
+Before the change, the reachable states of `MCControllers.cfg`,
+`MCControllers.checks.cfg` and `MCControllers.deletion.cfg` satisfied the
+new lemma. Then `IndInv` stayed inductive. The bounds did not change.
+`MCControllers.broken-inductive-lemma` still fails on `IndInv`.
+
+| Run (in a pool of 2 runs) | Start states before (`stopping`, old lemma) | After | Time before | After |
+|---|---|---|---|---|
+| `MCControllers.inductive` | 2,408,026 | 1,343,244 | 5 min 32 s | 3 min 25 s |
+| `MCControllers.inductive-nochecks` | 3,435,562 | 1,864,932 | 8 min 22 s | 5 min 3 s |
+
+For comparison, before `stopping` the counts were 1,595,074 and
+2,261,602.
+
+`make check` from an empty cache (`CACHE=0`, the default variables, 24
+threads, other agents on the machine): 110 configurations passed, 5
+skipped (long), in 19 min 52 s. Before (2026-12-23, 102 configurations):
+21 min 5 s. The longest runs in the pool were
+`MCControllers.inductive-nochecks` (9 min 14 s),
+`MCControllers.inductive` (5 min 0 s) and `MCControllers.deletion`
+(4 min 7 s).
 
 ## Checks in GitHub Actions: `make check-ci` (2026-12-24)
 
