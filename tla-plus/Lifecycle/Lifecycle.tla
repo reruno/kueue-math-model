@@ -780,7 +780,9 @@ RunOnlyWithinAdmission ==
 \* Origin: upstream intent. For the elastic Job (a slot with a charge that
 \* is admitted or evicted): a model requirement. Kueue finishes the old
 \* slot after the quota reservation of the new slot, also before its
-\* AdmissionChecks are Ready.
+\* AdmissionChecks are Ready: open finding E8 of ElasticJob. The rule for
+\* the elastic Job is open upstream:
+\* https://github.com/kubernetes-sigs/kueue/issues/9015
 RunOnlyWhenAdmitted ==
     \A j \in Jobs :
         ~suspended[j] /\ ~jobDone[j] =>

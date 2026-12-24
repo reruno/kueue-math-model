@@ -212,12 +212,13 @@ copy.
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
 | `MCElasticJob.small.cfg` | one elastic Job with 2 slots, quota 2, counts 1..2, no AdmissionChecks, no patch failures, 1 change of `parallelism`; the runs of at most 20 states (`CONSTRAINT ShortRun`) | 259,790 | No error: the refinement `ContractSpec`, 11 invariants (also `CacheCoversJobs` and `ContractSliceChainSound`), 4 step properties of the contract. |
-| `MCElasticJob.cfg` (long) | the same, all runs | 2,483,231 | No error. `make check-quick` runs a simulation of it. |
+| `MCElasticJob.checks.cfg` | the same, with AdmissionChecks | 206,729 | No error. |
+| `MCElasticJob.cfg` (long) | the same as `MCElasticJob.small.cfg`, all runs | 2,483,231 | No error. `make check-quick` runs a simulation of it. |
 | `MCElasticJob.progress.cfg` | the same, no disruptions (`ElasticProgressSpec`) | 730 | No error: `ContractJobCompletionFreesQuota`, `ContractProgress` and no deadlock. |
 | `MCElasticJob.errors.cfg` (long) | the same as `MCElasticJob.cfg`, with patch failures and 2 changes of `parallelism` | more than 4.7 million | Not finished. `make check-quick` runs a simulation of it. |
 | 1 broken configuration | the same as `MCElasticJob.cfg` | about 1,300 | Fails on `CacheCoversJobs`, as expected. |
 | 2 witness configurations | the same as `MCElasticJob.cfg` | about 2,600 to 3,100 | Each scenario is reachable, as expected. |
-| 6 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7, or `ElasticProgressSpec` for E6 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
+| 7 finding configurations | the same, with 2 changes of `parallelism`, AdmissionChecks for E7 and E8, or `ElasticProgressSpec` for E6 | about 650 to 570,000 | Each open finding breaks its rule, as expected. |
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
@@ -268,7 +269,7 @@ details.
 
 ### Open findings of `ElasticJob`
 
-`ElasticJob` models the code of the elastic jobs. In 6 cases, the code
+`ElasticJob` models the code of the elastic jobs. In 7 cases, the code
 breaks the contract or a model requirement. The header of
 `tla-plus/ElasticJob/ElasticJob.tla` explains each case. The reports are
 local drafts in `findings/`. Each trace uses the slots s1 and s2 of one
@@ -281,7 +282,8 @@ Job, with quota 2.
 | E3 | `finding-late-finish-replaced` | s2 replaces s1, and its admission patch commits. The preemptor evicts s2, and the job reconciler finishes s2. The user scales back, and the Job starts on s1. Then the goroutine of the admission finishes s1. The Job runs with no admitted slot. | `ContractRunOnlyWhenAdmitted` |
 | E4 | `finding-ungate-stale-copy` | s1 is admitted. The preemptor evicts s1. Before the informer delivers the eviction, the ungater reads the older copy of s1 and removes the gate of a new Pod. | `ContractSpec` |
 | E6 | `finding-done-job-keeps-slot` | s1 is admitted with an admission below its count, and the job reconciler creates s2 to replace it. The Job runs on s1 and completes. The job reconciler finishes s2, the slot that `EnsureWorkloadSlices` returns. Then it returns no slot, so it finishes nothing, and s1 keeps its quota for good. | `ContractJobCompletionFreesQuota` |
-| E7 | `finding-unreserve-new-slot` | s1 is admitted, and the Job runs one Pod. s2 replaces s1 and gets a reservation, but its AdmissionChecks are not Ready. Kueue finishes s1. A user stops the LocalQueue, and the Workload reconciler removes the reservation of s2. The Pod still runs with no charged slot. | `ContractRunOnlyWithinAdmission` |
+| E7 | `finding-unreserve-new-slot` | s1 is admitted, and the Job runs one Pod. s2 replaces s1 and gets a reservation, but its AdmissionChecks are not Ready. Kueue finishes s1 (finding E8). A user stops the LocalQueue, and the Workload reconciler removes the reservation of s2. The Pod still runs with no charged slot. | `ContractRunOnlyWithinAdmission` |
+| E8 | `finding-finish-before-checks` | s1 is admitted, and the Job runs. The user scales the Job up, and the job reconciler creates s2 to replace s1. The admission patch of s2 reserves quota, but the AdmissionChecks of s2 are not Ready. The goroutine of the admission finishes s1. The Job runs, and no slot with a charge is admitted or evicted. The rule for elastic jobs is open upstream (https://github.com/kubernetes-sigs/kueue/issues/9015). | `ContractRunOnlyWhenAdmitted` |
 
 E5 is not a finding: a scale-down frees the quota at once, before the Job
 controller deletes the extra Pods. This is the intent upstream (KEP-77,

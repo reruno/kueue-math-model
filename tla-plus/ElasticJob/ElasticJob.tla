@@ -62,6 +62,13 @@
 (*       the older slot, which Kueue finished after the reservation of the *)
 (*       new slot. The Job runs with no charged slot. Override:            *)
 (*       UnreserveIfCovered. Configuration: finding-unreserve-new-slot.    *)
+(*       E7 needs E8: this configuration keeps E8 on.                      *)
+(*   E8. FinishOnReservation: Kueue finishes the replaced slot after the   *)
+(*       quota reservation of the new slot, also before its                *)
+(*       AdmissionChecks are Ready (FinishReplaced, NormalizeFinish). With *)
+(*       AdmissionChecks, the Job runs with no admitted slot               *)
+(*       (Lifecycle!RunOnlyWhenAdmitted). Override: FinishWhenAdmitted.    *)
+(*       Configuration: finding-finish-before-checks.                      *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors):                              *)
 (*   1. One elastic Job. Its slots are finite: when all slots exist, the   *)
@@ -313,6 +320,14 @@ UngateAllowed == TRUE
 \* FinishReplacedIfCharged.
 FinishReplacedAllowed(w) == TRUE
 
+\* Kueue finishes the replaced slot r when the new slot of r has a quota
+\* reservation, also before the AdmissionChecks of the new slot are Ready:
+\* the goroutine of the admission (FinishReplaced) and the job reconciler
+\* (normalizeActiveSlices, NormalizeFinish) do not examine Admitted. Open
+\* finding E8: with AdmissionChecks, the Job runs with no admitted slot.
+\* Override: FinishWhenAdmitted.
+FinishOnReservation(r) == TRUE
+
 \* The slots that the job reconciler finishes for a done Job: only the
 \* slot that EnsureWorkloadSlices returns, after the finish of the slots
 \* of NormFinish and the resize. Open finding E6: if EnsureWorkloadSlices
@@ -383,6 +398,7 @@ FinishReplaced(w) ==
     \E t \in replTarget[w] :
     LET r == t.slot IN
     /\ finishing[w]
+    /\ FinishOnReservation(r)
     /\ ~FinishWrites(w, t) \/ FinishApplies(t)
     /\ IF ~FinishWrites(w, t)
        THEN UNCHANGED <<wlVars, stale, hist>>
@@ -401,6 +417,7 @@ FinishReplaced(w) ==
 FinishReplacedFails(w) ==
     \E t \in replTarget[w] :
     /\ finishing[w]
+    /\ FinishOnReservation(t.slot)
     /\ FinishWrites(w, t) /\ ~FinishApplies(t)
     /\ finishing'  = [finishing  EXCEPT ![w] = FALSE]
     /\ replTarget' = [replTarget EXCEPT ![w] = {}]
@@ -416,6 +433,7 @@ FinishReplacedFails(w) ==
 NormalizeFinish(w) ==
     /\ w \in NormFinish
     /\ ~finished[w]
+    /\ FinishOnReservation(w)
     /\ StrictWrite(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,

@@ -12,8 +12,8 @@ the level below it.
 | Level | Spec | Question | State |
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
-| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 13 open findings, 9 model limits. |
-| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs, 5 open findings (E1 to E4, E6), 6 model limits. |
+| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 14 open findings, 9 model limits. |
+| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs, 7 open findings (E1 to E4, E6 to E8), 6 model limits. |
 
 ### Level 1: the contract (done)
 
@@ -428,7 +428,10 @@ contract (`ContractSpec`):
   (`CacheCharge`, the slice tracker). The snapshot gives the charge of the
   replaced slot as a credit (`ReplacedCredit`).
 - After the admission patch, the goroutine of the scheduler finishes the
-  replaced slot with a strict write (`FinishReplaced`).
+  replaced slot with a strict write (`FinishReplaced`). It and the job
+  reconciler finish the replaced slot after the quota reservation of the
+  new slot, also before its AdmissionChecks are Ready
+  (`FinishOnReservation`, open finding E8).
 - For a done Job, the job reconciler finishes the slot that
   `EnsureWorkloadSlices` returns (`FinishDoneJob`, open finding E6).
 - The event handler moves the inadmissible Workloads back to the heap
@@ -436,7 +439,7 @@ contract (`ContractSpec`):
 - The Job controller creates gated Pods. The ungater removes the gate up
   to the admitted count of the active slot (`Ungate`).
 
-The open findings E1 to E4 and E6, and the model limits 1 to 6 are in
+The open findings E1 to E4 and E6 to E8, and the model limits 1 to 6 are in
 the header of `ElasticJob.tla`. The README has a summary of the findings.
 E5 (a scale-down frees the quota before the extra Pods stop) is the
 intended behavior, so the contract changed instead.
@@ -446,6 +449,8 @@ The configurations:
 - `MCElasticJob.small.cfg` checks the safety properties and
   `ContractSpec` in the runs of at most 20 states. `MCElasticJob.cfg`
   (long) checks all runs with the same bounds.
+- `MCElasticJob.checks.cfg` checks the same as `MCElasticJob.small.cfg`
+  with AdmissionChecks, and with the overrides of E7 and E8.
 - `MCElasticJob.progress.cfg` checks `ContractJobCompletionFreesQuota`,
   `ContractProgress` and the deadlock under `ElasticProgressSpec` (no
   disruptions). In `ElasticSpec`, a deactivation is always possible, so
@@ -456,8 +461,7 @@ Not done yet:
 - An inductive invariant and an inductive configuration for `ElasticJob`.
 - A liveness configuration of `ElasticJob` with the disruptions (a fair
   spec). The progress configuration has no disruptions.
-- A configuration with a second Job that competes for the quota, and a
-  configuration with AdmissionChecks.
+- A configuration with a second Job that competes for the quota.
 - The properties `FinishTargetsReplaced`, `UngateWithinGrant`,
   `SlicesConverge` and `ReplacementResolves` of the plan.
 - A full run of the long configurations `MCElasticJob.errors.cfg` and

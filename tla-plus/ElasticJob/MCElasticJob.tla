@@ -38,6 +38,15 @@ NoFitWriteAppliesIfNotFinished(w) == ~gone[w] /\ ~finished[w]
 \* reservation and is not evicted.
 FinishReplacedIfCharged(w) == reserved[w] /\ ~evicted[w] /\ ~finished[w]
 
+\* Kueue finishes the replaced slot r only when no new slot of r has a
+\* quota reservation without the admission (open finding E8 off). The
+\* finish waits until the new slot is admitted or loses its reservation:
+\* Kueue does not drop it, else r keeps its charge after the scale-up.
+FinishWhenAdmitted(r) ==
+    ~\E v \in Slots :
+        /\ replFor[v] = r
+        /\ reserved[v] /\ ~admitted[v] /\ ~evicted[v] /\ ~finished[v]
+
 \* The ungater removes the gate only while the Job runs.
 UngateWhenJobRuns == ~suspended[EJ]
 
