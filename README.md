@@ -26,7 +26,7 @@ the Kueue code and to the
 | 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
 | 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater and the finish of the replaced slot. Refines the contract. Later: partial admission, partial scale-up, partial preemption, Concurrent Admission, TAS. | In progress: 5 open findings of `ElasticJob` (E1 to E4, E6), 6 model limits (see `docs/roadmap.md`). |
-| Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. |
+| Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. CI checks the traces of Kueue main each night (`.github/workflows/trace.yml`). |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
 The plan, the properties and the open questions are in
@@ -78,6 +78,8 @@ verifies its SHA-256.
 | `make drift` | List the model steps whose Kueue code changed between the pinned ref and `HEAD` (default `upstream/main`), in `drift-report.md` (`docs/drift-detection.md`). |
 | `make drift PR=<n>` | The same for the Kueue PR `<n>`: the head of the PR against its merge base on main. |
 | `make coverage` | Show the Kueue writers of each fact and the steps that cover them, in `drift-coverage.md`. |
+| `hack/bump-pin.sh <sha>` | Write a new pinned Kueue ref in each file that names the pin. |
+| `hack/gate-changes.sh <old> <new>` | List the Kueue feature gates whose default changed between two refs. |
 | `make tools` | Download the pinned tools only. |
 | `make clean` | Delete the TLC output and the cache of results. |
 
@@ -315,7 +317,11 @@ Each step of `Controllers` has `@code` or `@env` fields, and each group of
 variables has `@writes` fields (`docs/annotations.md`). `make lint` checks
 the fields against the pinned ref. Each property has an `Origin:` comment.
 Before you move the ref, run `make drift HEAD=<new ref>` and examine each
-step in the report.
+step in the report. The nightly drift job moves the ref to Kueue `main` by
+itself if the report has no HIGH item, no default of a feature gate
+changed, and the checks pass (`docs/drift-detection.md`, "The automatic
+bump of the pin"). To move the ref by hand, run
+`hack/bump-pin.sh <new ref>`.
 
 ## Layout
 

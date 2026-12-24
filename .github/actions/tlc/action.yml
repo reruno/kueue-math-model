@@ -1,0 +1,49 @@
+# Run the TLC configurations of one CI job, with the heaps of a standard
+# GitHub runner. The check and drift workflows use it.
+name: Run TLC
+description: Run TLC configurations in one mode of hack/tlc.sh on a standard runner.
+inputs:
+  mode:
+    description: The mode of hack/tlc.sh (quick, check or full).
+    required: true
+  cfgs:
+    description: The configurations to run, separated by spaces.
+    required: true
+  jobs:
+    description: The JOBS of the pool, as "make ci-matrix" gives it. 1 for a correct configuration.
+    required: false
+    default: "1"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: "25"
+    - uses: actions/cache@v6
+      with:
+        path: tools
+        key: tla2tools-${{ hashFiles('Makefile') }}
+    # hack/tlc.sh measures the memory of each run with GNU time.
+    - shell: bash
+      run: sudo apt-get update -q && sudo apt-get install -y -q time
+    # A standard runner has 4 CPUs and 16 GB of memory. A job with one
+    # correct configuration gives it most of the memory and all CPUs. A
+    # group job runs its small configurations 4 at a time. The runner has
+    # no systemd session of the user, so MEM_SCOPE is empty.
+    - name: Run TLC
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        CFGS: ${{ inputs.cfgs }}
+        JOBS: ${{ inputs.jobs }}
+      run: |
+        if [ "$JOBS" = 1 ]; then
+          size="JOB_WORKERS=4 JOB_HEAP=4g LIVE_HEAP=10g"
+        else
+          size="JOB_WORKERS=1 JOB_HEAP=3g LIVE_HEAP=3g"
+        fi
+        # $size holds several make variables, so it is not quoted.
+        # shellcheck disable=SC2086
+        make pool MODE="$MODE" CFGS="$CFGS" CACHE=0 MEM_SCOPE= \
+          JOBS="$JOBS" $size TLC_MEM=14G

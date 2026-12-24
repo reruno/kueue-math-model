@@ -77,7 +77,7 @@ jobs:
             mode=$INPUT_MODE
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s ci-matrix MODE=$mode)" >> "$GITHUB_OUTPUT"
+          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
 
   tlc:
     name: tlc (${{ matrix.entry.name }})
@@ -92,35 +92,11 @@ jobs:
         entry: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
+      - uses: ./.github/actions/tlc
         with:
-          distribution: temurin
-          java-version: "25"
-      - uses: actions/cache@v6
-        with:
-          path: tools
-          key: tla2tools-${{ hashFiles('Makefile') }}
-      # hack/tlc.sh measures the memory of each run with GNU time.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q time
-      # A standard runner has 4 CPUs and 16 GB of memory. A job with one
-      # correct configuration gives it most of the memory and all CPUs. A
-      # group job runs its small configurations 4 at a time. The runner has
-      # no systemd session of the user, so MEM_SCOPE is empty.
-      - name: Run TLC
-        env:
-          MODE: ${{ needs.configurations.outputs.mode }}
-          CFGS: ${{ matrix.entry.cfgs }}
-          JOBS: ${{ matrix.entry.jobs }}
-        run: |
-          if [ "$JOBS" = 1 ]; then
-            size="JOB_WORKERS=4 JOB_HEAP=4g LIVE_HEAP=10g"
-          else
-            size="JOB_WORKERS=1 JOB_HEAP=3g LIVE_HEAP=3g"
-          fi
-          # $size holds several make variables, so it is not quoted.
-          # shellcheck disable=SC2086
-          make pool MODE="$MODE" CFGS="$CFGS" CACHE=0 MEM_SCOPE= \
-            JOBS="$JOBS" $size TLC_MEM=14G
+          mode: ${{ needs.configurations.outputs.mode }}
+          cfgs: ${{ matrix.entry.cfgs }}
+          jobs: ${{ matrix.entry.jobs }}
       - name: Upload the TLC log
         if: failure()
         uses: actions/upload-artifact@v7
