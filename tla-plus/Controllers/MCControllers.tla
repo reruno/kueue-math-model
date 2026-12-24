@@ -100,6 +100,13 @@ DropFromCacheIfEvicted(w) == finished[w] \/ evicted[w]
 \* This shows that the refinement check is not vacuous.
 JobInactiveWhenSuspended(w) == suspended[w]
 
+\* The job reconciler never sees the Job as stopped, so it never releases
+\* the quota of an evicted Workload.
+\* MCControllers.broken-release-never.cfg:
+\* ContractEvictionCompletesIfFair must fail. This shows that the check
+\* with ReleaseFairness is not vacuous.
+JobInactiveNever(w) == FALSE
+
 \* The event handler keeps the cache entry when the Workload goes back to
 \* pending, so the entry leaks.
 \* MCControllers.broken-cache-leak.cfg: CacheReleasesQuota must fail.
@@ -181,6 +188,78 @@ NoTerminatingCQWithReservation ==
 
 \* DeactivationTarget makes the Workload reconciler deactivate a Workload.
 NoDeactivationByTarget == ~\E w \in Workloads : dt[w] /\ ~active[w]
+
+-----------------------------------------------------------------------------
+(* Liveness checks with less fairness                                      *)
+
+\* TLC checks a liveness property P of FairSpec through the negation
+\* CleanupFairness /\ ~P, in disjunctive normal form. Each SF_ condition is
+\* a disjunction (<>[]~ENABLED A \/ []<>A), so n SF_ conditions give 2^n
+\* cases. TLC checks each case on each strongly connected component of
+\* the behavior graph. With 2 Workloads, CleanupFairness has 8 to 10 SF_
+\* conditions, and the liveness check of one configuration took 4 to 27
+\* minutes (docs/check-performance.md).
+\*
+\* The correct configurations check each property P(w) of one Workload
+\* under Spec, with only the fairness F(w) that it needs:
+\* \A w \in Workloads : F(w) => P(w). CleanupFairness implies each F(w)
+\* (see each one below), so a pass also shows FairSpec => P. The negation
+\* has the SF_ conditions of one Workload only. If a check fails, the
+\* cause can be too little fairness: that is not a finding. Add the
+\* missing condition to F(w), and run the check again.
+
+\* The strict writes that free the quota of w: the Workload reconciler
+\* evicts the inactive w, and the job reconciler releases the quota
+\* (evicted), finishes w (the Job is done), or removes the finalizer
+\* (deleted). The steps of the extensions that are off are never enabled.
+FreeQuotaWrite(w) ==
+    \/ EvictInactive(w) \/ ReleaseAfterEviction(w) \/ MarkFinished(w)
+    \/ ReleaseDeleted(w)
+
+\* The fairness that the release of the quota of w needs:
+\* - WF_ HandleEvent(w): a strict write needs the current copy of w
+\*   (StrictWrite), and only the event handler makes it current.
+\* - WF_ StopJob(w) and WF_ PodStop(w): ReleaseAfterEviction and, with
+\*   FinalizerRemovableIfDrained, ReleaseDeleted wait until the Job is
+\*   suspended and its Pods stopped. A user write to the Workload does not
+\*   disable these steps of the Job (they are not strict writes), so weak
+\*   fairness is enough.
+\* - WF_ SyncJobStatus(w), only with JobStatusLag: JobInactive reads
+\*   status.active.
+\* - SF_ FreeQuotaWrite(w): a user can change spec.active of w again and
+\*   again. Each change makes the copy stale, so a strict write is enabled
+\*   only from time to time. One SF_ of the disjunction gives 2 cases in
+\*   the negation, not 2^4. CleanupFairness implies it, because
+\*   SF_v(A) /\ SF_v(B) => SF_v(A \/ B), and ReleaseDeleted is never
+\*   enabled without WorkloadDeletion.
+ReleaseFairness(w) ==
+    /\ WF_vars(HandleEvent(w))
+    /\ WF_vars(StopJob(w))
+    /\ WF_vars(PodStop(w))
+    /\ JobStatusLag => WF_vars(SyncJobStatus(w))
+    /\ SF_vars(FreeQuotaWrite(w))
+
+ContractEvictionCompletesIfFair ==
+    \A w \in Workloads :
+        ReleaseFairness(w) => Contract!EvictionCompletesFor(w)
+
+ContractJobCompletionFreesQuotaIfFair ==
+    \A j \in Jobs :
+        (\A w \in SlicesOf(j) : ReleaseFairness(w))
+            => Contract!JobCompletionFreesQuotaFor(j)
+
+ContractDeactivationFreesQuotaIfFair ==
+    \A w \in Workloads :
+        ReleaseFairness(w) => Contract!DeactivationFreesQuotaFor(w)
+
+ContractDeletionFreesQuotaIfFair ==
+    \A w \in Workloads :
+        ReleaseFairness(w) => Contract!DeletionFreesQuotaFor(w)
+
+\* CacheReleasesQuota needs only the event handler: it removes the cache
+\* entry of w when it handles the write that removed the reservation.
+CacheReleasesQuotaIfFair ==
+    \A w \in Workloads : WF_vars(HandleEvent(w)) => CacheReleasesQuotaFor(w)
 
 -----------------------------------------------------------------------------
 (* State constraints *)

@@ -127,7 +127,11 @@ not wait in the inadmissible list for good while the free quota in the
 cache covers it. It needs `SchedulerFairness` (the scheduler keeps popping
 the heap), so the correct configurations check
 `InadmissibleRetriedIfSchedulerFair` (`SchedulerFairness =>
-InadmissibleRetried`) under `FairSpec`.
+InadmissibleRetried`) under `Spec`. The other liveness properties of
+`Controllers` also have the fairness that they need in the property, not
+in the specification (`ReleaseFairness` in `MCControllers.tla`): with all
+of `FairSpec`, the liveness check took up to 27 minutes for each
+configuration (`docs/check-performance.md`).
 
 The deadlock check is vacuous under `Spec` and `FairSpec`, in both specs.
 In `Lifecycle`, `Deactivate(w)` or `Reactivate(w)` is enabled in every
@@ -150,8 +154,9 @@ the liveness check slower.
 
 - `WorkloadDeletion`: a user deletes a Workload. `ReleaseDeleted` removes
   the finalizer, and the delete event removes the Workload from the cache
-  and from the queue (`gone`). `MCControllers.deletion.cfg` checks all
-  properties and `ContractDeletionFreesQuota`.
+  and from the queue (`gone`). `MCControllers.deletion.cfg` checks the
+  safety properties, and `MCControllers.deletion-liveness.cfg` checks the
+  liveness properties and `ContractDeletionFreesQuotaIfFair`.
 - `CQDeletion`: a user deletes the ClusterQueue. The ClusterQueue
   reconciler marks the ClusterQueue as terminating and removes the
   finalizer when the cache has no Workload of it. The delete event removes

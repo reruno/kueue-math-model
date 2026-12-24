@@ -1,6 +1,7 @@
 # Check performance: where the time goes and how to make it shorter
 
-Status: steps 1 to 3 are done (2026-12-23). The other steps are proposals.
+Status: steps 1 to 7 are done (2026-12-23 and 2026-12-24). The other
+steps are proposals.
 
 The time of the TLC runs limits the work on the model. This file records
 where the time goes, the changes that make the checks shorter, the
@@ -114,7 +115,117 @@ Caution: nobody has run this workflow yet. It starts when it is pushed to
 `reruno/kueue-math-model`. Then measure the time of each job: a runner
 has 4 CPUs, so the long configurations can take some hours.
 
+### Step 4: safety with symmetry, liveness in its own configuration
+
+`MCControllers.cfg` and `MCControllers.checks.cfg` checked the safety
+properties and the liveness properties in one run. TLC supports
+`SYMMETRY` only for safety, so these runs had no symmetry. The change:
+
+- `MCControllers.cfg` and `MCControllers.checks.cfg` check the invariants,
+  the step properties and `ContractSpec` with `SYMMETRY Symmetry`.
+  `ContractSpec` has no fairness, so it is a safety property.
+- `MCControllers.liveness.cfg` and `MCControllers.checks-liveness.cfg`
+  check the liveness properties, with the same constants and no symmetry.
+
+| Run (alone on the machine) | Before | After |
+|---|---|---|
+| `MCControllers.cfg`, safety | part of a 20 min 14 s run, 258,368 states | 19 s, 129,382 states |
+| `MCControllers.checks.cfg`, safety | part of a 21 min 51 s run, 248,692 states | 19 s, 124,541 states |
+| `MCControllers.liveness.cfg` (still `FairSpec`) | - | 25 min 30 s, 258,368 states |
+| `MCControllers.checks-liveness.cfg` (still `FairSpec`) | - | 25 min 2 s, 248,692 states |
+
+The split alone did not make the check shorter: the liveness runs took as
+long as the old runs, because the temporal check was the cost. Step 5
+removed this cost.
+
+### Step 5: only the fairness that each liveness property needs
+
+TLC puts the negation of `FairSpec => P` in disjunctive normal form. Each
+`SF_` condition is a disjunction (`<>[]~ENABLED A \/ []<>A`), so `n`
+conditions give up to `2^n` cases, and TLC checks the liveness graph for
+each case. `CleanupFairness` had 8 to 10 `SF_` conditions with 2
+Workloads.
+
+The change: each property has a form for one Workload or one Job in
+`Lifecycle.tla` (`EvictionCompletesFor(w)` and the others), with the same
+meaning. `MCControllers.tla` checks `\A w : ReleaseFairness(w) =>
+P(w)` under `Spec`, in the section "Liveness checks with less fairness".
+`ReleaseFairness(w)` has 4 `WF_` conditions and one `SF_` condition of
+the disjunction of the 4 steps that free the quota. `CleanupFairness`
+implies `ReleaseFairness(w)`, because `SF_v(A) /\ SF_v(B)` implies
+`SF_v(A \/ B)`. So a pass also shows `FairSpec => P`: the new check is
+the same or stronger than the old check. Each fairness condition has a
+comment that tells why the property needs it.
+
+- `CacheReleasesQuotaIfFair` needs only `WF_vars(HandleEvent(w))`.
+- `InadmissibleRetriedIfSchedulerFair` has its fairness in the property,
+  so the configurations check it under `Spec`.
+- `MCControllers.broken-release-never.cfg` shows that `ReleaseFairness`
+  does not make the property true without the release steps.
+  `broken-cache-leak` and `broken-patch-fail-no-requeue` also use `Spec`
+  now, and they still fail on their properties.
+
+| Configuration (alone on the machine) | Before (`FairSpec`) | After | Distinct states |
+|---|---|---|---|
+| `MCControllers.liveness` | 25 min 30 s | 1 min 24 s | 258,368, the same |
+| `MCControllers.checks-liveness` | 25 min 2 s | 1 min 9 s | 248,692, the same |
+| `MCControllers.cqdeletion-liveness` | 8 min 8 s | 39 s | 123,052, the same |
+| `MCControllers.terminating-liveness` | 4 min 47 s | 24 s | 75,874, the same |
+| `MCControllers.deletion-liveness` (long) | 22 min 12 s | 40 s | 206,621, the same |
+| `MCControllers.deletion-liveness-release` (long) | 27 min 32 s | 38 s | 206,621, the same |
+| `MCControllers.deletion-liveness-queue` (long) | 16 min 0 s | 20 s | 206,621, the same |
+| `MCControllers.podsready-liveness` (long) | 18 min 26 s | 36 s | 159,972, the same |
+| `MCControllers.podsready-liveness-queue` (long) | 10 min 51 s | 14 s | 159,972, the same |
+
+The times before come from the logs of `make check` and `make check-full`
+in the pool, so they are a little longer than a run alone.
+
+### Step 6: merge the split liveness configurations
+
+After step 5, the split of the liveness configurations of
+`WorkloadDeletion` and `WaitForPodsReady` had no purpose. Step 6 merged
+them again, with all their properties, and removed the `\* long:` lines:
+
+| Configuration (alone on the machine) | After | Distinct states |
+|---|---|---|
+| `MCControllers.deletion-liveness` (6 properties, from 3 configurations) | 1 min 17 s | 206,621 |
+| `MCControllers.podsready-liveness` (5 properties, from 2 configurations) | 47 s | 159,972 |
+
+So `make check` now also checks these liveness properties. Before, only
+`make check-full` checked them.
+
+### Step 7: compute each value of the job reconciler of `ElasticJob` one time
+
+TLC computes a definition without arguments again at each reference, but
+a `LET` definition only one time for each state. The operators of the job
+reconciler in `ElasticJob.tla` (`LatestRes`, `Sel`, `Proceeds`, `Kind`
+and others) used the same values many times. They now bind each value in
+a `LET`. `Selects` checks the cheap conditions first.
+
+| Run | Before | After | Distinct states |
+|---|---|---|---|
+| `MCElasticJob.small` (alone) | 1 min 45 s | 59 s | 259,790, the same |
+| `MCElasticJob.finding-late-finish-replaced` (in the pool) | 7 min 43 s | 1 min 35 s | the same |
+| `MCElasticJob.cfg` (long, alone) | about 15 min (at commit `ac86981`, before the fixes of 2026-12-23) | 6 min 54 s | 2,483,231 (2,474,009 at `ac86981`, an older model) |
+
 ## Results
+
+`make check CACHE=0` on 2026-12-24, before step 4 and after step 7, on
+the same machine with the default variables:
+
+| Measurement | Before | After |
+|---|---|---|
+| The time of the pool | 44 min 3 s | 16 min 40 s |
+| The time of the command (with the lint and the findings check) | 2,664 s | 1,001 s |
+| The configurations that ran | 90 (8 long skipped) | 95 (3 long skipped) |
+| The sum of the times of all runs | 6,776 s | 3,223 s |
+| The longest run | `MCControllers.checks.cfg`, 21 min 51 s | `MCElasticJob.finding-late-finish-replaced`, 4 min 27 s |
+| The swap used (start, end) | 9.7 GB, 11.9 GB (13.4 GB at the peak) | 12.4 GB, 12.7 GB |
+
+Other programs used most of the memory of the machine during both
+measurements. The README gave 33 min 51 s for `make check` on
+2026-12-23, with less swap.
+
 
 `make check-quick` on 2026-12-23, after steps 1 and 2:
 
@@ -140,8 +251,29 @@ compare the single runs, not only the total.
   the temporal check with 9 workers, against 4 min 5 s with 6 workers,
   both with a heap of 1,200 MB and alone on the machine. `JOB_WORKERS`
   stays `6`.
+- **A profile with `-coverage`.** TLC with `-coverage` ran out of memory
+  before the initial states of `MCElasticJob.small`, with a heap of 4 GB
+  and also with 6 GB. A larger heap breaks the memory limit of the
+  machine. Step 7 used measurements of the runs before and after each
+  change in its place.
+- **`-Dtlc2.TLC.stopAfter` to stop a run early.** TLC uses it only for a
+  simulation, not for the state search.
+- **The split of safety and liveness without less fairness** (step 4
+  alone). The liveness runs took as long as before.
 
 ## Measured, not changed yet
+
+- **The count of states of `MCElasticJob.small` changes between runs.**
+  `CONSTRAINT ShortRun` uses `TLCGet("level")`. With more than one
+  worker, the level of a state depends on the order of the workers, so
+  two runs of the same model gave 259,790 and 259,123 distinct states.
+  The result (no error) did not change.
+- **The pool starts the liveness runs last.** If the first pending run
+  (a liveness run with a heap of 2,800 MB) does not fit in `TLC_MEM`, the
+  pool starts the next run that fits. Small runs fill the memory again,
+  so the liveness runs often start at the end. Before step 5, this put
+  the two 20-minute runs at the end of `make check`. Now the liveness runs
+  take 1 to 2 minutes, so the effect is small.
 
 - **A smaller heap for the liveness runs.** The liveness runs use all of
   their heap (about 3 GB of memory with `LIVE_HEAP=2800m`), but they do
@@ -149,7 +281,8 @@ compare the single runs, not only the total.
   1,200 MB took 5 min 12 s (before: 6 min 25 s with 2,489 MB), and used
   1.4 GB of memory. But `MCControllers.cfg` (2,325,312 nodes in the
   liveness graph) ran out of memory in the liveness check with a heap of
-  1,200 MB, after about 14 minutes. So `LIVE_HEAP` stays `2800m`. A
+  1,200 MB, after about 14 minutes (before step 5, with `FairSpec`). So
+  `LIVE_HEAP` stays `2800m`. A
   `\* heap:` line can give a smaller heap to one small liveness
   configuration, so that the pool starts more runs at the same time.
   Measure each configuration before you add such a line.
@@ -158,28 +291,16 @@ compare the single runs, not only the total.
 
 Do them in this order, and measure each one.
 
-1. **Split safety and liveness in `MCControllers.cfg` and
-   `MCControllers.checks.cfg`.** Each one checks both, so it cannot use
-   `SYMMETRY` (TLC supports symmetry only for safety). Check the safety
-   properties and `ContractSpec` with symmetry at the current bounds.
-   Check the liveness properties in their own configurations. Smaller
-   bounds for liveness (quota 1, count 1, as in the extension
-   configurations) save more time, but they also check fewer behaviors:
-   decide this with the maintainer.
-2. **Less fairness for each liveness property.** `CleanupFairness` has 11
-   conditions for each Workload, 22 with 2 Workloads, and 8 of them use
-   strong fairness (`SF_`). The split of `deletion-liveness` into 3
-   configurations did not make each run much shorter (16 to 27 minutes
-   each), so the cost probably comes from the fairness conditions, not
-   from the number of properties. Give each property only the fairness
-   that it needs, and use `WF_` where no other step can disable the
-   action. A property that fails with less fairness is not a finding:
-   add the condition back.
-3. **Profile the state search of `ElasticJob`.** `MCElasticJob.small`
-   checks about 1,000 states each second, and the `Controllers`
-   configurations check 3,000 to 5,000. Run TLC with `-coverage` to find
-   the costly expressions. On 2026-12-23, `-coverage` ran out of memory
-   with a heap of 2 GB, so give it more heap.
+1. **Order the pool by the last measured time.** `hack/tlc.sh` can read
+   the time of each run from `states/logs/<name>.log` and start the
+   longest runs first. This fixes the late start of the large runs (see
+   "Measured, not changed yet").
+2. **A smaller heap for the liveness runs.** After step 5, the liveness
+   check uses less memory. Measure each liveness configuration with a
+   smaller heap, and add a `\* heap:` line where it is sufficient.
+3. **Liveness of the extensions at quota 2.** The liveness check is now
+   short, so the liveness configurations of the extensions can maybe use
+   larger bounds. This checks more behaviors. Measure first.
 4. **More memory.** Close other programs before `make check-full`, or run
    it in CI (step 3).
 5. **Apalache for the inductive checks**, only if they stay slow. The
