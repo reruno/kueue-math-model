@@ -37,15 +37,20 @@ The node failure steps:
 2. The taint manager deletes the running Pods on a NotReady node. The Pods
    stay terminating while the kubelet is down (`TaintEvict`).
 3. The node controller records the node in `status.unhealthyNodes` when
-   the Workload has no progressing Pod on the node (`MarkUnhealthy`). It
+   the Workload has no progressing Pod on the node (`MarkUnhealthy`). The
+   node controller finds only an admitted Workload with an assignment on
+   the node, or a Workload with a Pod that has the node in its
+   `nodeSelector` (`FindsOn`). It
    sets the phase `Failed` on the pending Pods with the node in the
    `nodeSelector` (`FailLatePod`), in a separate API call.
 4. The second pass of the scheduler replaces the node in the assignment
    (`ReplaceNode`). If no replacement fits, the scheduler evicts the
    Workload (`EvictAfterFailedReplacement`). A second failed node evicts
    the Workload (`EvictOnSecondFailure`).
-5. If the node is Ready again, the node controller removes the entry
-   (`ClearUnhealthy`).
+5. If the node is Ready again and the node controller finds the Workload,
+   it removes the entry (`ClearUnhealthy`). Each admission write of the
+   scheduler (`Reserve`, `ReplaceNode`) and each eviction also clear the
+   entry.
 
 The disruption steps are the steps of the contract: `Evict`,
 `EvictInactive`, `UnreserveOnQueueStop`, `Deactivate`, `Reactivate`,
@@ -111,11 +116,12 @@ The `@code` fields in `TAS.tla` name the Kueue functions of each step.
 
 | Step | Kueue code |
 |---|---|
-| `Reserve` | `pkg/scheduler/flavorassigner.FlavorAssigner.AssignTopology`, `pkg/cache/scheduler.TASFlavorSnapshot.FindTopologyAssignmentsForFlavor` |
+| `Reserve` | `pkg/scheduler/flavorassigner.FlavorAssigner.AssignTopology`, `pkg/cache/scheduler.TASFlavorSnapshot.FindTopologyAssignmentsForFlavor`, `pkg/scheduler.updateUnhealthyNodesAfterTASReplacement` |
 | `ReplaceNode` | `pkg/cache/scheduler.TASFlavorSnapshot.findReplacementAssignment`, `pkg/scheduler.Scheduler.patchWorkloadAdmission` |
 | `EvictAfterFailedReplacement` | `pkg/scheduler.Scheduler.handleFailedTASReplacement` |
 | `Ungate` | `pkg/controller/tas.topologyUngater.Reconcile` |
 | `MarkUnhealthy`, `EvictOnSecondFailure`, `FailLatePod`, `ClearUnhealthy` | `pkg/controller/tas.nodeReconciler.Reconcile` |
+| `FindsOn` | `pkg/workload.TASAssignedNodeNames` (the index `AdmittedWorkloadNodesKey`), `pkg/controller/tas.nodeReconciler.getWorkloadsFromPodsOnNode` |
 | `FitsNodes`, `ResidualUsage` | `pkg/cache/scheduler.TASFlavorSnapshot.Fits`, `pkg/cache/scheduler.nonTasUsageCache.markResidualTASPod` |
 | `SpreadAllowed` | `pkg/cache/scheduler.TASFlavorSnapshot.bannedBySpreading` |
 
@@ -152,7 +158,7 @@ the encoding of the assignment, or the speed of the algorithm.
 | `AssignmentShape` | invariant | The assignment has the admitted Pod count, is in one domain of a required level, and is unset without a reservation. |
 | `NodeCapacitySafety` | invariant | The bound Pods and the assignments on a node fit the node. |
 | `PodsWithinAssignment` | invariant | The running Pods of a Workload are on the nodes of its assignment, up to the count of each node. |
-| `NoStaleUnhealthyNode` | invariant | An unhealthy node entry exists only for a Workload with a reservation. |
+| `NoStaleUnhealthyNode` | invariant | An unhealthy node entry exists only for a Workload with a reservation. Kueue resets the entry in each eviction and in each admission write, so a stale entry stays until the next reservation. |
 | `SpreadingKept` | step property | A reservation puts a Workload only into the domains that the spreading rule allows. |
 | `NodeFailureResolvesIfFair` | liveness | Each unhealthy node entry ends, if the second pass and the node controller run. `AdmitAfterChecks` and `EvictInactive` have strong fairness, because a user can change `spec.active` again and again. |
 | `Progress` | liveness | Without disruptions and node failures, every Workload finishes. |
@@ -179,8 +185,12 @@ The header of `TAS.tla` lists them. The reports are drafts in
 
 - T1, `UnreserveUnhealthy`: the Workload reconciler removes the
   reservation of a Workload that is not admitted (a stopped queue) and
-  keeps `status.unhealthyNodes`. Configuration:
-  `MCTAS.finding-stale-unhealthy-node.cfg`.
+  keeps `status.unhealthyNodes`. The node controller finds a Workload that
+  waits for its AdmissionChecks only through an old Pod on the node, for
+  example a terminating Pod of an earlier admission. The entry stays until
+  the next reservation. Configuration:
+  `MCTAS.finding-stale-unhealthy-node.cfg` (2 Pod slots for each node, so
+  that the new reservation fits next to the terminating Pod).
 - T2, `SecondPassPicksAnyNode`: the second pass does not examine the Pods
   of the Workload. A Pod that the ungater sent to the failed node before
   the failure can bind there after the replacement, if the node is Ready
@@ -208,4 +218,5 @@ Each limit removes behaviors. The header of `TAS.tla` has the full list.
 7. At most `FailBudget` node failures in a run.
 8. The model has no Failed Pods. In Kueue, a Failed Pod with the node in
    its `nodeSelector` also lets the node controller find the Workload for
-   the node (`ClearUnhealthy`).
+   the node (`FindsOn`). A terminating Pod does the same in the model, but
+   only while it uses a Pod slot.
