@@ -290,6 +290,15 @@ same time. CI gives each configuration its own machine, so the time is
 about the time of the longest configuration (`MCControllers.inductive-nochecks`,
 about 11 minutes on 4 CPUs).
 
+The first runs had one job for each configuration: 104 jobs, and 93
+minutes of runner time for one run. 70 jobs took less than 30 seconds,
+mostly for the setup (checkout, Java, the cache). GitHub runs at most 20
+jobs of the account at the same time, so one run filled all places, and
+the runs of two agents waited for each other. Now `make ci-matrix` gives
+each correct configuration its own job and puts the broken, witness and
+finding configurations in groups of about 8, which run 4 at a time in one
+job: 36 jobs for the check mode.
+
 `make check` stays a local check, and it does not start CI. CI and the
 nightly jobs run the same checks inside GitHub, so a `make check` that
 pushed a branch would start CI from CI. Also, `make check` works without a
