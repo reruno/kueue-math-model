@@ -79,26 +79,10 @@ jobs:
         cfg: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v6
+      - uses: ./.github/actions/tlc
         with:
-          distribution: temurin
-          java-version: "25"
-      - uses: actions/cache@v6
-        with:
-          path: tools
-          key: tla2tools-${{ hashFiles('Makefile') }}
-      # hack/tlc.sh measures the memory of each run with GNU time.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q time
-      # A standard runner has 4 CPUs and 16 GB of memory. One configuration
-      # runs in each job, so it can use most of the memory. The runner has
-      # no systemd session of the user, so MEM_SCOPE is empty.
-      - name: Run TLC
-        env:
-          MODE: ${{ needs.configurations.outputs.mode }}
-          CFG: ${{ matrix.cfg }}
-        run: |
-          make pool MODE="$MODE" CFGS="$CFG" CACHE=0 MEM_SCOPE= \
-            JOBS=1 JOB_WORKERS=4 JOB_HEAP=4g LIVE_HEAP=10g TLC_MEM=14G
+          mode: ${{ needs.configurations.outputs.mode }}
+          cfgs: ${{ matrix.cfg }}
       - name: Upload the TLC log
         if: failure()
         uses: actions/upload-artifact@v7

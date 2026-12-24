@@ -9,8 +9,8 @@ reasons; where they name those files, read the fields. All six milestones
 are done: the annotation fields are the strict format, `make check` runs
 `make lint` in strict mode, the validation on past data is in
 "Validation before use", and `make drift PR=<n>` and the nightly job are
-in "Modes". The nightly job did not run on GitHub yet. See "The
-prototype". This is the detailed design of layer 1 in
+in "Modes". The automatic bump of the pin did not run on GitHub yet.
+See "The prototype". This is the detailed design of layer 1 in
 `docs/conformance.md`.
 
 ## The problem
@@ -185,7 +185,7 @@ HIGH  sigs.k8s.io/kueue/pkg/controller/foo.(*Reconciler).Reconcile
 |---|---|---|---|---|---|
 | Ref bump | The pinned ref | `upstream/main` | Weekly, or before a planned bump | Make the list of model changes for a bump. | `make drift` |
 | PR | The merge base of the PR | The head of the PR | When a Kueue PR opens or changes | Before a review: which model actions the PR touches. | `make drift PR=<n>` |
-| Nightly | The pinned ref | `main` | Each night in CI | Show how far the model is behind Kueue. | `.github/workflows/drift.yml` |
+| Nightly | The pinned ref | `main` | Each night in CI | Show how far the model is behind Kueue. Bump the pin if the report is safe. | `.github/workflows/drift.yml` |
 
 The PR mode uses the same program with other refs. The first design also
 gave the reviewer a list of the model rules that the PR can break. That
@@ -212,8 +212,9 @@ commits of each item. `make drift` fails if the report has a HIGH item.
 ### The nightly job
 
 `.github/workflows/drift.yml` runs each night at 04:00 UTC, and on a
-manual run (`workflow_dispatch`). The manual run takes an optional PR
-number: then it runs the PR mode. The job:
+manual run (`workflow_dispatch`). A manual run takes two optional inputs:
+a PR number (then it runs the PR mode, without a bump) and `dry-run`.
+The job `drift`:
 
 1. Clones `main` of `kubernetes-sigs/kueue` (a bare clone with the full
    history, about 140 MB), because the report lists the commits of each
@@ -224,11 +225,91 @@ number: then it runs the PR mode. The job:
    artifact `drift-report`.
 
 A HIGH item gives a warning, not a failure. The reason: the nightly job
-compares `main` with the pinned ref, so a HIGH item stays until the next
-bump of the pin. A failure would repeat each night, and a person stops
+compares `main` with the pinned ref, so a HIGH item stays until a person
+bumps the pin. A failure would repeat each night, and a person stops
 reading a check that always fails. The job fails only if the tool cannot
 make the report, for example if the build of the Kueue source fails. The
 job opens no issue and writes nothing to `kubernetes-sigs/kueue`.
+
+A manual run of the report passed on 2026-12-24, before the bump steps
+existed
+(<https://github.com/reruno/kueue-math-model/actions/runs/51547205566>).
+The bump steps did not run on GitHub yet.
+
+### The automatic bump of the pin
+
+If the report is safe, the same workflow bumps the pin to Kueue `main`.
+Safe means all of these:
+
+- The report has no HIGH and no ERROR item. A MEDIUM or a LOW item does
+  not stop the bump: the function on the path changed, but the step
+  that calls it did not.
+- No default of a feature gate changed between the two refs
+  (`hack/gate-changes.sh`). The model uses the gate defaults of the pin
+  (`README.md`, "Feature gates"), and the drift tool does not see a new
+  default (see "Limits"). The script compares the `Default` of the last
+  version spec of each gate. A new spec with the same default, for
+  example a lock at GA, does not count. A new or a removed gate does not
+  count, because the drift tool sees the code that reads it. In the 8
+  weeks of "Validation before use", 4 gates changed their default, in 3
+  of the 8 windows.
+- `make lint LINT_FLAGS=-strict` passes at the new pin: each `@code`
+  field resolves.
+- `make findings` passes.
+- The check mode of TLC passes with the new pin: all configurations
+  except the long ones.
+
+The steps:
+
+1. The job `drift` writes the new pin with `hack/bump-pin.sh <sha>`, and
+   runs the lint and the findings check. If all pass, it gives the change
+   to the next jobs as a patch (the output `patch`).
+2. The jobs `configurations` and `tlc` run the check mode of TLC, one
+   configuration in each job, as `.github/workflows/check.yml` does. The
+   two workflows run TLC with the same composite action
+   (`.github/actions/tlc`). Each job applies the patch first.
+3. The job `bump` applies the patch and commits it as
+   `github-actions[bot]`, with the title "Pin Kueue <short sha>". It
+   pushes the commit to `main` with `GITHUB_TOKEN`. Only this job has
+   `permissions: contents: write`.
+
+Why the TLC checks run in a matrix, not in one job: the check mode on a
+runner with 4 CPUs is the sum of all runs, and the liveness runs take
+long. In one job, the sum can pass the limit of 6 hours for one job. In
+the matrix, the time is the time of the longest configuration, as in the
+check workflow. The bump changes only comments and links, so a TLC failure
+means that `main` fails also without the bump.
+
+Why the workflow runs the checks itself: a push with `GITHUB_TOKEN`
+starts no other workflow, so the check workflow does not run on the bump
+commit.
+
+If a condition is false, the job writes a warning and the reason to the
+job summary, and does not bump. A failed TLC configuration fails its own
+job, as in the check workflow, and the job `bump` then only writes the
+warning.
+
+Idempotence and races:
+
+- If the pin already is Kueue `main`, the job writes "Nothing to do" and
+  stops.
+- All jobs check out the same commit of this repository (`github.sha`).
+  The job `bump` pushes `HEAD:main`. If a person pushed to `main` during
+  the run, the push is not a fast-forward and fails. The job then writes
+  a warning, and the next night tries again from the new `main`. If the
+  push fails for another reason, the job fails.
+- The workflow has a concurrency group, so two runs do not bump at the
+  same time.
+- A manual run with `dry-run`, or a manual run from a branch other than
+  `main`, makes the commit but does not push it.
+
+To bump the pin by hand, run `hack/gate-changes.sh <old> <new>` and
+`make drift HEAD=<new>`, triage the report, then run
+`hack/bump-pin.sh <new>` and `make check-full`. `hack/bump-pin.sh`
+replaces the old sha in each file that Git tracks, and the date in
+"(main, <date>)". It stops if a link at the pin names a file or a folder
+that is not at the new sha (for example the folder of KEP-10076). Both
+scripts read the Kueue repository `KUEUE` (default `../kueue-main`).
 
 ## Reverse search and the baseline
 

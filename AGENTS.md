@@ -240,6 +240,8 @@ events.
 | List the steps that a Kueue PR changes (fetches the PR from `kubernetes-sigs/kueue`) | `make drift PR=<n>` |
 | Run the unit tests of the drift tool | `make drift-test` |
 | Show the Kueue writers of each fact and the steps that cover them | `make coverage` (writes `drift-coverage.md`) |
+| Write a new pinned Kueue ref in each file that names the pin (the nightly drift job does it when the report is safe) | `hack/bump-pin.sh <sha>` |
+| List the Kueue feature gates whose default changed between two refs | `hack/gate-changes.sh <old> <new>` |
 | Run only the correct configurations | `make tla-correct` |
 | Run only the broken, witness and finding configurations | `make tla-broken` |
 | Run one configuration and show the full TLC output and trace | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` |

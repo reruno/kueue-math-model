@@ -70,6 +70,8 @@ The first run downloads the pinned `tla2tools.jar` and verifies its SHA-256.
 | `make drift` | List the model steps whose Kueue code changed between the pinned ref and `HEAD` (default `upstream/main`), in `drift-report.md` (`docs/drift-detection.md`). |
 | `make drift PR=<n>` | The same for the Kueue PR `<n>`: the head of the PR against its merge base on main. |
 | `make coverage` | Show the Kueue writers of each fact and the steps that cover them, in `drift-coverage.md`. |
+| `hack/bump-pin.sh <sha>` | Write a new pinned Kueue ref in each file that names the pin. |
+| `hack/gate-changes.sh <old> <new>` | List the Kueue feature gates whose default changed between two refs. |
 | `make tools` | Download the pinned tools only. |
 | `make clean` | Delete the TLC output and the cache of results. |
 
@@ -307,7 +309,11 @@ Each step of `Controllers` has `@code` or `@env` fields, and each group of
 variables has `@writes` fields (`docs/annotations.md`). `make lint` checks
 the fields against the pinned ref. Each property has an `Origin:` comment.
 Before you move the ref, run `make drift HEAD=<new ref>` and examine each
-step in the report.
+step in the report. The nightly drift job moves the ref to Kueue `main` by
+itself if the report has no HIGH item, no default of a feature gate
+changed, and the checks pass (`docs/drift-detection.md`, "The automatic
+bump of the pin"). To move the ref by hand, run
+`hack/bump-pin.sh <new ref>`.
 
 ## Layout
 
