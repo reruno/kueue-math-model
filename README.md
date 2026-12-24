@@ -53,22 +53,28 @@ On macOS, install GNU coreutils for `sha256sum`, for example with
 
 ## Run the checks
 
+The rule: if GitHub is available, run the checks with `make check-ci`. If
+GitHub is not available, run `make check`. This applies also while you
+work.
+
 ```sh
-make check-quick SPEC=<Subsystem>   # while you work, on this machine
-make check-ci                       # before each commit and push, in GitHub Actions
+make check-ci     # GitHub is available: in GitHub Actions
+make check        # GitHub is not available: on this machine
 ```
 
-`make check-ci` is the default check. It needs `gh` with push access to
-the repository. It pushes a temporary branch `ci/...`, waits for the run
-(about 12 minutes), and deletes the branch. Without GitHub, run
-`make check`: the same checks on this machine (about 21 minutes from an
-empty cache). The first local run downloads the pinned `tla2tools.jar` and
+`make check-ci` needs `gh` with push access to the repository. It pushes a
+temporary branch `ci/...`, waits for the run (about 12 minutes), and
+deletes the branch. If a job fails, it downloads the TLC logs with the
+traces to `states/ci/<run>/`. `make check` runs the same checks on this
+machine (about 21 minutes from an empty cache). Without GitHub, also use
+`make check-quick SPEC=<Subsystem>` while you work and `make tlc` for one
+trace. The first local run downloads the pinned `tla2tools.jar` and
 verifies its SHA-256.
 
 | Target | Action |
 |---|---|
-| `make check-quick` | Run the quick checks for a review (about 13 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
-| `make check-ci` | The default check before each commit and each push: the checks of `make check` in GitHub Actions, one job for each configuration (about 10 minutes). It pushes HEAD and the changes of the tracked files to a temporary branch `ci/...`, waits for the run, and deletes the branch. Untracked files are not in the check. `MODE=full` runs all configurations, as `make check-full` does. |
+| `make check-quick` | Only if GitHub is not available: run the quick checks on this machine (about 13 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
+| `make check-ci` | The default check when GitHub is available, while you work and before each commit and each push: the checks of `make check` in GitHub Actions, one job for each configuration (about 10 minutes). It pushes HEAD and the changes of the tracked files to a temporary branch `ci/...`, waits for the run, and deletes the branch. Untracked files are not in the check. `MODE=full` runs all configurations, as `make check-full` does. |
 | `make check` | The checks of `make check-ci` on this machine: all checks except the long configurations (about 21 minutes from an empty cache). Use it if GitHub is not available. |
 | `make check-full` | Run all checks, also the long configurations (more than 1 hour). CI runs it each night. Run it also before a bump of the pinned Kueue ref. |
 | `make tla` | Run all TLA+ checks. |

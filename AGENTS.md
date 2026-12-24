@@ -156,20 +156,24 @@ not decide what Kueue must do.
    the Go functions of the PR.
 2. If the PR changes observable behavior or a rule, update the spec, its
    comments and the `.cfg` files. A pure refactor needs no model change.
-3. Check the change:
-   1. While you work, run `make check-quick SPEC=<Subsystem>` on this
-      machine. The cache of results skips the configurations whose inputs
-      did not change (`docs/check-performance.md`).
-   2. Before each commit and each push, run `make check-ci`. This is the
-      default check. It runs the checks of `make check` in GitHub Actions,
-      in about 10 minutes. It pushes a temporary branch `ci/...` and
-      deletes it after the run. Add each new file to Git first: the check
-      does not include untracked files.
-   3. Run `make check` (the same checks on this machine) only if GitHub is
-      not available.
-   4. Before you bump the pinned Kueue ref, run `make check-ci MODE=full`.
+3. Check the change. **The rule: if GitHub is available, run the checks
+   with `make check-ci`. If GitHub is not available, run `make check`.**
+   This applies also while you work. Do not run TLC on this machine when
+   GitHub is available: other agents and the developer share it.
+   1. Run `make check-ci` while you work, and before each commit and each
+      push. It runs the checks of `make check` in GitHub Actions, in about
+      10 minutes. It pushes a temporary branch `ci/...` and deletes it
+      after the run. Add each new file to Git first: the check does not
+      include untracked files. If a job fails, the script downloads the
+      TLC logs with the traces to `states/ci/<run>/`: read the trace
+      there, not with a local `make tlc`.
+   2. Before you bump the pinned Kueue ref, run `make check-ci MODE=full`.
       This mode also runs the long configurations. CI also runs it each
       night.
+   3. If GitHub is not available, run `make check` (the same checks on
+      this machine), `make check-quick SPEC=<Subsystem>` while you work,
+      and `make tlc CFG=<file>` for one trace. Run one local TLC run at a
+      time, and do not bypass the lock (`states.lock`).
 4. If TLC finds a violation, write a finding (see "Reports: errata and
    findings"). Classify it: model mistake, open requirement, or behavior of
    the code.
@@ -220,7 +224,7 @@ task. There are two kinds:
      agent opens it:
      `gh issue create --repo reruno/kueue-math-model --title "<title>" --body-file <report>`.
 5. When the work on a report is done, change `status:` in its frontmatter:
-   - Errata: `fixed` (the model is corrected and `make check` passes), or
+   - Errata: `fixed` (the model is corrected and `make check-ci` passes; without GitHub, `make check`), or
      `rejected` with a `reason:` line.
    - Finding: `reported` with an `issue:` line (the upstream issue),
      `requirement` (a question to the maintainers is open), or `rejected`
@@ -238,10 +242,10 @@ events.
 
 | Task | Command |
 |---|---|
-| Run the quick checks for a review (no liveness properties, simulation of the long configurations) | `make check-quick` |
-| Run the checks before each commit and push, in GitHub Actions (the default; pushes a temporary branch `ci/...`; skips the long configurations) | `make check-ci` |
+| Run the checks while you work and before each commit and push, in GitHub Actions (the default when GitHub is available; pushes a temporary branch `ci/...`; skips the long configurations; downloads the TLC logs of failed jobs to `states/ci/<run>/`) | `make check-ci` |
 | Run all checks in GitHub Actions (before a bump of the pinned Kueue ref; CI also runs it each night) | `make check-ci MODE=full` |
 | Run the checks of `make check-ci` on this machine (only if GitHub is not available) | `make check` |
+| Run the quick checks on this machine while you work (only if GitHub is not available; no liveness properties, simulation of the long configurations) | `make check-quick` |
 | Run all checks on this machine | `make check-full` |
 | Run all TLA+ checks | `make tla` |
 | Check the annotation fields against the pinned Kueue ref | `make lint` |
@@ -254,8 +258,8 @@ events.
 | List the Kueue feature gates whose default changed between two refs | `hack/gate-changes.sh <old> <new>` |
 | Run only the correct configurations | `make tla-correct` |
 | Run only the broken, witness and finding configurations | `make tla-broken` |
-| Run one configuration and show the full TLC output and trace | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` |
-| Run the checks of one subsystem only | `make check-quick SPEC=<Subsystem>` (also `check`) |
+| Run one configuration on this machine and show the full TLC output and trace (only if GitHub is not available) | `make tlc CFG=tla-plus/<Spec>/<file>.cfg` |
+| Run the checks of one subsystem only, on this machine (only if GitHub is not available) | `make check-quick SPEC=<Subsystem>` (also `check`) |
 | Run all configurations again, without the cache of results | `make check CACHE=0` |
 | Change the memory limit of the checks (default `7G`; see `README.md`) | `make check TLC_MEM=5G` |
 | Share one lock with other worktrees on the same machine, so that only one TLC run or pool goes at a time | `make check TLC_LOCK=<path>/states.lock` |

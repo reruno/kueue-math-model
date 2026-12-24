@@ -9,7 +9,8 @@
 #    not push files that nobody added to Git.
 # 2. Push the commit to a temporary branch ci/<branch>-<time>.
 # 3. Start the workflow check.yml on that branch with the mode MODE.
-# 4. Wait for the run, and print the result and the failed jobs.
+# 4. Wait for the run, and print the result and the failed jobs. If a job
+#    failed, download the TLC logs of the failed jobs to states/ci/<run>.
 # 5. Delete the temporary branch, also when the script stops early.
 #
 # Variables: MODE (check or full, default check), CI_REMOTE (default
@@ -66,4 +67,13 @@ gh run view "$id" --repo "$repo" --json conclusion,jobs -q '
 	"== Result: \(.conclusion) (\([.jobs[] | select(.conclusion == "success")] | length) of \(.jobs | length) jobs passed)",
 	(.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "FAIL  \(.name)  \(.url)")'
 echo "== Time: $(( ($(date +%s) - start) / 60 )) min"
+
+# The TLC logs of the failed jobs, with the traces, so that a failure needs
+# no local TLC run.
+if [ "$rc" -ne 0 ]; then
+	logs="states/ci/$id"
+	if gh run download "$id" --repo "$repo" -p 'tlc-log-*' -D "$logs" >/dev/null 2>&1; then
+		echo "== TLC logs of the failed jobs: $logs"
+	fi
+fi
 exit "$rc"

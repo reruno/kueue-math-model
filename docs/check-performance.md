@@ -274,8 +274,9 @@ stronger `BulkLemma` can make the inductive start states fewer again.
 
 ## Checks in GitHub Actions: `make check-ci` (2026-12-24)
 
-`make check-ci` is the default check before each commit and each push
-(`AGENTS.md`, "Workflow for a Kueue PR"). It pushes HEAD and the changes of
+The rule (`AGENTS.md`, "Workflow for a Kueue PR"): if GitHub is
+available, run the checks with `make check-ci`, also while you work. If
+GitHub is not available, run `make check`. It pushes HEAD and the changes of
 the tracked files to a temporary branch `ci/...`, starts `check.yml` with
 the mode `check`, waits, and deletes the branch (`hack/check-ci.sh`).
 
