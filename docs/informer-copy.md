@@ -163,7 +163,8 @@ fails, but a read of `status.active` can still be old (see "What stays out").
 ## What the mechanism removes
 
 - Model limit 1 (one handled event per write): writes can stack before
-  `HandleEvent`. The handler then gets one event for all of them.
+  `HandleEvent`. The handler then gets one event for all of them, or one
+  event for each write that `hist[w]` keeps (see "What stays out").
 - Model limit 2 (the job reconciler and the Workload reconciler read the
   current state): they read `seen[w]`. The Workload reconciler writes only
   strict writes, so this changes the result only for the job reconciler.
@@ -229,15 +230,18 @@ AdmissionChecks and 483,315 with them, after symmetry).
 
 ## What stays out
 
-- The handler gets one event for all writes since `seen[w]`. In Kueue, the
-  informer delivers one event for each write; only a relist gives one event
-  for several writes. The model has no object between `seen[w]` and
-  `Obj(w)`.
+- With `WatchHistory = 0` (all configurations except the two `watch`
+  configurations and their witness), the handler gets one event
+  for all writes since `seen[w]`. In Kueue, the informer delivers one
+  event for each write; only a relist gives one event for several writes.
+  With `WatchHistory = 1`, the informer keeps one older object in
+  `hist[w]` and delivers it first (`Delivered`). A write that finds
+  `hist[w]` full joins the writes before and after it, and `WatchRelist`
+  drops `hist[w]`.
 - The informer store and the event handler move together. In Kueue, the
   store moves first, so a direct read can return a newer object than the
   handler got.
 - The job reconciler reads the current Job: no informer copy of the Job.
-- One admission patch per Workload is in flight at a time (model limit 1).
 
 The first two items are model limit 9 in `docs/roadmap.md`.
 

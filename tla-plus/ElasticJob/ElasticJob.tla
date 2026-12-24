@@ -385,7 +385,7 @@ FinishReplaced(w) ==
     /\ finishing[w]
     /\ ~FinishWrites(w, t) \/ FinishApplies(t)
     /\ IF ~FinishWrites(w, t)
-       THEN UNCHANGED <<wlVars, stale>>
+       THEN UNCHANGED <<wlVars, stale, hist>>
        ELSE /\ finished' = [finished EXCEPT ![r] = TRUE]
             /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                            deleting, gone, dt, created, replFor>>
@@ -509,7 +509,7 @@ Scale ==
     /\ scales'     = scales + 1
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    finished, deleting, gone, dt, created, replFor>>
-    /\ UNCHANGED <<statusActive, terminating, schedVars, seen, stale, cqVars,
+    /\ UNCHANGED <<statusActive, terminating, schedVars, seen, stale, hist, cqVars,
                    gated, replTarget, finishing>>
 
 \* The Job controller creates a Pod with the scheduling gate, up to
@@ -522,7 +522,7 @@ PodCreate ==
     /\ gated'        = [gated        EXCEPT ![EJ] = @ + 1]
     /\ statusActive' = [statusActive EXCEPT ![EJ] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, running, jobDone, parallelism, terminating,
-                   schedVars, seen, stale, cqVars, genCurrent, scales, replTarget, finishing>>
+                   schedVars, seen, stale, hist, cqVars, genCurrent, scales, replTarget, finishing>>
 
 \* The ungater removes the gate of one Pod, if the active slot allows one
 \* more running Pod. It does not examine the Job.
@@ -535,7 +535,7 @@ Ungate ==
     /\ gated'   = [gated   EXCEPT ![EJ] = @ - 1]
     /\ running' = [running EXCEPT ![EJ] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, statusActive,
-                   terminating, schedVars, seen, stale, cqVars, genCurrent, scales,
+                   terminating, schedVars, seen, stale, hist, cqVars, genCurrent, scales,
                    replTarget, finishing>>
 
 \* The Job controller deletes one Pod of a suspended Job, or one Pod above
@@ -553,7 +553,7 @@ PodStopE ==
             /\ UNCHANGED gated
     /\ statusActive' = [statusActive EXCEPT ![EJ] = @ - 1]
     /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, terminating,
-                   schedVars, seen, stale, cqVars, genCurrent, scales, replTarget,
+                   schedVars, seen, stale, hist, cqVars, genCurrent, scales, replTarget,
                    finishing>>
 
 \* The Pods of the elastic Job complete, and the Job gets a terminal
@@ -567,7 +567,7 @@ JobCompleteE ==
     /\ gated'        = [gated        EXCEPT ![EJ] = 0]
     /\ statusActive' = [statusActive EXCEPT ![EJ] = 0]
     /\ UNCHANGED <<wlVars, suspended, parallelism, terminating, schedVars, seen,
-                   stale, cqVars, genCurrent, scales, replTarget, finishing>>
+                   stale, hist, cqVars, genCurrent, scales, replTarget, finishing>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)

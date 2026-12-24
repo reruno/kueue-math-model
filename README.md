@@ -198,8 +198,10 @@ copy.
 | `MCControllers.cqdeletion-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, ClusterQueue deletion | 123,052 | No error: the liveness properties. |
 | `MCControllers.podsready.cfg` | the same as `MCControllers.cfg`, with WaitForPodsReady | 576,822 | No error: the safety properties, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
 | `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 159,972 | No error: the liveness properties. |
+| `MCControllers.watch.cfg` | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,233,478 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.watch-checks.cfg` | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,010,807 | No error. |
 | 13 broken configurations | 1 or 2 Workloads, quota 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
-| 9 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
+| 10 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
 | 15 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
 
 `ElasticJob` (all open findings turned off in the correct configurations):
@@ -219,7 +221,9 @@ are off in all other configurations, so their results do not change. The
 inductive checks use the default constants. With an extension on, the
 liveness check at quota 2 takes more than 10 minutes, so the liveness
 configurations of the extensions use quota 1 and count 1. All
-configurations have the informer lag: the model cannot turn it off.
+configurations have the informer lag: the model cannot turn it off. Only
+the two `watch` configurations and one witness keep older objects in the
+informer (`WatchHistory = 1`); the others use `WatchHistory = 0`.
 
 A pass covers only the model within these bounds. A claim about the Kueue
 code needs separate evidence, for example a Go integration test.

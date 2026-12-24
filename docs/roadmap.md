@@ -322,13 +322,24 @@ a time, from the top:
    Workload), `requeueState`, the backoff, or `Requeued`. To add the
    backoff, also make the override `RequeueOnPatchFailAlways` respect the
    backoff gate.
-9. The informer delivers all stacked writes of a Workload as one update,
-   from `seen` to the current object (as after a relist). In a watch
-   without errors, it delivers one update for each write, so the handler
-   also runs for the objects between them. The informer store and the
-   handler change in one step: no controller reads a store that is newer
-   than the last handled event. To remove the limit, keep a short history
-   of objects for each Workload.
+9. The informer (2026-12-24): with the constant `WatchHistory` above 0,
+   the informer delivers each write of a Workload as its own update, as a
+   watch without errors does (client-go `DeltaFIFO` and
+   `sharedIndexInformer.HandleDeltas`). `hist[w]` keeps at most
+   `WatchHistory` older objects. If a write finds `hist[w]` full, the
+   informer delivers the writes before and after it as one update, as
+   after a relist. `WatchRelist` drops all older objects, as a relist
+   after a watch error does. `MCControllers.watch.cfg` and
+   `MCControllers.watch-checks.cfg` check the safety properties, `IndInv`
+   and `ContractSpec` with `WatchHistory = 1`, and
+   `MCControllers.witness-event-from-history.cfg` shows an update from an
+   older object. Still limits:
+   - The other configurations use `WatchHistory = 0`, and the inductive
+     check covers only that value.
+   - `WatchRelist` drops all older objects. It does not keep the objects
+     that the `DeltaFIFO` already holds.
+   - The informer store and the handler change in one step: no
+     controller reads a store that is newer than the last handled event.
 
 The informer copy removed four earlier limits: the handler handled each
 write before the next write; the reconcilers read the current state; the

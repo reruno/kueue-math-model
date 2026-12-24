@@ -166,12 +166,18 @@
 (*      timeout sets DeactivationTarget and never evicts. The model does   *)
 (*      not track PodsReady (a timeout can happen at any time for an       *)
 (*      admitted Workload), requeueState, the backoff, or Requeued.        *)
-(*   9. The informer delivers all stacked writes of a Workload as one      *)
-(*      update, from seen to the current object (as after a relist). In    *)
-(*      a watch without errors, it delivers one update for each write, so  *)
-(*      the handler also runs for the objects between them. The informer   *)
-(*      store and the handler change in one step: no controller reads a    *)
-(*      store that is newer than the last handled event.                   *)
+(*   9. The informer: with WatchHistory > 0, it delivers each write as its *)
+(*      own update (hist, HandleEvent), as a watch without errors does. It *)
+(*      keeps at most WatchHistory older objects of each Workload. If a    *)
+(*      write finds hist full, the informer delivers the writes before and *)
+(*      after it as one update, as after a relist. WatchRelist drops all   *)
+(*      older objects: the next update goes from seen to the current       *)
+(*      object. It does not keep the objects that the DeltaFIFO already    *)
+(*      holds. Only MCControllers.watch.cfg, watch-checks.cfg and          *)
+(*      witness-event-from-history.cfg use WatchHistory = 1; the other     *)
+(*      configurations use 0, and the inductive check covers only 0. The   *)
+(*      informer store and the handler change in one step: no controller   *)
+(*      reads a store that is newer than the last handled event.           *)
 (*                                                                         *)
 (* Deadlock check: in Spec and FairSpec, every state has a successor. For  *)
 (* each w that is not gone, HandleEvent(w) is enabled if stale[w], and     *)
@@ -238,7 +244,7 @@
 \* @not-modeled: pkg/util/testing: test helpers.
 \* @not-modeled: pkg/util/testingjobs: test helpers.
 
-EXTENDS Naturals, FiniteSets, KueueUtils
+EXTENDS Naturals, FiniteSets, Sequences, KueueUtils
 
 CONSTANTS
     Workloads,        \* The Workloads. Each one belongs to its own Job.
@@ -262,6 +268,10 @@ CONSTANTS
     WaitForPodsReady, \* TRUE if WaitForPodsReady is on with
                       \* requeuingStrategy.backoffLimitCount = 0: a PodsReady
                       \* timeout sets DeactivationTarget.
+    WatchHistory,     \* The largest number of older objects of one Workload
+                      \* that the informer keeps to deliver one by one
+                      \* (hist). 0: the informer delivers all stacked writes
+                      \* as one update, as after a relist.
     ElasticSlices     \* The Workload slots of the one elastic Job, in
                       \* creation order (see Lifecycle). <<>>: no elastic Job.
 
@@ -278,6 +288,7 @@ ASSUME
     /\ WorkloadDeletion \in BOOLEAN
     /\ CQDeletion \in BOOLEAN
     /\ WaitForPodsReady \in BOOLEAN
+    /\ WatchHistory \in Nat
     /\ \A i \in DOMAIN ElasticSlices : ElasticSlices[i] \in Workloads
 
 QueueStates == {"none", "heap", "inadm", "nom", "out"}
@@ -409,6 +420,14 @@ VARIABLES
                    \* seen[w] is old. seen[w] can still have the same
                    \* fields as Obj(w), for example after a deactivation
                    \* and a reactivation.
+    \* @writes: none: the watch of the informer keeps the objects that it
+    \*       did not deliver yet.
+    hist,          \* hist[w]: the older objects of w that the informer did
+                   \* not deliver yet, oldest first: the objects between
+                   \* seen[w] and Obj(w). The informer delivers them one by
+                   \* one before Obj(w) (HandleEvent). It keeps at most
+                   \* WatchHistory of them: a write that finds hist[w] full
+                   \* does not keep the object before it (see MarkWrite).
     \* The ClusterQueue.
     \* @writes: api kueue.x-k8s.io/ClusterQueue
     cqObj,         \* cqObj: the ClusterQueue object in the API server.
@@ -430,11 +449,11 @@ jobVars   == <<suspended, running, jobDone, statusActive, terminating,
               parallelism>>
 schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
-vars      == <<wlVars, jobVars, schedVars, seen, stale, cqVars>>
+vars      == <<wlVars, jobVars, schedVars, seen, stale, hist, cqVars>>
 
-\* The variables that Lifecycle does not have, except stale. A step that
-\* reuses a step of Lifecycle keeps them unchanged, and MarkWrite changes
-\* stale.
+\* The variables that Lifecycle does not have, except stale and hist. A
+\* step that reuses a step of Lifecycle keeps them unchanged, and
+\* MarkWrite changes stale and hist.
 codeVars  == <<gone, dt, statusActive, terminating, schedVars, seen, cqVars>>
 
 \* The contract. All its constants and variables have the same names here,
@@ -493,9 +512,20 @@ Synced(w) == ~stale[w]
 \* field of the model is the same as no write: the API server stores no
 \* new object if the write changes nothing, and else the event changes
 \* nothing in the cache or the queue. Put MarkWrite after the writes of
-\* the step. Writes can stack before the informer delivers them.
+\* the step. Writes can stack before the informer delivers them. If the
+\* informer did not deliver the object before the write, it keeps that
+\* object in hist[w], if hist[w] is not full. Else the informer delivers
+\* the writes before and after it as one update, as after a relist.
 MarkWrite(w) ==
     /\ stale' = [stale EXCEPT ![w] = @ \/ Obj(w)' # Obj(w)]
+    /\ hist'  = [hist  EXCEPT ![w] =
+                     IF stale[w] /\ Obj(w)' # Obj(w) /\ Len(@) < WatchHistory
+                     THEN Append(@, Obj(w)) ELSE @]
+
+\* The object of w that the informer delivers next: the oldest object of
+\* hist[w], or the current object. With WatchHistory = 0, it is always
+\* the current object.
+Delivered(w) == IF hist[w] = <<>> THEN Obj(w) ELSE Head(hist[w])
 
 \* The status of w in a copy c, as workload.Status computes it. The lemmas
 \* also use CopyPending and CopyCharged on a record like Local(w).
@@ -588,7 +618,7 @@ FitsSnapshot(w) == CacheUsage - ReplacedCredit(w) + seen[w].count <= Quota
 \* can commit after a reactivation, and then the cache does not charge the
 \* reservation. Override: DropFromCacheKeepAssumed, with
 \* RequeueOnPatchFailAlways.
-DropFromCache(w) == finished[w] \/ ~active[w]
+DropFromCache(w) == Delivered(w).finished \/ ~Delivered(w).active
 
 \* What the event handler does with the cache entry when w goes back to
 \* pending: it deletes the entry.
@@ -609,8 +639,8 @@ CacheOnPending(w) == "none"
 \*       addOrUpdateWorkloadWithoutLock returns ErrCqNotFound for a
 \*       ClusterQueue that the cache removed.
 CacheAfterEvent(w) ==
-    IF gone[w] \/ cqMem = "none" \/ DropFromCache(w) THEN "none"
-    ELSE IF reserved[w] THEN "synced"
+    IF Delivered(w).gone \/ cqMem = "none" \/ DropFromCache(w) THEN "none"
+    ELSE IF Delivered(w).reserved THEN "synced"
     ELSE IF CopyCharged(seen[w]) THEN CacheOnPending(w)
     ELSE cache[w]
 
@@ -622,7 +652,7 @@ CacheAfterEvent(w) ==
 \* @code: pkg/controller/core.shouldRequeueInadmissibleWorkloads
 \* @code: pkg/workloadslicing.ScaledDown
 ScaledDownWhileReserved(w) ==
-    CopyCharged(seen[w]) /\ reserved[w] /\ count[w] < seen[w].count
+    CopyCharged(seen[w]) /\ Delivered(w).reserved /\ Delivered(w).count < seen[w].count
 
 \* The event of w makes the queue move the inadmissible Workloads back to
 \* the heap: w is deleted, finished or inactive, w goes back to pending,
@@ -639,9 +669,10 @@ ScaledDownWhileReserved(w) ==
 \* The create event (seen[w] is not created) does not move them.
 \* @code: pkg/controller/core.WorkloadReconciler.handleCreate
 RequeuesInadmissible(w) ==
+    LET n == Delivered(w) IN
     /\ seen[w].created
-    /\ \/ gone[w] \/ finished[w] \/ ~active[w]
-       \/ CopyCharged(seen[w]) /\ Pending(w)
+    /\ \/ n.gone \/ n.finished \/ ~n.active
+       \/ CopyCharged(seen[w]) /\ CopyPending(n)
        \/ ScaledDownWhileReserved(w)
 
 \* The scheduling hash of w in the copy c (SchedulingEquivalenceHashing,
@@ -673,14 +704,15 @@ Hashes == (0..MaxCount) \X (Workloads \cup {NoSlice})
 \* Note: PushOrUpdate examines HasInflight, admissibilityStatusChanged,
 \*       UpdateInadmissible and hashToBulkMoveReason.
 QueueAfterEvent(w) ==
+    LET n == Delivered(w) IN
     IF queue[w] = "nom" THEN "nom"
-    ELSE IF gone[w] \/ finished[w] \/ ~active[w] \/ cqMem = "none" THEN "none"
+    ELSE IF n.gone \/ n.finished \/ ~n.active \/ cqMem = "none" THEN "none"
     ELSE IF seen[w].finished THEN queue[w]
-    ELSE IF ~Admissible(w) THEN "none"
+    ELSE IF ~(CopyAdmissible(n) /\ n.created) THEN "none"
     ELSE IF queue[w] = "out" THEN "out"
     ELSE IF queue[w] = "inadm" /\ CopyPending(seen[w])
-            /\ seen[w].evicted = evicted[w] THEN "inadm"
-    ELSE IF queue[w] # "heap" /\ Hash(Obj(w), w) \in bulkMoved THEN "inadm"
+            /\ seen[w].evicted = n.evicted THEN "inadm"
+    ELSE IF queue[w] # "heap" /\ Hash(n, w) \in bulkMoved THEN "inadm"
     ELSE "heap"
 
 \* An SSA of the scheduler from its copy of w applies to the current
@@ -988,7 +1020,8 @@ PreemptionObserved(w) == ~preemptExpected[w]
 \*       ClusterQueue that does not exist, else it calls ObservedUID after
 \*       PushOrUpdate.
 EventObservesPreemption(w) ==
-    gone[w] \/ (~seen[w].finished /\ Admissible(w) /\ cqMem # "none")
+    LET n == Delivered(w) IN
+    n.gone \/ (~seen[w].finished /\ CopyAdmissible(n) /\ n.created /\ cqMem # "none")
 
 \* The copy of w that the job reconciler reads: the informer cache. Its
 \* reads go through the cached client, and it acts on them when it writes
@@ -1035,6 +1068,7 @@ Init ==
     /\ preemptExpected = [w \in Workloads |-> FALSE]
     /\ seen         = [w \in Workloads |-> Obj(w)]
     /\ stale        = [w \in Workloads |-> FALSE]
+    /\ hist         = [w \in Workloads |-> <<>>]
     /\ cqObj        = "live"
     /\ cqMem        = "active"
 
@@ -1058,7 +1092,7 @@ Pop(w) ==
     /\ inflight'  = [inflight  EXCEPT ![w] = FALSE]
     /\ copyDT'    = [copyDT    EXCEPT ![w] = seen[w].dt]
     /\ copyCount' = [copyCount EXCEPT ![w] = seen[w].count]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, preemptExpected, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, preemptExpected, seen, stale, hist, cqVars>>
 
 \* The scheduler assumes the popped w in the cache, if the cache accepts it
 \* (CQAcceptsAssume). It starts the admission patch in a goroutine. The
@@ -1074,7 +1108,7 @@ Assume(w) ==
     /\ cache'    = [cache    EXCEPT ![w] = "assumed"]
     /\ inflight' = [inflight EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, older, copyDT, copyCount, preemptExpected, seen,
-                   stale, cqVars>>
+                   stale, hist, cqVars>>
 
 \* The cache does not accept the popped w, because the ClusterQueue is
 \* gone from the cache (or, with the override, terminating). The admission
@@ -1091,7 +1125,7 @@ AssumeFails(w) ==
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterFail(w)]
     /\ copyDT' = [copyDT EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyCount, preemptExpected,
-                   seen, stale, cqVars>>
+                   seen, stale, hist, cqVars>>
 
 \* The scheduler pops w, but the cache already charges w. The scheduler
 \* ends the checkout and does not requeue w.
@@ -1100,7 +1134,7 @@ DropAccounted(w) ==
     /\ HeadOfActiveCQ(w) /\ cache[w] # "none"
     /\ queue' = [queue EXCEPT ![w] = "none"]
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyDT, copyCount,
-                   preemptExpected, seen, stale, cqVars>>
+                   preemptExpected, seen, stale, hist, cqVars>>
 
 \* The NoFit write applies if the Workload exists. It has no
 \* resourceVersion, so it also applies to a Workload that changed after
@@ -1237,7 +1271,7 @@ PatchFails(w) ==
     /\ PatchErrors \/ ~PatchApplies(w) \/ gone[w]
     /\ EndPatch(w)
     /\ AfterPatchError(w)
-    /\ UNCHANGED <<wlVars, jobVars, preemptExpected, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, preemptExpected, seen, stale, hist, cqVars>>
 
 \* The API server commits the admission patch, but the scheduler gets an
 \* error (for example, a timeout). The scheduler handles it as a failure:
@@ -1301,7 +1335,7 @@ OlderPatchFails(w, d) ==
     /\ EndOlderPatch(w, d)
     /\ OlderAfterError(w)
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyDT, copyCount,
-                   preemptExpected, seen, stale, cqVars>>
+                   preemptExpected, seen, stale, hist, cqVars>>
 
 \* An older patch of w commits, but the scheduler gets an error (open
 \* finding 3). The scheduler gives w back to the queue.
@@ -1380,18 +1414,19 @@ ObservePreemption(w) ==
     /\ cache[w] # "none" /\ ~Covered(w) /\ CacheCopy(w).evicted
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<wlVars, jobVars, queue, bulkMoved, cache, inflight, older, copyDT, copyCount,
-                   seen, stale, cqVars>>
+                   seen, stale, hist, cqVars>>
 
 -----------------------------------------------------------------------------
 (* The Workload event handler                                              *)
 
-\* The informer delivers the current object of w, and the event handler
-\* handles the update event from seen[w] (the old object) to Obj(w) (the
-\* new object). It updates the cache and the queue. If w is deleted,
+\* The informer delivers the next object of w (Delivered: the oldest
+\* object of hist[w], else the current object), and the event handler
+\* handles the update event from seen[w] (the old object) to it (the new
+\* object). It updates the cache and the queue. If w is deleted,
 \* finished, inactive, or back to pending, the queue also moves the
 \* inadmissible Workloads back to the heap. If several writes to w come
-\* before this step, the handler gets one event for all of them (see
-\* docs/informer-copy.md). The handler can also mark an eviction of w by
+\* before this step and hist[w] is full, the handler gets one event for
+\* the writes that the informer did not keep (see docs/informer-copy.md). The handler can also mark an eviction of w by
 \* the preemptor as observed (EventObservesPreemption).
 \* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
 \* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
@@ -1413,14 +1448,27 @@ ObservePreemption(w) ==
 \* handleCreate adds an admissible Workload to the queue.
 HandleEvent(w) ==
     /\ ~Synced(w)
-    /\ seen'  = [seen  EXCEPT ![w] = Obj(w)]
-    /\ stale' = [stale EXCEPT ![w] = FALSE]
+    /\ seen'  = [seen  EXCEPT ![w] = Delivered(w)]
+    /\ hist'  = [hist  EXCEPT ![w] = IF @ = <<>> THEN @ ELSE Tail(@)]
+    /\ stale' = [stale EXCEPT ![w] = hist[w] # <<>>]
     /\ cache' = [cache EXCEPT ![w] = CacheAfterEvent(w)]
     /\ queue' = QueueMove(w, QueueAfterEvent(w), RequeuesInadmissible(w))
     /\ bulkMoved' = BulkAfter(RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
     /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, cqVars>>
+
+\* The watch of the informer fails, and the informer lists the Workloads
+\* again. It delivers only the current object of w: the older objects
+\* are lost. The next HandleEvent delivers the update from seen[w] to
+\* Obj(w).
+\* @env: kubernetes: the watch of the Workloads ends with an error (for
+\*       example, the resourceVersion is too old), and the reflector of
+\*       client-go lists the Workloads again.
+WatchRelist(w) ==
+    /\ hist[w] # <<>>
+    /\ hist' = [hist EXCEPT ![w] = <<>>]
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, cqVars>>
 
 -----------------------------------------------------------------------------
 (* The requeue triggers outside the Workloads                              *)
@@ -1465,7 +1513,7 @@ RetryInadmissible ==
     /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, preemptExpected,
-                   seen, stale, cqVars>>
+                   seen, stale, hist, cqVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors. They are the    *)
@@ -1618,7 +1666,7 @@ StartJob(w) ==
     /\ suspended[JobOf(w)] /\ ~jobDone[JobOf(w)] /\ ~finished[w]
     /\ c.admitted /\ ~c.evicted /\ ~c.deleting /\ ~c.finished
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = FALSE]
-    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale>>
+    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale, hist>>
 
 \* The Job cannot start because of a permanent error. The job reconciler
 \* sets Finished. The event handler then removes w from the cache and
@@ -1648,7 +1696,7 @@ StopJob(w) ==
     /\ ~c.finished
     /\ c.evicted \/ (~IsSlice(w) /\ ~c.admitted) \/ c.deleting
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = TRUE]
-    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale>>
+    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale, hist>>
 
 \* The job reconciler releases the quota of an evicted Workload when it
 \* sees the Job as stopped. For a deleted Workload, the job reconciler
@@ -1716,7 +1764,7 @@ DeleteCQ ==
     /\ CQDeletion
     /\ cqObj = "live"
     /\ cqObj' = "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, cqMem>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqMem>>
 
 \* The ClusterQueue reconciler marks the deleted ClusterQueue as
 \* terminating in the cache. In the same reconcile, it removes the
@@ -1730,7 +1778,7 @@ ReconcileDeletedCQ ==
     /\ cqMem = "active" \/ CQFinalizerFree
     /\ cqMem' = "terminating"
     /\ cqObj' = IF CQFinalizerFree THEN "gone" ELSE "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist>>
 
 \* The delete event of the ClusterQueue. The cache and the queue manager
 \* remove the ClusterQueue and its Workloads.
@@ -1744,7 +1792,7 @@ HandleCQDelete ==
     /\ queue' = [w \in Workloads |->
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
     /\ bulkMoved' = {}
-    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, preemptExpected, seen, stale,
+    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, preemptExpected, seen, stale, hist,
                    cqObj>>
 
 -----------------------------------------------------------------------------
@@ -1759,7 +1807,7 @@ PodStart(w) ==
     /\ running[w] < count[w]
     /\ running'      = [running      EXCEPT ![w] = @ + 1]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] + 1)]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, terminating, schedVars, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, terminating, schedVars, seen, stale, hist, cqVars>>
 
 \* The Job controller deletes a Pod of a suspended Job. The Pod is not
 \* active when its deletion starts. With TerminatingPods, the Pod
@@ -1772,7 +1820,7 @@ PodStop(w) ==
     /\ terminating'  = [terminating  EXCEPT ![w] =
                           IF TerminatingPods THEN @ + 1 ELSE @]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] - 1)]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, schedVars, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, jobDone, schedVars, seen, stale, hist, cqVars>>
 
 \* A terminating Pod is gone. In TLC runs with TerminatingPods, the count
 \* has no upper bound: a Job can run and stop again while old Pods
@@ -1782,7 +1830,7 @@ PodGone(w) ==
     /\ terminating[w] > 0
     /\ terminating' = [terminating EXCEPT ![w] = @ - 1]
     /\ UNCHANGED <<wlVars, suspended, parallelism, running, jobDone, statusActive,
-                   schedVars, seen, stale, cqVars>>
+                   schedVars, seen, stale, hist, cqVars>>
 
 \* The Job controller writes status.active from the Pods.
 \* @env: kubernetes: the Job controller writes status.active
@@ -1792,7 +1840,7 @@ SyncJobStatus(w) ==
     /\ statusActive[w] # running[w]
     /\ statusActive' = [statusActive EXCEPT ![w] = running[w]]
     /\ UNCHANGED <<wlVars, suspended, parallelism, running, jobDone, terminating,
-                   schedVars, seen, stale, cqVars>>
+                   schedVars, seen, stale, hist, cqVars>>
 
 \* The Pods of the Job complete. The Job controller writes the terminal
 \* condition and status.active = 0 in one status write. It adds the
@@ -1807,7 +1855,7 @@ JobComplete(w) ==
     /\ jobDone'      = [jobDone      EXCEPT ![w] = TRUE]
     /\ running'      = [running      EXCEPT ![w] = 0]
     /\ statusActive' = [statusActive EXCEPT ![w] = 0]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, terminating, schedVars, seen, stale, cqVars>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, terminating, schedVars, seen, stale, hist, cqVars>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -1836,7 +1884,7 @@ DisruptionStep(w) ==
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
     \/ StopJob(w) \/ PodStop(w) \/ PodGone(w) \/ ReleaseAfterEviction(w)
     \/ AssumeFails(w) \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
-    \/ TriggerDeactivation(w) \/ DeactivateByTarget(w)
+    \/ TriggerDeactivation(w) \/ DeactivateByTarget(w) \/ WatchRelist(w)
 
 \* The deletion of the ClusterQueue and its cleanup steps.
 CQStep == DeleteCQ \/ ReconcileDeletedCQ \/ HandleCQDelete
@@ -1958,6 +2006,8 @@ TypeOK ==
     /\ preemptExpected \in [Workloads -> BOOLEAN]
     /\ seen         \in [Workloads -> CopyType]
     /\ stale        \in [Workloads -> BOOLEAN]
+    /\ hist         \in [Workloads -> Seq(CopyType)]
+    /\ \A w \in Workloads : Len(hist[w]) <= WatchHistory
     /\ cqObj        \in CQObjStates
     /\ cqMem        \in CQMemStates
 
@@ -2189,6 +2239,8 @@ IndInvGlobal ==
     \* usage to the cache.
     /\ \A v \in Workloads : queue[v] = "nom" => FitsSnapshot(v)
     /\ BulkLemma
+    \* The informer keeps older objects only while the copy is stale.
+    /\ \A v \in Workloads : hist[v] # <<>> => stale[v]
 
 \* An inductive invariant: it holds in Init, and every step from a state
 \* that satisfies it reaches a state that satisfies it. It holds for the

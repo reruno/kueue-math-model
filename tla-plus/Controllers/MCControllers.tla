@@ -30,14 +30,16 @@ NoElasticSlices == <<>>
 \* Open finding 1 off: the cache keeps an inactive Workload with a
 \* reservation until the job reconciler releases its quota. This differs
 \* from DropFromCache only for a reserved, inactive, not finished Workload.
-DropFromCacheKeepReserved(w) == finished[w] \/ (~active[w] /\ ~reserved[w])
+DropFromCacheKeepReserved(w) ==
+    LET n == Delivered(w) IN n.finished \/ (~n.active /\ ~n.reserved)
 
 \* Open finding 6 off: the cache keeps the assumed entry of a pending
 \* Workload that becomes inactive, until the patch result. This differs
 \* from DropFromCache only for a pending, inactive Workload with an
 \* assumed entry.
 DropFromCacheKeepAssumed(w) ==
-    finished[w] \/ (~active[w] /\ (reserved[w] \/ cache[w] # "assumed"))
+    LET n == Delivered(w) IN
+    n.finished \/ (~n.active /\ (n.reserved \/ cache[w] # "assumed"))
 
 \* Open finding 6 off, second part: the cache keeps the assumed entry until
 \* the patch result, so the scheduler must move the inadmissible Workloads
@@ -189,6 +191,13 @@ NoInadmissibleWait == ~\E w \in Workloads : queue[w] = "inadm"
 \* while its admission patch is in flight (the queue holds it again after
 \* a deactivation and a reactivation).
 NoBulkMoveDuringPatch == ~\E w \in Workloads : queue[w] = "inadm" /\ inflight[w]
+
+\* The informer delivers an older object of a Workload (hist), not the
+\* current object: the event handler handles a write that a later write
+\* already replaced. It is an action property, because the state after
+\* the step does not show which object the informer delivered.
+NoEventFromHistory ==
+    [][\A w \in Workloads : seen'[w] = seen[w] \/ seen'[w] = Obj(w)']_vars
 
 \* A user changes the ClusterQueue, the ResourceFlavor, a Namespace or a
 \* LimitRange, and the queue moves a Workload from the inadmissible list
@@ -391,6 +400,7 @@ AssignLocal(f) ==
     /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
     /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]
+    /\ hist         = [w \in Workloads |-> <<>>]
     \* Every set that satisfies BulkLemma.
     /\ bulkMoved    \in SUBSET {Hash(f[v].seen, v) :
                                  v \in {x \in Workloads :
