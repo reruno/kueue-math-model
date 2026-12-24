@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -64,6 +65,7 @@ func IndexSource(tree string) (map[string]*Func, error) {
 			return err
 		}
 		pkgPath := module + "/" + filepath.ToSlash(filepath.Dir(rel))
+		imports := importNames(f)
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
 			if !ok || fd.Name.Name == "init" || fd.Name.Name == "_" {
@@ -78,7 +80,7 @@ func IndexSource(tree string) (map[string]*Func, error) {
 				File: filepath.ToSlash(rel),
 				Line: fset.Position(fd.Pos()).Line,
 				End:  fset.Position(fd.End()).Line,
-				Hash: hashFunc(fset, fd),
+				Hash: hashFunc(fset, fd, imports),
 				pkg:  f.Name.Name,
 				recv: recv,
 				name: fd.Name.Name,
@@ -118,19 +120,28 @@ func recvName(fd *ast.FuncDecl) (name, star string) {
 // of a comment or of the empty lines does not change the hash. The closures are in the body, so
 // they are in the hash. The statements that only log, record a metric or
 // send an event are not in the hash (see quiet): they change no fact of the
-// model, and Kueue changes them often.
-func hashFunc(fset *token.FileSet, fd *ast.FuncDecl) string {
+// model, and Kueue changes them often. imports maps the name of each
+// import of the file to its path (see importNames). The hash uses the path
+// in place of the name, so a rename of an import alias does not change the
+// hash.
+func hashFunc(fset *token.FileSet, fd *ast.FuncDecl, imports map[string]string) string {
 	c := *fd
 	c.Doc = nil
-	if c.Body != nil {
-		c.Body = astutil.Apply(c.Body, func(cur *astutil.Cursor) bool {
-			if s, ok := cur.Node().(ast.Stmt); ok && cur.Index() >= 0 && quiet(s) {
+	astutil.Apply(&c, func(cur *astutil.Cursor) bool {
+		switch n := cur.Node().(type) {
+		case ast.Stmt:
+			if cur.Index() >= 0 && quiet(n) {
 				cur.Delete()
 				return false
 			}
-			return true
-		}, nil).(*ast.BlockStmt)
-	}
+		case *ast.SelectorExpr:
+			if id, ok := n.X.(*ast.Ident); ok && imports[id.Name] != "" {
+				cur.Replace(&ast.SelectorExpr{X: ast.NewIdent(imports[id.Name]), Sel: n.Sel})
+				return false
+			}
+		}
+		return true
+	}, nil)
 	var buf bytes.Buffer
 	cfg := printer.Config{Mode: printer.UseSpaces | printer.TabIndent, Tabwidth: 8}
 	if err := cfg.Fprint(&buf, fset, &c); err != nil {
@@ -145,6 +156,35 @@ func hashFunc(fset *token.FileSet, fd *ast.FuncDecl) string {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+// importNames maps the name of each import of a file to the package path.
+// The name is the alias, or else the last element of the path without a
+// ".vN" suffix and without "-" (for example "meta" for
+// "k8s.io/apimachinery/pkg/api/meta"). The source has no types here, so the
+// name of a package whose package clause differs from its path is not
+// found, and its selectors keep the name. Dot and blank imports have no
+// name.
+func importNames(f *ast.File) map[string]string {
+	names := map[string]string{}
+	for _, spec := range f.Imports {
+		p, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		name := path.Base(p)
+		if i := strings.Index(name, ".v"); i > 0 {
+			name = name[:i]
+		}
+		name = strings.ReplaceAll(name, "-", "")
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		if name != "." && name != "_" {
+			names[name] = p
+		}
+	}
+	return names
 }
 
 // quiet tells if a statement only logs, records a metric or sends an

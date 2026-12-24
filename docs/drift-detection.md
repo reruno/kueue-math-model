@@ -329,7 +329,9 @@ The prototype differs from the design in these points:
    logger, the assignment of a logger, a call into the `metrics` package,
    and `Eventf` of a recorder. These statements change no fact of the
    model. The check uses names only, because the tool hashes the source
-   without types.
+   without types. The hash also uses the package path in place of the
+   import name (`importNames`), so a rename of an import alias does not
+   change the hash.
 6. An ERROR item does not stop the tool, and it does not change the exit
    code.
 7. The report starts with the list of the commits behind the HIGH and
@@ -478,9 +480,27 @@ Tuning:
 4. A `@not-modeled` function counts as a writer if it writes through a
    helper. Before, two functions were always reported as stale.
 
-More tuning is possible. For example, a change of an import alias
-(#20590) changes the hash of each function that uses the alias. The
-tool can hash the package path in place of the alias.
+5. The hash uses the package path in place of the import name: the
+   alias, or the last element of the path for an import without an
+   alias. Before, a change of an import alias (#20590, for example
+   `"k8s.io/apimachinery/pkg/api/meta"` to `apimeta`) changed the hash of
+   each function that used the alias. The tool has no types, so it does
+   not find the name of a package whose package clause differs from the
+   last element of its path. Such a selector keeps its name, as before.
+
+The effect of step 5 (2026-12-24). The runs used the model at the pin
+`e79c27d2`, so the numbers differ from the table above, which used the
+model at `1c6106b6`. Each window ran with the tool before and after the
+change:
+
+| Window (start) | Flagged commits | HIGH functions | MEDIUM functions | LOW functions |
+|---|---|---|---|---|
+| 2026-12-01 | 8 to 7 | 17 to 17 | 27 to 26 | 73 to 68 |
+| The 8 other windows | no change | no change | no change | no change |
+
+In the window of 2026-12-01, #20590 left the "Commits" table, and
+`ClusterQueueReconciler.updateCqStatusIfChanged` left the MEDIUM items.
+The tool flagged no other commit, so the recall did not change.
 
 ## Milestones
 
