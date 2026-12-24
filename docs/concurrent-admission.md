@@ -122,6 +122,28 @@ Facts of the code that the model keeps:
 | `Progress` | liveness | Without disruptions, all Parents and Variants finish. |
 | `ContractSpec` and the contract invariants | refinement | The contract of `Lifecycle` for the Parents. |
 
+## Configurations
+
+All configurations use the flavors `f1` and `f2` with quota 1 each, and
+count 1. The README has the state counts.
+
+| Configuration | Bounds and properties |
+|---|---|
+| `MCConcurrentAdmission.cfg` | 1 Parent, no AdmissionChecks: the safety properties, `ContractSpec` and the step properties. |
+| `.checks.cfg`, `.retain.cfg` | The same, with AdmissionChecks, and with `RetainFirstAdmission`. |
+| `.two-short.cfg` | 2 Parents, the runs of at most 16 states (`ShortRun`), with symmetry. |
+| `.two.cfg` (long) | 2 Parents, all runs. |
+| `.liveness.cfg` | 1 Parent with AdmissionChecks, `FairSpec`: the liveness properties. |
+| `.progress.cfg` | 2 Parents with AdmissionChecks, `ProgressSpec`: `Progress` and no deadlock. |
+| `.inductive.cfg` | `IndInv` is inductive (1 Parent, with AdmissionChecks). |
+| 9 `broken-`, 6 `witness-` and 5 `finding-` configurations | One for each property, scenario and open finding. |
+
+`FairSpec` gives strong fairness to `ClearVariant` and
+`DeactivateVariant`: an eviction of one Variant disables these steps for
+the other Variants for a time, and evictions can repeat. The variant
+controller reconciles after each change, so a step that is enabled again
+and again eventually runs.
+
 ## Open findings
 
 The header of `ConcurrentAdmission.tla` lists the open findings CA1 to
@@ -146,6 +168,12 @@ ones:
    lag.
 6. The AdmissionCheck states are not modeled. A `Rejected` check is not
    modeled.
+7. No queue order and no requeue backoff. Without an order, the scheduler
+   can reserve the less preferred Variant again after each migration, in
+   a loop. In Kueue, the evicted Variant goes back to the queue with the
+   time of its eviction (the default `requeuingStrategy`), behind the more
+   preferred Variant. So `ProgressSpec` gives `ReserveVariant` strong
+   fairness.
 
 ## Operators that `Scheduler` can share
 
