@@ -47,9 +47,53 @@ is_live() {
 		grep -qE "^ *($LIVENESS) *$"
 }
 
+# The last measured time of a run in seconds, or nothing. The source is
+# the newest result line in the cache (in the modes check and full, a line
+# of a run of the same kind: not "(safety only)" and not "(simulation)"),
+# else the "Finished in" line of the last TLC log of the configuration
+# (also only of a run of the same kind). The cache has no line after a run
+# with CACHE=0, so the log is the source then.
+last_secs() {
+	local mode=$1 cfg=$2 name line t
+	name=$(basename "$cfg" .cfg)
+	line=$(cd "$STATES/cache" 2>/dev/null && ls -t 2>/dev/null |
+		grep -E "^${name//./\\.}\.[0-9a-f]{64}$" | while read -r f; do
+			l=$(cat "$f")
+			if [ "$mode" = quick ] || ! echo "$l" | grep -q '(safety only)\|(simulation)'; then
+				echo "$l"; break
+			fi
+		done)
+	t=$(echo "$line" | sed -n 's/^[A-Z]* *\([0-9]*\)m\([0-9]*\)s .*/\1 \2/p')
+	if [ -n "$t" ]; then echo "$t" | awk '{ print $1 * 60 + $2 }'; return; fi
+	# In the modes check and full, a log of quick mode does not count: a
+	# simulation, or a liveness run without the liveness check.
+	local log="$STATES/logs/$name.log"
+	if [ "$mode" != quick ]; then
+		grep -q 'Running Random Simulation' "$log" 2>/dev/null && return
+		if is_live "$cfg" && ! grep -q 'Implied-temporal checking' "$log" 2>/dev/null; then
+			return
+		fi
+	fi
+	# TLC writes "Finished in 01h 02min 03s", "05min 32s" or "23s".
+	t=$(sed -n 's/^Finished in \(.*\) at (.*/\1/p' "$log" 2>/dev/null | tail -1)
+	[ -n "$t" ] && echo "$t" | awk '{
+		s = 0
+		for (i = 1; i <= NF; i++) {
+			v = $i + 0
+			if ($i ~ /h$/) s += v * 3600; else if ($i ~ /min$/) s += v * 60; else s += v
+		}
+		print s }'
+}
+
 # The order of the runs: the longest first, so that the pool ends early.
+# The weight is the last measured time in seconds (last_secs). Without a
+# measurement, it is an estimate: 1000 + the minutes of the "\* long:"
+# line, else 500 for a liveness run, 100 for an inductive run and 1 for
+# the others. So without any measurement, the order is as before.
 weight() {
-	local cfg=$1 m
+	local mode=$1 cfg=$2 m s
+	s=$(last_secs "$mode" "$cfg")
+	if [ -n "$s" ]; then echo "$s"; return; fi
 	m=$(sed -n 's/^\\\* long: about \([0-9]*\) minutes.*/\1/p' "$cfg")
 	if [ -n "$m" ]; then echo $((1000 + m)); return; fi
 	if ! is_expect "$cfg" && is_live "$cfg"; then echo 500; return; fi
@@ -253,7 +297,7 @@ pool() {
 	budget=$(to_mb "$TLC_MEM")
 	echo "== TLC: $# configurations, mode $mode, up to $JOBS at a time in $TLC_MEM"
 	while read -r cfg; do pending+=("$cfg"); done < <(
-		for cfg in "$@"; do echo "$(weight "$cfg") $cfg"; done | sort -rn | cut -d' ' -f2)
+		for cfg in "$@"; do echo "$(weight "$mode" "$cfg") $cfg"; done | sort -rn | cut -d' ' -f2)
 
 	# Start the first pending run that fits; else wait for a run to end.
 	while [ ${#pending[@]} -gt 0 ] || [ ${#cost[@]} -gt 0 ]; do

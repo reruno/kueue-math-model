@@ -413,7 +413,10 @@ uses about 2 to 3 hours of the runner quota.
   pool starts the next run that fits. Small runs fill the memory again,
   so the liveness runs often start at the end. Before step 5, this put
   the two 20-minute runs at the end of `make check`. Now the liveness runs
-  take 1 to 2 minutes, so the effect is small.
+  take 1 to 2 minutes, so the effect is small. Since 2026-12-24, the pool
+  orders the runs by the last measured time (`last_secs` in
+  `hack/tlc.sh`), so the longest runs are first in the list. The rule
+  "start the next run that fits" did not change.
 
 - **A smaller heap for the liveness runs.** The liveness runs use all of
   their heap (about 3 GB of memory with `LIVE_HEAP=2800m`), but they do
@@ -431,10 +434,13 @@ uses about 2 to 3 hours of the runner quota.
 
 Do them in this order, and measure each one.
 
-1. **Order the pool by the last measured time.** `hack/tlc.sh` can read
-   the time of each run from `states/logs/<name>.log` and start the
-   longest runs first. This fixes the late start of the large runs (see
-   "Measured, not changed yet").
+1. **Order the pool by the last measured time.** Done on 2026-12-24.
+   `hack/tlc.sh` reads the time of each run from the newest line in
+   `states/cache/`, else from `states/logs/<name>.log`. A line or a log
+   of a quick run (a simulation, or a run without the liveness check)
+   counts only in the mode `quick`. Without a measurement, the order is
+   as before (the `\* long:` line, then liveness, inductive, the others).
+   Not measured yet: the time of a cold `make check` with the new order.
 2. **A smaller heap for the liveness runs.** After step 5, the liveness
    check uses less memory. Measure each liveness configuration with a
    smaller heap, and add a `\* heap:` line where it is sufficient.
