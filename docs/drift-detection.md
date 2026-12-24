@@ -5,10 +5,11 @@ algorithm. Since 2026-12-21, the tool reads all its input from the
 annotation fields of the model (`docs/annotations.md`): `@code`, `@env`,
 `@writes` and `@not-modeled` replace the `Code:` lines, `sinks.yaml` and
 `baseline.yaml`. The sections below keep the first design for its
-reasons; where they name those files, read the fields. Milestones 1 to 3
-and 5 are done: the annotation fields are the strict format, and
-`make check` runs `make lint` in strict mode. Milestones 4 (the
-validation) and 6 (the PR mode and CI) are not done. See "The
+reasons; where they name those files, read the fields. All six milestones
+are done: the annotation fields are the strict format, `make check` runs
+`make lint` in strict mode, the validation on past data is in
+"Validation before use", and `make drift PR=<n>` and the nightly job are
+in "Modes". The nightly job did not run on GitHub yet. See "The
 prototype". This is the detailed design of layer 1 in
 `docs/conformance.md`.
 
@@ -370,7 +371,7 @@ Gaps that the first run shows:
   `hack/tools/drift/baseline.yaml` lists them with a draft reason. One of
   them is `WorkloadReconciler.handleCreate`: the model starts with each
   Workload in the queue and has no action for the creation.
-- The validation against `errata/` (milestone 4) is not done.
+- The validation on past data is in "Validation before use".
 
 ## Memory and time
 
@@ -413,18 +414,73 @@ To keep the cost low:
 
 ## Validation before use
 
-Measure the tool on past data before people depend on it.
+The first plan compared the report with the errata reports in `errata/`.
+That does not work: the 35 errata reports are mistakes of the model at
+one pin, not changes of Kueue. Only one of them names a commit in the
+range below (#18397). So the validation (2026-12-24) uses the
+Kueue history and the history of the model as the reference.
 
-1. Build the watched sets once at the pinned ref.
-2. Take the upstream commits of the last 4 to 8 weeks.
-3. For each commit, count the actions at the high and the medium levels.
-4. Compare with the errata reports in `errata/`. Each errata report about
-   a change of Kueue must match a reported item.
+Method:
 
-The tool is ready for use when:
+1. Take the first-parent commits of Kueue main from 2026-10-27 to the
+   pin of 2026-12-21 (`1c6106b6`): 1245 commits in 8 windows of one
+   week. Also take the window of the pin bump to `e79c27d2` (43 commits).
+2. Run `make drift BASE=<start> HEAD=<end>` for each window, with the
+   model at the pin `1c6106b6`.
+3. Read the titles and the diffs of the 226 commits that change Go code
+   (not tests) in the modeled packages. Put each commit in one class:
+   - M: the model must change. There are 3:
+     kubernetes-sigs/kueue#18397, #19219 and #21023.
+   - A: a refactor that changes the `@code` fields or the paths, for
+     example #19384, #20175, #20251 and #20429. There are 10.
+   - R: a change in a modeled step that keeps the modeled behavior, for
+     example #20069, #20914 and #21325. There are 10.
+   - Noise: the rest. Most are TAS, DRA, MultiKueue, Fair Sharing,
+     preemption limits, partial preemption, metrics and logs.
+4. Compare the classes with the "Commits" table of each report.
 
-- the high and medium levels flag at most a few actions each week, and
-- no errata report shows a change that the tool did not flag.
+Results with the tuning below:
+
+| Window (start) | Commits | Flagged commits | HIGH functions | MEDIUM functions | M caught |
+|---|---|---|---|---|---|
+| 2026-10-27 | 137 | 9 | 13 | 8 | - |
+| 2026-11-03 | 108 | 6 | 12 | 28 | - |
+| 2026-11-10 | 161 | 9 | 13 | 6 | #18397 |
+| 2026-11-17 | 213 | 16 | 20 | 31 | - |
+| 2026-11-24 | 225 | 17 | 28 | 31 | #19219 |
+| 2026-12-01 | 169 | 8 | 17 | 27 | - |
+| 2026-12-08 | 146 | 7 | 6 | 3 | - |
+| 2026-12-15 | 86 | 7 | 9 | 4 | #21023 |
+| Pin bump, 2026-12-21 | 43 | 3 | 3 | 1 | - |
+
+- Recall: the reports flag all 3 commits of class M, and all 20 commits
+  of the classes A and R. The tool missed no relevant commit.
+- Noise: the reports flag 79 commits. 23 of them are relevant (M, A or
+  R), and 56 are noise. That is 6 to 17 flagged commits each week, with
+  a median of 8.5.
+- The target "at most a few actions each week" is not met. The unit of
+  the triage is the commit, not the action: a person reads 6 to 17
+  commit titles each week, and most of them are clearly out of scope.
+
+Tuning:
+
+1. The tool skips a `@code` function that is at neither ref, and counts
+   it in the header. Before, a function that moved to a new package gave
+   a HIGH item "entry missing" in each old window: the first window had
+   40 HIGH functions, not 13.
+2. The hash leaves out the statements that only log, record an event or
+   change a metric. This removed 5 HIGH and 2 MEDIUM functions in the
+   window of 2026-11-17, and 1 HIGH and 2 MEDIUM functions in the first
+   window.
+3. The "Commits" table keeps only the commits that change the hash of
+   the function. Before, `git log -L` also gave the commits that changed
+   only a log line or a comment.
+4. A `@not-modeled` function counts as a writer if it writes through a
+   helper. Before, two functions were always reported as stale.
+
+More tuning is possible. For example, a change of an import alias
+(#20590) changes the hash of each function that uses the alias. The
+tool can hash the package path in place of the alias.
 
 ## Milestones
 

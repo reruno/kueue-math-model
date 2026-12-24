@@ -345,6 +345,12 @@ and the tool does not look inside a sink.
 Done when: no errata report shows a Kueue change that the drift report did
 not flag, and the noise is a few items each week.
 
+Status (2026-12-24): both steps are done. The validation on 8 weeks found
+all 3 Kueue changes that needed a model change, and all 20 other relevant
+commits. The noise target is not met: the report flags 6 to 17 commits
+each week. The numbers are in "Validation before use" of
+`docs/drift-detection.md`.
+
 After phase 4, the next layer of conformance is the check of the behavior,
 not only of the links: trace validation and test generation (layers 3 and 4
 in `docs/conformance.md`). The links of this document tell those layers
