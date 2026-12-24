@@ -229,7 +229,7 @@ $(DRIFT): hack/tools/go.mod $(wildcard hack/tools/drift/*.go)
 # Layer 3 of docs/conformance.md: trace validation of Lifecycle. The
 # targets run Kueue envtest integration tests with the API server audit
 # log on, convert the log to traces (hack/tools/trace), and check each
-# trace with TLC (tla-plus/Lifecycle/TraceLifecycle.tla).
+# trace with TLC (tla-plus/Lifecycle/MCTraceLifecycle.tla).
 # - TRACE_TREE: a Kueue worktree at the pinned ref. "make trace-tree"
 #   makes it from KUEUE, applies hack/conformance/kueue-audit.patch (the
 #   audit log of envtest) and compiles the CRDs.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -20,7 +21,7 @@ type edge struct {
 }
 
 var (
-	nodeRe = regexp.MustCompile(`^(-?\d+) \[label="(.*)"(.*)\]$`)
+	nodeRe = regexp.MustCompile(`^(-?\d+) \[label="(.*)"(.*)\];?$`)
 	edgeRe = regexp.MustCompile(`^(-?\d+) -> (-?\d+) \[label="([^"]*)"`)
 	varRe  = regexp.MustCompile(`^/\\ (\w+) = (.*)$`)
 )
@@ -63,7 +64,47 @@ func readGraph(path string) (*graph, error) {
 	if len(g.states) == 0 {
 		return nil, fmt.Errorf("%s: no states", path)
 	}
-	return g, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return g.canonical(), nil
+}
+
+// canonical gives the nodes new names in the order of their values, and
+// sorts the edges. The node names of TLC are fingerprints, and they change
+// from run to run. So the generated tests are the same for the same graph.
+func (g *graph) canonical() *graph {
+	key := func(vars map[string]string) string {
+		var kv []string
+		for k, v := range vars {
+			kv = append(kv, k+"="+v)
+		}
+		sort.Strings(kv)
+		return strings.Join(kv, "\n")
+	}
+	ids := make([]string, 0, len(g.states))
+	for id := range g.states {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return key(g.states[ids[i]]) < key(g.states[ids[j]]) })
+	name := map[string]string{}
+	out := &graph{states: map[string]map[string]string{}}
+	for i, id := range ids {
+		name[id] = fmt.Sprintf("s%05d", i)
+		out.states[name[id]] = g.states[id]
+	}
+	for _, id := range g.init {
+		out.init = append(out.init, name[id])
+	}
+	sort.Strings(out.init)
+	for _, e := range g.edges {
+		out.edges = append(out.edges, edge{from: name[e.from], to: name[e.to], action: e.action})
+	}
+	sort.Slice(out.edges, func(i, j int) bool {
+		a, b := out.edges[i], out.edges[j]
+		return a.from+" "+a.to+" "+a.action < b.from+" "+b.to+" "+b.action
+	})
+	return out
 }
 
 // fnRe matches one pair "k :> v" of a TLC function value.

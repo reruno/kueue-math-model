@@ -25,7 +25,7 @@ func goTestFile(tests []genTest, quota int) string {
 			fmt.Fprintf(&b, "%q: %d, ", w, t.counts[w])
 		}
 		b.WriteString("},\n")
-		fmt.Fprintf(&b, "\t\tstart: %s,\n", goStep(t.start))
+		fmt.Fprintf(&b, "\t\tstart: confStep%s,\n", goStep(t.start))
 		b.WriteString("\t\tsteps: []confStep{\n")
 		for _, s := range t.steps {
 			fmt.Fprintf(&b, "\t\t\t%s,\n", goStep(s))
@@ -117,10 +117,13 @@ var _ = ginkgo.Describe("Conformance generated from Lifecycle", ginkgo.Label("jo
 		ns *corev1.Namespace
 		rf *kueue.ResourceFlavor
 		cq *kueue.ClusterQueue
+		// uids holds the UID of the first Workload of each Job.
+		uids map[string]types.UID
 	)
 
 	ginkgo.BeforeEach(func() {
 		ginkgo.DeferCleanup(func() { fwk.StopManager(ctx) })
+		uids = map[string]types.UID{}
 		fwk.StartManager(ctx, cfg, managerAndControllersSetup(false, true, nil))
 		ns = behavioral.CreateNamespaceFromPrefixWithLog(ctx, k8sClient, "conf-")
 		rf = utiltestingapi.MakeResourceFlavor("conf-flavor").Obj()
@@ -140,21 +143,31 @@ var _ = ginkgo.Describe("Conformance generated from Lifecycle", ginkgo.Label("jo
 
 	jobName := func(w string) string { return "job-" + w }
 
-	// observe gives the state of each Workload of the test.
-	observe := func(g gomega.Gomega, counts map[string]int) map[string]confState {
+	// observe gives the state of each Workload of the test, and the
+	// Workloads that are gone. After the API server removes a deleted
+	// Workload, the job reconciler creates a new Workload for the Job.
+	// Lifecycle does not model it (see its model limits), so observe
+	// follows only the first Workload of each Job.
+	observe := func(g gomega.Gomega, counts map[string]int) (map[string]confState, map[string]bool) {
 		var wls kueue.WorkloadList
 		g.Expect(k8sClient.List(ctx, &wls, client.InNamespace(ns.Name))).To(gomega.Succeed())
 		out := map[string]confState{}
+		gone := map[string]bool{}
 		for w, count := range counts {
 			var job batchv1.Job
 			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: jobName(w)}, &job)).To(gomega.Succeed())
 			// A Workload that Kueue did not create yet has the start state.
 			s := confState{Count: count, Active: true, Suspended: true, Parallelism: count}
+			found := false
 			for i := range wls.Items {
 				wl := &wls.Items[i]
 				if owner := metav1.GetControllerOf(wl); owner == nil || owner.Name != jobName(w) {
 					continue
 				}
+				if uid, ok := uids[w]; ok && wl.UID != uid {
+					continue
+				}
+				uids[w], found = wl.UID, true
 				s = confState{
 					Count:     int(wl.Spec.PodSets[0].Count),
 					Active:    wl.Spec.Active == nil || *wl.Spec.Active,
@@ -168,6 +181,9 @@ var _ = ginkgo.Describe("Conformance generated from Lifecycle", ginkgo.Label("jo
 					s.Admission = int(*wl.Status.Admission.PodSetAssignments[0].Count)
 				}
 			}
+			if _, ok := uids[w]; ok && !found {
+				gone[w] = true
+			}
 			s.Suspended = job.Spec.Suspend != nil && *job.Spec.Suspend && job.Annotations["kueue.x-k8s.io/stopping"] != "true"
 			s.Running = int(job.Status.Active)
 			for _, c := range job.Status.Conditions {
@@ -178,24 +194,58 @@ var _ = ginkgo.Describe("Conformance generated from Lifecycle", ginkgo.Label("jo
 			s.Parallelism = int(*job.Spec.Parallelism)
 			out[w] = s
 		}
-		return out
+		return out, gone
+	}
+
+	// stopPods acts as the Job controller: it deletes all Pods of a Job
+	// with spec.suspend=true (Lifecycle!PodStop). Kueue sees the Job as
+	// suspended only after this, because the API server rejects write 3
+	// of Job.Stop while status.active > 0.
+	stopPods := func(g gomega.Gomega, counts map[string]int) {
+		for w := range counts {
+			var job batchv1.Job
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: jobName(w)}, &job)).To(gomega.Succeed())
+			if job.Spec.Suspend != nil && *job.Spec.Suspend && job.Status.Active > 0 {
+				job.Status.Active = 0
+				g.Expect(k8sClient.Status().Update(ctx, &job)).To(gomega.Succeed())
+			}
+		}
 	}
 
 	// expect waits until Kueue reaches the state of the step. If Kueue
 	// reaches another state that the model allows, the test stops.
-	expect := func(counts map[string]int, s confStep) {
+	//
+	// A Workload that is gone matches a wanted state that is deleted and
+	// has no reservation (Lifecycle!ReleaseDeleted). Then the Job gets a
+	// new Workload that the model does not have, so expect returns true,
+	// and the test ends.
+	expect := func(counts map[string]int, s confStep) bool {
 		var got map[string]confState
+		var gone map[string]bool
 		gomega.Eventually(func(g gomega.Gomega) {
-			got = observe(g, counts)
-			ok := fmt.Sprint(got) == fmt.Sprint(s.want)
-			for _, a := range s.alt {
-				ok = ok || fmt.Sprint(got) == fmt.Sprint(a)
+			stopPods(g, counts)
+			got, gone = observe(g, counts)
+			ok := true
+			for w := range counts {
+				if gone[w] {
+					ok = ok && s.want[w].Deleting && !s.want[w].Reserved
+				} else {
+					ok = ok && got[w] == s.want[w]
+				}
 			}
-			g.Expect(ok).To(gomega.BeTrue(), "state %v, want %v", got, s.want)
+			for _, a := range s.alt {
+				ok = ok || len(gone) == 0 && fmt.Sprint(got) == fmt.Sprint(a)
+			}
+			g.Expect(ok).To(gomega.BeTrue(), "state %v, gone %v, want %v", got, gone, s.want)
 		}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+		if len(gone) > 0 {
+			ginkgo.By(fmt.Sprintf("the deleted Workloads %v are gone, and their Jobs get new Workloads", gone))
+			return true
+		}
 		if fmt.Sprint(got) != fmt.Sprint(s.want) {
 			ginkgo.Skip(fmt.Sprintf("Kueue reached another state that the model allows: %v", got))
 		}
+		return false
 	}
 
 	workloadOf := func(g gomega.Gomega, w string) *kueue.Workload {
@@ -220,7 +270,7 @@ var _ = ginkgo.Describe("Conformance generated from Lifecycle", ginkgo.Label("jo
 	}
 
 	// do makes one step of the user, of the evictor or of the Job
-	// controller.
+	// controller (PodStop is in stopPods).
 	do := func(action, w string) {
 		ginkgo.By(action + " " + w)
 		switch action {
@@ -247,8 +297,6 @@ var _ = ginkgo.Describe("Conformance generated from Lifecycle", ginkgo.Label("jo
 				}
 				job.Status.Active++
 			})
-		case "PodStop":
-			updateJobStatus(w, func(job *batchv1.Job) { job.Status.Active-- })
 		case "JobComplete":
 			updateJobStatus(w, func(job *batchv1.Job) {
 				now := metav1.Now()
@@ -277,7 +325,9 @@ var _ = ginkgo.Describe("Conformance generated from Lifecycle", ginkgo.Label("jo
 		expect(t.counts, t.start)
 		for _, s := range t.steps {
 			do(s.action, s.w)
-			expect(t.counts, s)
+			if expect(t.counts, s) {
+				return
+			}
 		}
 	}, confTests)
 })

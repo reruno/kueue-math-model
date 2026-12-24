@@ -37,7 +37,7 @@ func tlaString(s string) string {
 }
 
 // TraceModule gives the module TraceData: the constants and the states of
-// the trace t, for TraceLifecycle.
+// the trace t, for MCTraceLifecycle.
 func TraceModule(t Trace) string {
 	var b strings.Builder
 	h := t.Header

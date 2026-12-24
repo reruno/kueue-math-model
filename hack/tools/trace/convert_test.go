@@ -77,6 +77,51 @@ func TestConvert(t *testing.T) {
 	}
 }
 
+// stopJobJSON is jobJSON with the stopping annotation of Job.Stop.
+const stopJobJSON = `{"kind":"Job","metadata":{"name":"j","namespace":"ns","uid":"j1","resourceVersion":"%d","annotations":{"kueue.x-k8s.io/stopping":"true"}},"spec":{"parallelism":2,"suspend":true},"status":{"active":%d}}`
+
+const evictedStatus = `"conditions":[{"type":"QuotaReserved","status":"True"},{"type":"Admitted","status":"False"},{"type":"Evicted","status":"True"}],"admission":{"clusterQueue":"cq","podSetAssignments":[{"count":2}]}`
+
+// TestConvertJobStop: the Job controller deletes the Pods between write 1
+// and write 3 of Job.Stop. The trace shows the Pod stops after write 3.
+func TestConvertJobStop(t *testing.T) {
+	log := strings.Join([]string{
+		auditLine("create", "kueue.x-k8s.io", "clusterqueues", "", "", "cq", fmt.Sprintf(cqJSON, 1)),
+		auditLine("create", "kueue.x-k8s.io", "localqueues", "", "ns", "lq", fmt.Sprintf(lqJSON, 2)),
+		auditLine("create", "batch", "jobs", "", "ns", "j", fmt.Sprintf(jobJSON, 3, true, 0, "")),
+		auditLine("create", "kueue.x-k8s.io", "workloads", "", "ns", "wl", fmt.Sprintf(wlJSON, 4, reservedStatus)),
+		auditLine("update", "batch", "jobs", "", "ns", "j", fmt.Sprintf(jobJSON, 5, false, 0, "")),
+		auditLine("update", "batch", "jobs", "status", "ns", "j", fmt.Sprintf(jobJSON, 6, false, 2, "")),
+		auditLine("patch", "kueue.x-k8s.io", "workloads", "status", "ns", "wl", fmt.Sprintf(wlJSON, 7, evictedStatus)),
+		auditLine("update", "batch", "jobs", "", "ns", "j", fmt.Sprintf(stopJobJSON, 8, 2)),
+		auditLine("update", "batch", "jobs", "status", "ns", "j", fmt.Sprintf(stopJobJSON, 9, 0)),
+		auditLine("update", "batch", "jobs", "", "ns", "j", fmt.Sprintf(jobJSON, 10, true, 0, "")),
+	}, "\n")
+	events, err := parseAudit(strings.NewReader(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	traces := Convert("a1", events)
+	if len(traces) != 1 {
+		t.Fatalf("got %d traces, want 1", len(traces))
+	}
+	var got []string
+	for _, l := range traces[0].Lines[4:] {
+		s := l.State["w1"]
+		got = append(got, fmt.Sprintf("%s|susp=%t run=%d", l.Write, s.Suspended, s.Running))
+	}
+	want := []string{
+		"patch Workload/status ns/wl|susp=false run=2",
+		"update Job ns/j|susp=false run=2",
+		"update Job/status ns/j|susp=false run=2",
+		"update Job ns/j (stop)|susp=true run=2",
+		"update Job ns/j (Pods stopped during the stop)|susp=true run=0",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("lines:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 func TestParseQuantity(t *testing.T) {
 	for in, want := range map[string]float64{"5": 5, "500m": 0.5, "1Gi": 1 << 30, "2k": 2000} {
 		got, err := parseQuantity(in)

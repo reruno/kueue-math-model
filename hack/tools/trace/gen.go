@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"go/format"
 	"os"
 	"sort"
 	"strconv"
@@ -11,17 +12,23 @@ import (
 
 // The actions of Lifecycle, by the actor that does them in a test.
 var (
-	// Kueue does these steps by itself, as soon as they are enabled.
+	// Kueue does these steps by itself, as soon as they are enabled. The
+	// test also does PodStop as soon as it is enabled: it acts as the Job
+	// controller, which deletes the Pods of a suspended Job at once. Write 3
+	// of Job.Stop needs status.active = 0 (the API server makes the Pod
+	// template mutable only then, on Kubernetes 1.36 and later), so Kueue
+	// sees the Job as suspended only after these Pod stops.
 	kueueActions = map[string]bool{
 		"Reserve": true, "AdmitAfterChecks": true, "StartJob": true, "StopJob": true,
 		"ReleaseAfterEviction": true, "MarkFinished": true, "EvictInactive": true, "ReleaseDeleted": true,
+		"PodStop": true,
 	}
 	// The test does these steps: it acts as the user, the evictor, and the
 	// Job controller with the kubelet. The value is the variable that the
 	// step changes, to find its Workload.
 	envActions = map[string]string{
 		"Deactivate": "active", "Reactivate": "active", "Evict": "evicted",
-		"PodStart": "running", "PodStop": "running", "JobComplete": "jobDone",
+		"PodStart": "running", "JobComplete": "jobDone",
 		"DeleteWorkload": "deleting",
 	}
 	// A test cannot make these steps: FailToStart needs a permanent API
@@ -68,7 +75,11 @@ func cmdGen(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*out, []byte(goTestFile(tests, *quota)), 0o644); err != nil {
+	src, err := format.Source([]byte(goTestFile(tests, *quota)))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(*out, src, 0o644); err != nil {
 		return err
 	}
 	fmt.Println(stats)
@@ -112,6 +123,23 @@ func (g *graph) project(s string) map[string]wlState {
 	return out
 }
 
+// reservesDeleted tells if e reserves quota for a deleted Workload.
+// Lifecycle allows it, because an admission patch in flight can do it
+// (see Schedulable). The queue does not hold a deleted Workload, so Kueue
+// does not do this step at once, and the generator does not wait for it.
+func reservesDeleted(g *graph, e edge) bool {
+	if actionName(e.action) != "Reserve" {
+		return false
+	}
+	from, to := g.project(e.from), g.project(e.to)
+	for w, s := range from {
+		if s.Deleting && !s.Reserved && to[w].Reserved {
+			return true
+		}
+	}
+	return false
+}
+
 func actionName(label string) string {
 	if i := strings.IndexByte(label, '('); i >= 0 {
 		return label[:i]
@@ -129,7 +157,7 @@ func generate(g *graph, maxLen int) ([]genTest, string, error) {
 		a := actionName(e.action)
 		switch {
 		case kueueActions[a]:
-			if e.from != e.to {
+			if e.from != e.to && !reservesDeleted(g, e) {
 				kueueNext[e.from] = append(kueueNext[e.from], e.to)
 			}
 		case envActions[a] != "":

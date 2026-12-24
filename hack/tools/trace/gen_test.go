@@ -23,11 +23,12 @@ func dotState(id string, init bool, set map[string]string) string {
 		"deleting", "created", "replFor", "suspended", "running", "jobDone", "parallelism"} {
 		lines = append(lines, `/\\ `+k+` = (w1 :> `+strings.ReplaceAll(vals[k], `"`, `\"`)+`)`)
 	}
-	style := ""
+	// TLC ends the line of a state that is not initial with "];".
+	end := "];"
 	if init {
-		style = ",style = filled"
+		end = ",style = filled]"
 	}
-	return id + ` [label="` + strings.Join(lines, `\n`) + `"` + style + `]`
+	return id + ` [label="` + strings.Join(lines, `\n`) + `"` + end
 }
 
 func TestGenerate(t *testing.T) {
@@ -44,7 +45,7 @@ func TestGenerate(t *testing.T) {
 		dotState("4", false, running),
 		dotState("5", false, done),
 		dotState("6", false, finished),
-		`-1 -> 2 [label="Reserve",color="black",fontcolor="black"];`,
+		`-1 -> 2 [label="Reserve(w1)",color="black",fontcolor="black"];`,
 		`2 -> 3 [label="StartJob",color="black",fontcolor="black"];`,
 		`3 -> 4 [label="PodStart",color="black",fontcolor="black"];`,
 		`4 -> 5 [label="JobComplete",color="black",fontcolor="black"];`,
@@ -82,5 +83,38 @@ func TestGenerate(t *testing.T) {
 	src := goTestFile(tests, 1)
 	if !strings.Contains(src, `ginkgo.Entry("t001 map[w1:1]: PodStart(w1), JobComplete(w1)"`) {
 		t.Errorf("generated file:\n%s", src)
+	}
+}
+
+// TestGenerateDeletedReserve: Lifecycle allows Reserve for a deleted
+// Workload (an admission patch in flight). The generator does not wait
+// for it, so the state after ReleaseDeleted is stable.
+func TestGenerateDeletedReserve(t *testing.T) {
+	deleted := map[string]string{"deleting": "TRUE"}
+	again := map[string]string{"deleting": "TRUE", "reserved": "TRUE", "admission": "1"}
+	dot := strings.Join([]string{
+		"strict digraph DiskGraph {",
+		dotState("-1", true, nil),
+		dotState("2", false, deleted),
+		dotState("3", false, again),
+		`-1 -> 2 [label="DeleteWorkload(w1)",color="black",fontcolor="black"];`,
+		`2 -> 3 [label="Reserve(w1)",color="black",fontcolor="black"];`,
+		`3 -> 2 [label="ReleaseDeleted(w1)",color="black",fontcolor="black"];`,
+		"}",
+	}, "\n")
+	path := filepath.Join(t.TempDir(), "states.dot")
+	if err := os.WriteFile(path, []byte(dot), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g, err := readGraph(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests, _, err := generate(g, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tests) != 1 || len(tests[0].steps) != 1 || !tests[0].steps[0].want["w1"].Deleting || tests[0].steps[0].want["w1"].Reserved {
+		t.Fatalf("got %+v, want one test: DeleteWorkload, then the deleted Workload without a reservation", tests)
 	}
 }

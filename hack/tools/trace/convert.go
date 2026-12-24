@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -87,6 +88,9 @@ type wlRef struct {
 	request float64
 	created int // the index of the line that created it
 	gone    bool
+	// stopping is the value of status.active of the Job when Job.Stop
+	// started (write 1). See project.
+	stopping *int
 }
 
 type builder struct {
@@ -369,8 +373,28 @@ func (b *builder) record(c *converter, e *event) {
 		Write: fmt.Sprintf("%s %s %s/%s", e.Verb, kind, ref.Namespace, ref.Name),
 		State: map[string]wlState{},
 	}
+	split := false
 	for _, w := range b.wls {
-		line.State[w.model] = c.project(w)
+		s := c.project(w)
+		line.State[w.model] = s
+		if n := len(b.lines); n > 0 {
+			p := b.lines[n-1].State[w.model]
+			split = split || !p.Suspended && s.Suspended && s.Running < p.Running
+		}
+	}
+	if split {
+		// Write 3 of Job.Stop: show the merged StopJob first, and then the
+		// Pod stops from the window of Job.Stop.
+		first := Line{RV: e.rv, Write: line.Write + " (stop)", State: map[string]wlState{}}
+		prev := b.lines[len(b.lines)-1].State
+		for m, s := range line.State {
+			if p := prev[m]; !p.Suspended && s.Suspended && s.Running < p.Running {
+				s.Running = p.Running
+			}
+			first.State[m] = s
+		}
+		b.lines = append(b.lines, first)
+		line.Write += " (Pods stopped during the stop)"
 	}
 	b.lines = append(b.lines, line)
 }
@@ -401,8 +425,21 @@ func (c *converter) project(w *wlRef) wlState {
 		s.Suspended, s.Parallelism = true, s.Count
 		return s
 	}
-	s.Suspended = j.Spec.Suspend != nil && *j.Spec.Suspend && j.Metadata.Annotations[stoppingAnnotation] != "true"
+	suspend := j.Spec.Suspend != nil && *j.Spec.Suspend
+	s.Suspended = suspend && j.Metadata.Annotations[stoppingAnnotation] != "true"
 	s.Running = j.Status.Active
+	// Lifecycle!StopJob merges the three writes of Job.Stop, and its
+	// comment tells why no Kueue step depends on Pods that stop between
+	// them. So the trace shows these Pod stops after the merged step: it
+	// keeps status.active as it was at write 1 until write 3.
+	if suspend && !s.Suspended {
+		if w.stopping == nil {
+			w.stopping = &s.Running
+		}
+		s.Running = *w.stopping
+	} else {
+		w.stopping = nil
+	}
 	s.JobDone = condTrue(j.Status.Conditions, "Complete") || condTrue(j.Status.Conditions, "Failed")
 	s.Parallelism = parallelism(j)
 	return s
@@ -441,12 +478,39 @@ func (b *builder) finish() Trace {
 	h.MaxCount = max(h.MaxCount, 1)
 	h.Quota, h.Scope = b.quota(sum, h.MaxCount, &h.Notes)
 	if b.cq != nil {
-		h.AdmissionChecks = len(b.cq.Spec.AdmissionChecks) > 0 ||
-			(b.cq.Spec.AdmissionChecksStrategy != nil && len(b.cq.Spec.AdmissionChecksStrategy.AdmissionChecks) > 0)
+		var ok bool
+		h.AdmissionChecks, ok = admissionChecks(b.cq)
+		if !ok && t.Skip == "" {
+			t.Skip = "an AdmissionCheck applies only to some of the ResourceFlavors"
+		}
 	}
 	t.Header = h
 	t.Lines = lines
 	return t
+}
+
+// admissionChecks tells if the Workloads of cq need AdmissionChecks. With
+// onFlavors, the answer depends on the assigned ResourceFlavor. It is
+// known only if cq has one ResourceFlavor (ok is false otherwise).
+func admissionChecks(cq *clusterQueueObj) (checks, ok bool) {
+	if len(cq.Spec.AdmissionChecks) > 0 {
+		return true, true
+	}
+	if cq.Spec.AdmissionChecksStrategy == nil {
+		return false, true
+	}
+	var flavors []string
+	for _, rg := range cq.Spec.ResourceGroups {
+		for _, f := range rg.Flavors {
+			flavors = append(flavors, f.Name)
+		}
+	}
+	for _, ac := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+		if len(ac.OnFlavors) == 0 || len(flavors) == 1 && slices.Contains(ac.OnFlavors, flavors[0]) {
+			return true, true
+		}
+	}
+	return false, len(flavors) <= 1
 }
 
 // quota gives the nominal quota in Pods, if the ClusterQueue is in the

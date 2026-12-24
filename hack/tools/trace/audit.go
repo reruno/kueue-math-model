@@ -130,7 +130,8 @@ type clusterQueueObj struct {
 		AdmissionChecks         []string `json:"admissionChecks"`
 		AdmissionChecksStrategy *struct {
 			AdmissionChecks []struct {
-				Name string `json:"name"`
+				Name      string   `json:"name"`
+				OnFlavors []string `json:"onFlavors"`
 			} `json:"admissionChecks"`
 		} `json:"admissionChecksStrategy"`
 	} `json:"spec"`

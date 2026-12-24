@@ -74,7 +74,7 @@ func cmdCheck(args []string) (int, error) {
 	return 0, nil
 }
 
-// checkOne runs TLC on TraceLifecycle with the data of one trace.
+// checkOne runs TLC on MCTraceLifecycle with the data of one trace.
 func checkOne(t Trace, model, jar, heap, work string) (result, error) {
 	dir, err := filepath.Abs(filepath.Join(work, t.Header.Trace))
 	if err != nil {
@@ -91,7 +91,7 @@ func checkOne(t Trace, model, jar, heap, work string) (result, error) {
 		return result{}, err
 	}
 	spec := filepath.Join(model, "tla-plus", "Lifecycle")
-	for _, name := range []string{"TraceLifecycle.tla", "TraceLifecycle.cfg"} {
+	for _, name := range []string{"MCTraceLifecycle.tla", "TraceLifecycle.cfg"} {
 		data, err := os.ReadFile(filepath.Join(spec, name))
 		if err != nil {
 			return result{}, err
@@ -104,7 +104,7 @@ func checkOne(t Trace, model, jar, heap, work string) (result, error) {
 		"-DTLA-Library="+filepath.Join(model, "tla-plus")+":"+spec,
 		"-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup",
 		"-metadir", filepath.Join(dir, "states"),
-		"-config", "TraceLifecycle.cfg", "TraceLifecycle.tla")
+		"-config", "TraceLifecycle.cfg", "MCTraceLifecycle.tla")
 	cmd.Dir = dir
 	out, _ := cmd.CombinedOutput()
 	if err := os.WriteFile(filepath.Join(dir, "tlc.out"), out, 0o644); err != nil {
