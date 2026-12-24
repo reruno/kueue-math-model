@@ -5,8 +5,10 @@
 # - Push and pull request: the lint, the findings check, the tests of the
 #   drift tool, and the check mode of "make check" (all configurations
 #   except the long ones).
-# - Each night and on a manual run: the same, with all configurations, as
-#   "make check-full" does.
+# - Each night: the same, with all configurations, as "make check-full"
+#   does.
+# - A manual run: the mode of the input "mode" (default full). "make
+#   check-ci" starts a manual run with mode check on a temporary branch.
 name: check
 
 on:
@@ -16,6 +18,12 @@ on:
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "check (skip the long configurations) or full"
+        type: choice
+        options: [full, check]
+        default: full
 
 permissions:
   contents: read
@@ -55,19 +63,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The check mode skips the long configurations, so the list leaves
-      # them out.
+      # them out. Each correct configuration gets its own job; the broken,
+      # witness and finding configurations run in groups (make ci-matrix).
       - id: list
         env:
           EVENT: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
         run: |
           mode=check
-          if [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_dispatch ]; then
+          if [ "$EVENT" = schedule ]; then
             mode=full
+          elif [ "$EVENT" = workflow_dispatch ]; then
+            mode=$INPUT_MODE
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s list-cfgs MODE=$mode)" >> "$GITHUB_OUTPUT"
+          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
 
   tlc:
+    name: tlc (${{ matrix.entry.name }})
     needs: configurations
     runs-on: ubuntu-latest
     # The long configurations can take hours on 4 CPUs (README.md). 360
@@ -76,13 +89,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cfg: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
+        entry: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tlc
         with:
           mode: ${{ needs.configurations.outputs.mode }}
-          cfgs: ${{ matrix.cfg }}
+          cfgs: ${{ matrix.entry.cfgs }}
+          jobs: ${{ matrix.entry.jobs }}
       - name: Upload the TLC log
         if: failure()
         uses: actions/upload-artifact@v7

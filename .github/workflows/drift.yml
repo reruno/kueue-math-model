@@ -145,22 +145,25 @@ jobs:
       cfgs: ${{ steps.list.outputs.cfgs }}
     steps:
       - uses: actions/checkout@v7
+      # The matrix of the check workflow: one job for each correct
+      # configuration, the small configurations in groups.
       - id: list
-        run: echo "cfgs=$(make -s list-cfgs MODE=check)" >> "$GITHUB_OUTPUT"
+        run: echo "cfgs=$(make -s ci-matrix MODE=check)" >> "$GITHUB_OUTPUT"
 
-  # The check mode of TLC on the model with the new pin, one configuration
-  # in each job, as in the check workflow. A push with GITHUB_TOKEN starts
+  # The check mode of TLC on the model with the new pin, with the matrix of
+  # the check workflow. A push with GITHUB_TOKEN starts
   # no other workflow, so this job is the check of the bump commit. The
   # bump changes only comments and links, so a failure here means that
   # main fails also without the bump.
   tlc:
+    name: tlc (${{ matrix.entry.name }})
     needs: [drift, configurations]
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        cfg: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
+        entry: ${{ fromJSON(needs.configurations.outputs.cfgs) }}
     steps:
       - uses: actions/checkout@v7
       - name: Write the new pin
@@ -170,7 +173,8 @@ jobs:
       - uses: ./.github/actions/tlc
         with:
           mode: check
-          cfgs: ${{ matrix.cfg }}
+          cfgs: ${{ matrix.entry.cfgs }}
+          jobs: ${{ matrix.entry.jobs }}
       - name: Upload the TLC log
         if: failure()
         uses: actions/upload-artifact@v7

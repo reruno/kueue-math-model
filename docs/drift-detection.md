@@ -264,9 +264,10 @@ The steps:
 1. The job `drift` writes the new pin with `hack/bump-pin.sh <sha>`, and
    runs the lint and the findings check. If all pass, it gives the change
    to the next jobs as a patch (the output `patch`).
-2. The jobs `configurations` and `tlc` run the check mode of TLC, one
-   configuration in each job, as `.github/workflows/check.yml` does. The
-   two workflows run TLC with the same composite action
+2. The jobs `configurations` and `tlc` run the check mode of TLC with the
+   matrix of `.github/workflows/check.yml` (`make ci-matrix`): one job for
+   each correct configuration, and the small configurations in groups.
+   The two workflows run TLC with the same composite action
    (`.github/actions/tlc`). Each job applies the patch first.
 3. The job `bump` applies the patch and commits it as
    `github-actions[bot]`, with the title "Pin Kueue <short sha>". It
@@ -277,7 +278,8 @@ Why the TLC checks run in a matrix, not in one job: the check mode on a
 runner with 4 CPUs is the sum of all runs, and the liveness runs take
 long. In one job, the sum can pass the limit of 6 hours for one job. In
 the matrix, the time is the time of the longest configuration, as in the
-check workflow. The bump changes only comments and links, so a TLC failure
+check workflow. The matrix has about 36 jobs, and GitHub runs 20 jobs of
+the account at a time, so the run can wait for other runs. The bump changes only comments and links, so a TLC failure
 means that `main` fails also without the bump.
 
 Why the workflow runs the checks itself: a push with `GITHUB_TOKEN`
