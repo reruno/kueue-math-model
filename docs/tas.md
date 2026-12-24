@@ -79,7 +79,7 @@ The TAS cache is derived state (rule 9):
 - `ResidualUsage(n)` (`TASResidualPodAccounting`): the bound Pods that no
   reservation covers. A reservation covers the Pods of its Workload on
   each hostname that its assignment names (`tasReservation.covers`). The
-  count is not part of the check.
+  count is not part of the check (`CoveredResidual`, open finding T3).
 
 The variables of the Pods are counts for each Workload and node: `gated`,
 `pend` (ungated, not bound), `run` (bound and running) and `term` (bound
@@ -96,6 +96,7 @@ out of scope here.
 `MCTAS.tla` defines the nodes. The racks alternate: `n1` and `n3` are in
 rack `r1`, `n2` and `n4` are in rack `r2`.
 
+- `Nodes1`: one node.
 - `Nodes2`: one node in each rack.
 - `Nodes3`: two nodes in `r1` and one node in `r2`. A PodSet of 2 Pods fits
   only in `r1`, and a node failure in `r1` can move a Pod to the other node
@@ -153,9 +154,18 @@ the encoding of the assignment, or the speed of the algorithm.
 | `PodsWithinAssignment` | invariant | The running Pods of a Workload are on the nodes of its assignment, up to the count of each node. |
 | `NoStaleUnhealthyNode` | invariant | An unhealthy node entry exists only for a Workload with a reservation. |
 | `SpreadingKept` | step property | A reservation puts a Workload only into the domains that the spreading rule allows. |
-| `NodeFailureResolvesIfFair` | liveness | Each unhealthy node entry ends, if the second pass and the node controller run. |
+| `NodeFailureResolvesIfFair` | liveness | Each unhealthy node entry ends, if the second pass and the node controller run. `AdmitAfterChecks` and `EvictInactive` have strong fairness, because a user can change `spec.active` again and again. |
 | `Progress` | liveness | Without disruptions and node failures, every Workload finishes. |
-| `IndInv` | inductive invariant | The invariants above, the contract lemmas, and `PodLemma` and `NodeLemma`. |
+| `IndInv` | inductive invariant | The invariants above, the contract lemmas, and `PodLemma`, `StateLemma` and `NodeLemma`. |
+
+Two configurations check that `IndInv` is inductive. With 2 Workloads on
+2 nodes, the start set has more than 7 million states, so the check is
+split:
+
+- `MCTAS.inductive.cfg`: 2 Workloads on one node. It covers the capacity
+  of the node and the residual Pods.
+- `MCTAS.inductive-replace.cfg`: one Workload on two nodes in two racks.
+  It covers the node replacement.
 
 Node replacement does not apply the spreading rule. This is on purpose: a
 comment in `findReplacementAssignment` says that node replacement does not
@@ -176,6 +186,11 @@ The header of `TAS.tla` lists them. The reports are drafts in
   the failure can bind there after the replacement, if the node is Ready
   again before the node controller fails the Pod. Configuration:
   `MCTAS.finding-late-pod-binds.cfg`.
+- T3, `CoveredResidual`: a new reservation covers all old bound Pods of
+  its Workload on each node of its assignment, also more Pods than its
+  count on the node. The TAS cache does not charge the extra terminating
+  Pods, and the scheduler can admit another Workload into their Pod
+  slots. Configuration: `MCTAS.finding-covers-extra-pods.cfg`.
 
 ## The limits
 

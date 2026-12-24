@@ -20,8 +20,9 @@ EXTENDS TAS, TLC
 NoElasticSlices == <<>>
 
 \* The node sets. The racks alternate: n1 and n3 are in r1, n2 and n4 are
-\* in r2. So Nodes2 has one node in each rack, Nodes3 has two nodes in r1
+\* in r2. So Nodes1 has one node, Nodes2 has one node in each rack, Nodes3 has two nodes in r1
 \* and one node in r2, and Nodes4 has two nodes in each rack.
+Nodes1 == {"n1"}
 Nodes2 == {"n1", "n2"}
 Nodes3 == {"n1", "n2", "n3"}
 Nodes4 == {"n1", "n2", "n3", "n4"}
@@ -108,12 +109,15 @@ NoSpreadBan ==
 
 \* The Kueue steps that end an unhealthy node entry: the second pass, the
 \* node controller, and the steps that lead to the second pass (Admitted,
-\* or the eviction of an inactive Workload).
+\* or the eviction of an inactive Workload). A user can deactivate and
+\* reactivate w again and again, so the steps that need an active or an
+\* inactive Workload have strong fairness: the Workload reconciler handles
+\* each change of spec.active.
 ResolveFairness(w) ==
     /\ WF_vars(SecondPass(w))
     /\ WF_vars(ClearUnhealthy(w))
-    /\ WF_vars(AdmitAfterChecks(w))
-    /\ WF_vars(EvictInactive(w))
+    /\ SF_vars(AdmitAfterChecks(w))
+    /\ SF_vars(EvictInactive(w))
 
 NodeFailureResolvesIfFair ==
     \A w \in Workloads : ResolveFairness(w) => NodeFailureResolvesFor(w)
@@ -159,6 +163,8 @@ LocalOK(r) ==
         /\ live <= r.count
         /\ ~r.reserved => r.pend = Zero /\ r.gated = 0
         /\ ~charged => r.run = Zero
+        /\ r.unhealthy # NoNode => ~r.evicted
+        /\ ~AdmissionChecks /\ r.reserved => r.admitted
 
 \* The records of one Workload that satisfy LocalOK. The dummy argument
 \* stops TLC from computing the set at the start of each run (see

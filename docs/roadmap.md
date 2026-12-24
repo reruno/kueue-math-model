@@ -501,7 +501,7 @@ What the spec has:
   Pods), the second pass of the scheduler (`ReplaceNode`), and the
   fail-fast eviction.
 
-The open findings T1 and T2 and the model limits are in the header of
+The open findings T1 to T3 and the model limits are in the header of
 `TAS.tla`.
 
 Not done yet:

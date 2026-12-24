@@ -908,6 +908,13 @@ PodLemma(w) ==
     /\ jobDone[w] => run[w] = Zero
     /\ ~Contract!Charged(w) => run[w] = Zero
 
+\* The lemmas of IndInv about the conditions of w. Each eviction resets
+\* status.unhealthyNodes, and the node controller skips an evicted
+\* Workload. Without AdmissionChecks, each reservation sets Admitted.
+StateLemma(w) ==
+    /\ unhealthy[w] # NoNode => ~evicted[w]
+    /\ ~AdmissionChecks /\ reserved[w] => admitted[w]
+
 \* The lemmas of IndInv about the nodes.
 NodeLemma(n) ==
     /\ BoundOn(n) <= NodeCap
@@ -920,7 +927,7 @@ IndInv ==
     /\ NodeCapacitySafety
     /\ PodsWithinAssignment
     /\ NoStaleUnhealthyNode
-    /\ \A w \in Workloads : PodLemma(w)
+    /\ \A w \in Workloads : PodLemma(w) /\ StateLemma(w)
     /\ \A n \in Nodes : NodeLemma(n)
 
 =============================================================================
