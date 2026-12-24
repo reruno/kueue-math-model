@@ -1,7 +1,8 @@
 # Conformance: keep the model in sync with Kueue
 
-Status: a plan. Nothing in this file is built yet, except the finding
-configurations (layer 2). The open decisions are at the end.
+Status: layers 1 and 2 are done. Layer 3 (trace validation) is built for
+`Lifecycle`, and layer 4 (test generation) is built for `Lifecycle` with
+one Workload. Layer 5 is not started. The open decisions are at the end.
 
 ## The problem
 
@@ -70,39 +71,332 @@ This is a signal to update the spec.
 
 ### Layer 3: trace validation (nightly)
 
-1. Run selected Kueue envtest integration tests (for example
-   `test/integration/singlecluster/controller/jobs/job/`) with the API
-   server audit log on (`--audit-policy-file`, `--audit-log-path`, level
-   `RequestResponse` for Workloads, Jobs and Pods).
-2. A converter (Go, in this repository) reads the committed writes in
-   `resourceVersion` order. It maps each Workload to `w1`, `w2`, ... and
-   each object to the `Lifecycle` variables (`reserved`, `admission`,
-   `admitted`, `evicted`, `finished`, `active`, `suspended`, `running`,
-   `jobDone`). It writes one JSON line for each write.
-3. `tla-plus/<Spec>/Trace<Spec>.tla` reads the JSON lines and checks that
-   each write is one step of the spec, or a step that changes no variable.
-4. A mismatch is an errata report (the model is wrong) or a finding (the
-   code breaks a rule). Use the templates in `.github/ISSUE_TEMPLATE/`.
+Status: built for `Lifecycle` (2026-12-24). The results are in "Results
+of layers 3 and 4" below.
 
-Limits: the check covers only the behaviors that the tests run. envtest has
-no Job controller and no kubelet, so the tests simulate the Pods and the
-Job status. Some findings (for example the lag of `status.active`) need
-kind e2e tests with the real Job controller.
+The check has four parts:
+
+1. `hack/conformance/kueue-audit.patch` adds an audit log to the envtest
+   API server of Kueue (`test/integration/framework/framework.go`). If
+   `KUEUE_AUDIT_DIR` is set, each API server writes one `audit-*.log`
+   there. The policy `hack/conformance/audit-policy.yaml` logs each write
+   of Workloads, Jobs, Pods, LocalQueues, ClusterQueues and Namespaces at
+   the level `RequestResponse`. The Kueue code does not change.
+2. `hack/tools/trace convert` reads the committed writes (stage
+   `ResponseComplete`, a 2xx code) in `resourceVersion` order. A write
+   that changes nothing gives back the old `resourceVersion`, so the
+   converter keeps only the first event of each `resourceVersion`. It
+   makes one trace for each ClusterQueue object: the Workloads that go to
+   it (`w1`, `w2`, ... in creation order) and their Jobs. After each write
+   of one of these objects, it writes one JSON line with the state of all
+   Workloads of the trace. The first line of the file has the constants.
+3. `hack/tools/trace check` writes the module `TraceData` for each trace
+   and runs TLC on `tla-plus/Lifecycle/MCTraceLifecycle.tla`. The start
+   state must be a state of `Init`. Each write must be one step of
+   `Next`, a write that changes no variable, or a merged sequence of Job
+   controller steps (see below). TLC also checks the invariants and the
+   step properties of `Lifecycle` on each state, because a trace can have
+   more Workloads and a larger quota than the MC configurations.
+4. The check prints the result of each trace and writes `results.md`. For
+   a mismatch, it prints the write and the variables that the write
+   changes.
+
+`TraceLifecycle.cfg` does not match `MC*.cfg`, so `make check` does not
+run it: the module `TraceData` exists only after a test run.
+
+#### The projection
+
+| Variable | Field |
+|---|---|
+| `count[w]` | `spec.podSets[0].count` of the Workload. |
+| `active[w]` | `spec.active`. Empty is `TRUE`. |
+| `reserved[w]` | The condition `QuotaReserved` is `True`. |
+| `admission[w]` | `status.admission.podSetAssignments[0].count`. 0 without `status.admission`. |
+| `admitted[w]`, `evicted[w]`, `finished[w]` | The conditions `Admitted`, `Evicted`, `Finished` are `True`. |
+| `deleting[w]` | `metadata.deletionTimestamp` is set. After the API server removes the object, `reserved`, `admission` and `admitted` are `FALSE` and 0, as in `ReleaseDeleted`. |
+| `suspended[j]` | `spec.suspend` of the Job, and no annotation `kueue.x-k8s.io/stopping: "true"` (`Job.IsSuspended`). |
+| `running[j]` | `status.active` of the Job. |
+| `jobDone[j]` | The Job condition `Complete` or `Failed` is `True`. |
+| `parallelism[j]` | `spec.parallelism` of the Job. Empty is 1. |
+
+Before Kueue creates a Workload, the trace gives it the state of `Init`
+with its count. In the model, a Workload that waits without a reservation
+and a Workload that does not exist yet have the same next steps.
+
+#### The scope of a trace
+
+- The trace checks the quota (scope `full`) only if the ClusterQueue has
+  one ResourceFlavor, one resource and no Cohort, all Pods have the same
+  request, and all Workloads of the ClusterQueue belong to batch/v1 Jobs.
+  The quota in Pods is the nominal quota divided by the request of one
+  Pod. Else the scope is `no-quota`: the quota is the sum of the counts,
+  so `Fits` is always true, and the trace checks all other rules.
+- The trace ends before the first write that is out of the scope of
+  `Lifecycle`: the deletion of the namespace (the cleanup of the test), of
+  the ClusterQueue or of a Job, a change of `spec.parallelism` (a Job
+  resize), a second Workload for one Job, a partial admission, or a move
+  of a Workload to another ClusterQueue. The header of the trace tells
+  where it ends.
+- The converter skips a trace that has a slice of an elastic Job or a
+  Workload with more than one PodSet (`skipped.txt`).
+
+#### Merged steps of the Job controller
+
+The Job controller writes `status.active` one time for all Pod events of
+one sync. So one write can be several Pod steps, and Kueue does no step
+between them, because Kueue sees only the write. `MCTraceLifecycle` allows
+two such sequences: `PodSteps(j)` (two or more `PodStart(j)` or
+`PodStop(j)` steps) and `PodsThenJobComplete(j)` (Pods start, and the Job
+completes in the same sync). Each one is exactly a sequence of `Lifecycle`
+steps, so it adds no behavior to `Lifecycle`.
+
+`Lifecycle!StopJob` merges the three writes of `Job.Stop`. Its comment
+tells why: after write 1 (`spec.suspend=true` and the stopping
+annotation), the Job controller can delete Pods, but no Kueue step
+depends on them until write 3. The trace shows this order: between write
+1 and write 3, the converter keeps `running[j]` at its value of write 1.
+At write 3, it adds two lines: first the merged `StopJob`, and then the
+Pod stops of the window (`PodSteps`).
+
+#### Run it
+
+```sh
+# One time: a Kueue worktree at the pinned ref, with the patch and the CRDs.
+make trace-tree KUEUE=<kueue repo> TRACE_TREE=<path>
+# Run the tests with the audit log, convert the logs, check the traces.
+make trace TRACE_TREE=<path>
+# Only convert and check the audit logs in states/trace/audit.
+make trace-check
+# The unit tests of the converter and of the generator.
+make trace-test
+```
+
+The variables `TRACE_PKG`, `TRACE_FOCUS` and `TRACE_LABELS` select the
+tests (default: the batch/v1 Job package, the tests "Interacting with
+scheduler" without the label `slow`). `TRACE_OUT` is the output folder
+(default `states/trace`). The test run and the TLC runs wait for
+`TLC_LOCK`, like the TLC checks.
+
+#### Limits
+
+- The check covers only the behaviors that the tests do.
+- envtest has no Job controller and no kubelet. The handwritten tests
+  seldom write the Job status, so their traces have few Pod steps. Layer 4
+  adds them.
+- Most handwritten tests use a ClusterQueue with a Cohort or with several
+  ResourceFlavors, so their traces do not check the quota.
+- The check examines the states, not the writer. A test that writes a
+  Workload status itself (for example a quota reservation without the
+  scheduler) counts like a write of Kueue.
+- The check covers only `Lifecycle`. `Controllers` has hidden variables
+  (the cache, the queue). For it, TLC must infer the hidden values from a
+  partial trace (see the MongoDB section).
+- The elastic Job is not covered yet: its slices need `ElasticSlices`, the
+  annotation `replacement-for` and the gated Pods in the projection.
 
 ### Layer 4: test generation (weekly)
 
-1. Enumerate the behaviors of a small configuration (1 or 2 Workloads) with
-   TLC (state graph dump, or `-simulate` with trace dumps).
-2. For each behavior, generate one Go envtest test. The test drives the
-   steps of users and of the environment (create, deactivate, reactivate,
-   preempt, Pod start, Job complete). It waits for the steps of Kueue.
-3. Layer 3 checks the trace of each generated test.
-4. Measure the branch coverage of the Kueue packages that the model
-   covers.
+Status: built, the smallest slice: `Lifecycle` with one Workload
+(2026-12-24). The elastic Job model needs layer 3 for its slices first.
 
-This layer gives the most value for elastic jobs: the sequences of
-scale-up, scale-down and preemption are many, and people do not write tests
-for all of them.
+The generation has six parts:
+
+1. TLC writes the state graph of `tla-plus/Lifecycle/TestgenLifecycle.cfg`
+   (`MCLifecycle` with one Workload, quota 2, `MaxCount` 2, Workload
+   deletion on, no AdmissionChecks) with `-dump dot,actionlabels`.
+2. `hack/tools/trace gen` puts each action in one group:
+   - Steps that happen by themselves: the Kueue steps `Reserve`,
+     `AdmitAfterChecks`, `StartJob`, `StopJob`, `ReleaseAfterEviction`,
+     `MarkFinished`, `EvictInactive`, `ReleaseDeleted`, and `PodStop`.
+     The test does `PodStop` at once when `spec.suspend` is set, as the
+     Job controller does (see below).
+   - Test steps: `Deactivate`, `Reactivate`, `Evict`, `PodStart`,
+     `JobComplete`, `DeleteWorkload`.
+   - Steps that a test cannot make: `FailToStart` (it needs a permanent
+     API error) and `Terminate`.
+   An unknown action stops the generator, so that a new action of the spec
+   gets a group. `Reserve` of a deleted Workload is not a Kueue step for
+   the generator: `Lifecycle` allows it for an admission patch in flight,
+   but the queue does not hold a deleted Workload. The generator names the
+   states in the order of their values, so the same graph always gives the
+   same tests.
+3. A stable state is a state where no Kueue step is enabled. Kueue does
+   its steps as soon as they are enabled, so a test can do its steps only
+   in stable states. The generator makes the graph of the test steps
+   between stable states: one test step, then Kueue steps until a stable
+   state.
+4. For each test step, it makes one test: the shortest path from a start
+   state to the step, then the step. It drops a test that is the start of
+   another test.
+5. It writes the tests as one Ginkgo table
+   (`zz_conformance_generated_test.go` in the batch/v1 Job package of
+   Kueue). Each test makes a ClusterQueue with the resource `pods`, a
+   LocalQueue and the Job. Then it waits until the observed state is the
+   expected stable state, and for each step it does the test step and waits
+   again. If Kueue reaches another state that the model allows, the test
+   skips. The test follows the first Workload of each Job by its UID. When
+   a deleted Workload is gone, the test ends: the job reconciler then
+   creates a new Workload, and `Lifecycle` does not model it.
+6. `make testgen-run` runs the generated tests with the audit log and the
+   coverage on, and layer 3 checks their traces.
+
+The test does each test step with one write:
+
+| Step | Write of the test |
+|---|---|
+| `Deactivate`, `Reactivate` | `spec.active` of the Workload. |
+| `Evict` | The condition `Evicted=True` (reason `Preempted`) on the Workload status, as an evictor does. |
+| `DeleteWorkload` | Delete the Workload (the finalizer keeps it). |
+| `PodStart` | `status.active` of the Job plus 1, as the Job controller does. |
+| `JobComplete` | The Job status: `active` 0, `succeeded`, `completionTime`, the conditions `SuccessCriteriaMet` and `Complete`. |
+
+Before each check of the state, the test acts as the Job controller: if
+a Job has `spec.suspend=true` and `status.active` > 0, it sets
+`status.active` to 0 (all `PodStop` steps). This is necessary because
+`Job.Stop` cannot end before it: on Kubernetes 1.36 and later, the API
+server rejects write 3 of `Job.Stop` while `status.active` > 0 (the
+feature gate `MutableSchedulingDirectivesForSuspendedJobs`). So the
+state `suspended /\ running > 0` of `Lifecycle` is not reachable, and
+the generator does not wait for it.
+
+```sh
+make testgen TRACE_TREE=<path>       # the state graph and the Go test file
+make testgen-run TRACE_TREE=<path>   # run the tests, the coverage, layer 3
+```
+
+### Results of layers 3 and 4
+
+The runs of 2026-12-24 used Kueue at the pinned ref
+`1c6106b674cd90b44b79c2f9f45ea7ffcb5de5fe`, envtest 1.37.0, and the
+batch/v1 Job package `test/integration/singlecluster/controller/jobs/job`.
+The machine had 16 GB of memory. All runs held `TLC_LOCK`.
+
+#### Layer 3: the handwritten tests
+
+The run of all tests without the label `slow`, with the audit log and the
+coverage on:
+
+| Item | Value |
+|---|---|
+| Tests | 126 passed, 0 failed. |
+| Time and memory of the test run | 6 min 26 s, 448 MB (the test process with envtest). |
+| Traces | 79: 47 checked (32 with the quota check), 32 skipped (31 with a slice of an elastic Job, 1 with an AdmissionCheck on some ResourceFlavors only). |
+| Writes checked | 478. |
+| Result | 16 traces pass. 31 traces do not match. |
+| Time of the trace check | 32 s for the 47 traces, 180 MB at most. TLC runs one time for each trace (`-Xmx512m`, one worker). |
+
+All 31 mismatches come from writes of the tests, not from Kueue:
+
+- 29 traces: the test writes `QuotaReserved` without `Admitted`, and then
+  the Workload reconciler writes `Admitted`. These tests run without the
+  Kueue scheduler (the `Describe` blocks with the namespaces `core-` and
+  `unscheduled-`). The Kueue scheduler writes both conditions in one patch
+  (`Reserve`), and the traces of the tests with the scheduler show it.
+- 2 traces: the test removes the reservation
+  (`integration.SetQuotaReservation(..., nil)`, or the reason
+  `EvictedByTest`).
+
+The first runs also found two problems of the converter. They are fixed:
+
+- The Pods of a Job stop between write 1 and write 3 of `Job.Stop`. The
+  converter shows them after the merged `StopJob` (see "Merged steps of
+  the Job controller").
+- A ClusterQueue can limit an AdmissionCheck to some ResourceFlavors
+  (`admissionChecksStrategy.admissionChecks[].onFlavors`). The converter
+  takes the ResourceFlavor into account, or skips the trace if the
+  ClusterQueue has more than one ResourceFlavor.
+
+#### Layer 4: the generated tests
+
+| Item | Value |
+|---|---|
+| State graph | 182 distinct states, 61 stable states. TLC needs less than 1 s and 200 MB. |
+| Generation | 79 test steps between stable states, 35 reachable from the start, 20 tests after the removal of prefixes. |
+| Tests | 20 passed, 0 failed, 0 skipped (Kueue always reached the expected state). |
+| Time and memory of the test run | 38 s, 346 MB. The build with coverage takes 6 s with a warm cache and 2.4 GB. |
+| Layer 3 on their traces | 20 traces (all with the quota check), 215 writes, 0 mismatches. |
+
+The first generation waited for the state `suspended /\ running > 0`
+after `StopJob`. On Kubernetes 1.36 and later, Kueue does not reach this
+state (see the errata below), and 59 of 68 tests failed. Layer 3 accepted
+all 68 traces of that run: Kueue did only steps of `Lifecycle`, but not all
+the steps that `Lifecycle` allows. The generator now does `PodStop` as the
+Job controller.
+
+The second generation had no test for the deletion of a Workload with
+running Pods, because `Reserve` of the deleted Workload made a cycle
+without a stable state (see the rules of the generator). With the rule,
+the 4 new deletion tests failed first: after the API server removes the
+Workload, the job reconciler creates a new Workload for the Job. This is a
+model limit of `Lifecycle` ("After a Workload deletion, the Job keeps no
+Workload"). The test now follows the first Workload by its UID, and it
+ends when that Workload is gone.
+
+The statement coverage of `COVER_PKGS` (Go coverage blocks):
+
+| Package | Statements | 20 generated tests | 126 handwritten tests | Only the generated tests |
+|---|---|---|---|---|
+| `pkg/controller/core` | 2641 | 43.5% | 56.3% | 0 |
+| `pkg/controller/jobframework` | 2282 | 27.4% | 51.1% | 1 |
+| `pkg/controller/jobs/job` | 564 | 21.1% | 29.3% | 3 |
+| `pkg/scheduler` | 1304 | 33.1% | 48.2% | 0 |
+| `pkg/workload` | 1304 | 43.8% | 68.8% | 0 |
+| Total | 8095 | 35.8% | 53.6% | 4 |
+
+The 20 generated tests cover two thirds of the statements of the 126
+handwritten tests in a tenth of the time. The 4 new statements:
+
+- Write 2 of `Job.Stop`, the reset of `status.startTime`
+  (`pkg/controller/jobs/job/job_controller.go` line 197). No handwritten
+  test stops a Job with a start time.
+- The error path of `reconcileDeletedWorkload`
+  (`pkg/controller/jobframework/reconciler.go` line 699): `stopJob`
+  fails, because the API server rejects write 3 of `Job.Stop` while
+  `status.active` > 0.
+
+#### Reports
+
+The runs gave two errata drafts for `Lifecycle` (local drafts of the
+maintainer in the gitignored folder `errata/`) and no finding:
+
+- `errata/2026-12-24-lifecycle-stopjob-waits-for-pods.md`: on Kubernetes
+  1.36 and later, the API server rejects write 3 of `Job.Stop` while
+  `status.active` > 0. So `StopJob` happens only after the Pods stop. The
+  model allows more orders of events. The Kueue issue
+  https://github.com/kubernetes-sigs/kueue/issues/18004 reports the same
+  errors.
+- `errata/2026-12-24-lifecycle-unreserve-stopped-queue.md`: the Workload
+  reconciler removes the reservation of a Workload that is not admitted,
+  without an eviction, if its LocalQueue or ClusterQueue is stopped,
+  terminating or missing. `Lifecycle` has no such step. The review of the
+  writers of the trace check found it. No test of the package reached it.
+
+The generated tests do not show the finding
+`findings/2026-12-21-controllers-workload-deletion.md` (Kueue removes the
+finalizer of a deleted Workload without a wait for the Pods). On
+Kubernetes 1.36 and later, `reconcileDeletedWorkload` returns the error
+of write 3 of `Job.Stop` and removes the finalizer only in a later
+reconcile, after `status.active` is 0. So the rule of the API server hides
+the finding, but only for `status.active`: Pods that terminate are not
+active. A test with terminating Pods is still to do.
+
+#### What remains
+
+- The elastic Job: the projection of the slices (`ElasticSlices`, the
+  annotation `replacement-for`, the gated Pods) in layer 3, and then the
+  generation from `MCElasticJob`.
+- Two or more Workloads in the generation: the quota and `Fits` between
+  Workloads. The state graph grows fast. A bound on the steps, or a TLC
+  simulation for random paths, can keep it small.
+- AdmissionChecks in the generation: the test must act as the check
+  controller.
+- A selection of the handwritten tests with the Kueue scheduler, or the
+  writer of each write in the trace (the audit `user`, if Kueue and the
+  tests use different clients), so that the writes of the tests do not
+  count as writes of Kueue.
+- `Controllers`: a partial trace, because the cache and the queue are
+  hidden variables.
+- The pipeline: the nightly and weekly jobs.
 
 ### Layer 5: deductive proofs (later)
 
@@ -123,17 +417,25 @@ errata report or a finding.
 
 ## Manual audits
 
-Until layers 1 and 3 exist, an audit by reviewers (people or agents) is the
-check. Each reviewer gets one area of the model, reads the code at
+Layer 3 checks only the behaviors that the tests do, and only for
+`Lifecycle`. For all other parts, an audit by reviewers (people or agents)
+is the check. Each reviewer gets one area of the model, reads the code at
 `upstream/main`, and writes an errata report for each mismatch.
 
 ## Open decisions
 
-1. The source of traces: envtest integration tests first (recommended), or
-   kind e2e tests.
-2. The recorder: the API server audit log (recommended; no change to Kueue),
-   or Go hooks in Kueue behind a build tag (the etcd style).
-3. The order: layer 1, then layer 3 on `Lifecycle`, then layer 4 with the
-   elastic job model (recommended), or first the 5 model limits of level 2.
+Decided on 2026-12-24 for layers 3 and 4:
+
+1. The source of traces: envtest integration tests.
+2. The recorder: the API server audit log. Kueue needs no change. The
+   test framework needs a small patch (`hack/conformance/kueue-audit.patch`).
+3. The order: layer 3 on `Lifecycle` first, then layer 4 on `Lifecycle`
+   with one Workload. The elastic Job model needs the projection of the
+   slices first (see "What remains").
+
+Open:
+
 4. Finding 1 (deactivation frees the cache at once): change the contract,
    or treat it as a bug.
+5. Run layer 3 against `main` nightly: this needs the patch of the test
+   framework on each run, and the CRDs of `main`.
