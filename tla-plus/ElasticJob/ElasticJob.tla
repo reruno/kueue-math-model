@@ -430,7 +430,10 @@ NormalizeFinish(w) ==
 \* spec.parallelism (a strict update). For a scale-down of a slot with a
 \* reservation, the charge drops at once, before the Job controller
 \* deletes the extra Pods (PodStopE). This is the intent of KEP-77, Story
-\* 1 (see Lifecycle!CanResize).
+\* 1 (see Lifecycle!CanResize). The selected slot can be a pending
+\* replacement (NormSel): a scale-down then makes it smaller than the slot
+\* that it replaces. The scheduler admits it and finishes the larger slot
+\* while the extra Pods still run (Lifecycle!KeptAdmission).
 \* @code: pkg/workloadslicing.Manager.resizeExistingSlice
 \* @code: pkg/workload.ApplyPodSetCounts
 ResizeSlice ==

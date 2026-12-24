@@ -201,11 +201,29 @@ JobCharge(j) ==
 JobChargeWithout(w) ==
     MaxOf({Charge(v) : v \in SlicesOf(JobOf(w)) \ {w}})
 
-\* The admitted Pod count of w while its quota is charged: the count in
-\* status.admission. For a slot of the elastic Job, it can be above the
-\* charge after a scale-down in place. For another Workload, it is the
-\* charge.
-AdmittedCount(w) == IF Charged(w) THEN admission[w] ELSE 0
+\* The admitted Pod count that the slot v keeps from the slot r that it
+\* replaces, after a scale-down of v while v waited for its reservation:
+\* r is finished (or in the set X of slots to count as finished), r was
+\* admitted and not evicted, and the count of v is below the admission of
+\* r. Kueue finishes r after the reservation of v, and the extra Pods of
+\* the Job run until the Job controller deletes them, as after a
+\* scale-down in place. Else 0.
+KeptAdmission(v, X) ==
+    LET r == replFor[v] IN
+    IF /\ r # NoSlice /\ (finished[r] \/ r \in X)
+       /\ admitted[r] /\ ~evicted[r] /\ count[v] < admission[r]
+    THEN admission[r] ELSE 0
+
+\* The admitted Pod count of w while its quota is charged, with the slots
+\* of X counted as finished: the count in status.admission, or the count
+\* that w keeps from the slot that it replaces (KeptAdmission). For a slot
+\* of the elastic Job, it can be above the charge after a scale-down. For
+\* another Workload, it is the charge.
+AdmittedCountWithFinished(w, X) ==
+    IF Charged(w) THEN Max(admission[w], KeptAdmission(w, X)) ELSE 0
+
+\* The admitted Pod count of w while its quota is charged.
+AdmittedCount(w) == AdmittedCountWithFinished(w, {})
 
 \* The admitted Pod count of the Job j: the largest one of its Workloads.
 \* It bounds the running Pods of the Job (RunOnlyWithinAdmission).
@@ -214,10 +232,10 @@ JobAdmittedCount(j) ==
 
 \* The admitted Pod count of the Job of w without w: after w is finished.
 JobAdmittedCountWithout(w) ==
-    MaxOf({AdmittedCount(v) : v \in SlicesOf(JobOf(w)) \ {w}})
+    MaxOf({AdmittedCountWithFinished(v, {w}) : v \in SlicesOf(JobOf(w)) \ {w}})
 
-\* The quota of the Job j that a scale-down in place freed while its Pods
-\* can still run: the admitted count above the charge. It is 0 for a Job
+\* The quota of the Job j that a scale-down freed while its Pods can
+\* still run: the admitted count above the charge. It is 0 for a Job
 \* that is not elastic.
 ScaleDownFreed(j) == JobAdmittedCount(j) - JobCharge(j)
 
@@ -319,8 +337,10 @@ JobNotDone(w) == ~jobDone[JobOf(w)]
 CanResize(w) == ~reserved[w] \/ parallelism[JobOf(w)] < count[w]
 
 \* Kueue finishes the slot w, because another slot took over, only if the
-\* running Pods of the Job stay within its admitted count, and a running
-\* Job keeps a slot with a charge that is admitted or evicted.
+\* running Pods of the Job stay within the admitted count of the other
+\* slots (with KeptAdmission after a scale-down of a pending replacement
+\* of w), and a running Job keeps a slot with a charge that is admitted
+\* or evicted.
 CanRetire(w) ==
     LET j == JobOf(w)
     IN  /\ running[j] <= JobAdmittedCountWithout(w)
@@ -805,8 +825,16 @@ CapacitySafety ==
 \* count is the charge. For the elastic Job, it is the largest admitted
 \* count of its charged slots: after a scale-down in place, the charge is
 \* lower, and the extra Pods run until the Job controller deletes them.
+\* After a scale-down of a pending replacement, the new slot keeps the
+\* admitted count of the slot that it replaced (KeptAdmission).
 \* Origin: upstream intent. For the scale-down of the elastic Job: KEP-77,
-\* Story 1, and PR #6395 (see CapacitySafety).
+\* Story 1, and PR #6395 (see CapacitySafety). For the scale-down of a
+\* pending replacement: the tests of PR #16771
+\* (https://github.com/kubernetes-sigs/kueue/pull/16771): "A replacement
+\* slice admitted with a count below the previous assignment's size [...]
+\* while the Pods above the new count still exist until the Job
+\* controller deletes them", and "After a scale-down from 3 to 2, index 2
+\* still runs in r2 until it is deleted".
 RunOnlyWithinAdmission ==
     \A j \in Jobs :
         running[j] > 0 => running[j] <= JobAdmittedCount(j)
@@ -938,7 +966,9 @@ InactiveNeverAdmitted ==
 \* For the elastic Job: the admitted count of the Job drops only to a value
 \* that still covers its running Pods. A scale-down in place lowers the
 \* charge, but not the admitted count (KEP-77, Story 1, see
-\* CapacitySafety). Without an elastic Job, this is "the quota of w is
+\* CapacitySafety). After a scale-down of a pending replacement, the
+\* finish of the replaced slot does not lower it (KeptAdmission, see
+\* RunOnlyWithinAdmission). Without an elastic Job, this is "the quota of w is
 \* uncharged only when its Job has no running Pods".
 UnchargeOnlyWhenDrained ==
     [][\A j \in Jobs :
@@ -952,7 +982,10 @@ UnchargeOnlyWhenDrained ==
 \* admission patch of the new slice
 \* (https://github.com/kubernetes-sigs/kueue/pull/11195), and an evicted
 \* slice keeps its quota until its Pods stop
-\* (https://github.com/kubernetes-sigs/kueue/pull/15661).
+\* (https://github.com/kubernetes-sigs/kueue/pull/15661). After a
+\* scale-down of a pending replacement, the new slot keeps the admitted
+\* count of the old slot for the extra Pods (KeptAdmission, see
+\* RunOnlyWithinAdmission).
 SafeRetirement ==
     [][\A w \in Workloads :
           ~finished[w] /\ finished'[w] =>
