@@ -16,6 +16,10 @@
 (*   - ClusterQueues in a Cohort, and a hierarchical Cohort (the quota     *)
 (*     tree of pkg/cache/scheduler/resource_node.go): nominal quota,       *)
 (*     borrowing, borrowingLimit and lendingLimit;                         *)
+(*   - more than one resource in the resource group: the flavor of a       *)
+(*     PodSet gets the worst mode of its resources                         *)
+(*     (evaluateFlavorResources), and the planner searches the targets for *)
+(*     all the resources;                                                  *)
 (*   - more than one ResourceFlavor, flavor assignment and flavor          *)
 (*     fungibility (whenCanBorrow, whenCanPreempt; gate FlavorFungibility, *)
 (*     Beta, on);                                                          *)
@@ -57,9 +61,13 @@
 (*       finding-fit-after-other-preemptions.                              *)
 (*                                                                         *)
 (* Model limits (each one removes or adds behaviors):                      *)
-(*   1. One resource, one PodSet, one resource group: one Pod uses one     *)
-(*      unit of quota of its flavor. All ClusterQueues list the flavors    *)
-(*      in the same order (Setup.flavors).                                 *)
+(*   1. One PodSet and one resource group. The group can have more than    *)
+(*      one resource (Setup.resources), and each Pod has a request for     *)
+(*      each resource (Setup.request). All ClusterQueues list the flavors  *)
+(*      in the same order (Setup.flavors). Not modeled: two PodSets in a   *)
+(*      Workload (the PodSet groups, a flavor for each PodSet, and the     *)
+(*      reducer over more than one PodSet), and more than one resource     *)
+(*      group.                                                             *)
 (*   2. The preemption targets come from the classical search              *)
 (*      (PreemptionTargets): the hierarchical classes of the ClusterQueues *)
 (*      (collectHierarchicalReclaimCQs), the candidate order, the attempts *)
@@ -71,8 +79,11 @@
 (*      order has no timestamps, so every order of the candidates with the *)
 (*      same key is possible. Not modeled: fair sharing, partial           *)
 (*      preemption and priority changes (the Preemption spec has them for  *)
-(*      one Cohort level). The                                             *)
-(*      oracle and the final targets of an entry use the same order. The   *)
+(*      one Cohort level). With one requested resource, the oracle and the *)
+(*      final targets of an entry use the same order. With more than one   *)
+(*      resource, the search of the planner has its own order: a superset, *)
+(*      because the code compares two candidates the same way in both      *)
+(*      searches. The                                                      *)
 (*      scheduler issues the evictions; this spec has the generic Evict    *)
 (*      step of the contract instead.                                      *)
 (*   3. The heads: any non-empty set of queued Workloads with at most one  *)
@@ -128,12 +139,19 @@ CONSTANT
     \*   flavors: the ResourceFlavors of the resource group, in the order
     \*     of the ClusterQueue (spec.resourceGroups[0].flavors).
     \*   parent[n]: the parent Cohort of the node n, or NoParent.
-    \*   nominal[n][f]: the nominal quota of the node n for the flavor f.
-    \*   borrowingLimit[n][f], lendingLimit[n][f]: {} if not set, else
-    \*     {k} for the limit k.
+    \*   resources: the resources of the resource group (for example
+    \*     "cpu" and "memory"). The group covers all of them, so a PodSet
+    \*     gets one flavor for all its resources.
+    \*   nominal[n][f][r]: the nominal quota of the node n for the flavor f
+    \*     and the resource r.
+    \*   borrowingLimit[n][f][r], lendingLimit[n][f][r]: {} if not set,
+    \*     else {k} for the limit k.
     \*   queue[w]: the ClusterQueue of w (through its LocalQueue).
     \*   count[w], minCount[w]: spec.podSets[0].count and minCount. Without
     \*     a minCount, minCount[w] = count[w].
+    \*   request[w][r]: the request of one Pod of w for the resource r; 0
+    \*     if the Pod does not request r. Each Workload requests at least
+    \*     one resource.
     \*   priority[w]: the priority of w.
     \*   rank[w]: the creation order of w (a lower rank is older). It is the
     \*     queue order timestamp (GetQueueOrderTimestamp): the spec has no
@@ -159,7 +177,12 @@ CQs      == Setup.cqs
 Cohorts  == Setup.cohorts
 Nodes    == CQs \cup Cohorts
 Flavors  == {Setup.flavors[i] : i \in DOMAIN Setup.flavors}
+Res      == Setup.resources
 MaxCount == Setup.maxCount
+
+\* The flavor-resource pairs <<f, r>> (resources.FlavorResource). The
+\* quota and the usage are for one pair.
+FRs == Flavors \X Res
 
 \* The value of parent[n] for a node without a parent, and of flavor[w]
 \* for a Workload without a cache entry.
@@ -170,9 +193,12 @@ ASSUME
     /\ W # {} /\ CQs # {}
     /\ CQs \cap Cohorts = {}
     /\ MaxCount \in Nat \ {0}
+    /\ Res # {}
     /\ \A w \in W : Setup.queue[w] \in CQs
                     /\ Setup.count[w] \in 1..MaxCount
                     /\ Setup.minCount[w] \in 1..Setup.count[w]
+                    /\ (\A r \in Res : Setup.request[w][r] \in Nat)
+                    /\ (\E r \in Res : Setup.request[w][r] > 0)
     /\ \A n \in Nodes : Setup.parent[n] \in Cohorts \cup {NoParent}
     /\ \A v, w \in W : v # w => Setup.rank[v] # Setup.rank[w]
     /\ \A c \in CQs :
@@ -186,6 +212,14 @@ QueueOf(w) == Setup.queue[w]
 Prio(w)    == Setup.priority[w]
 CountOf(w) == Setup.count[w]
 
+\* The request of one Pod of w for the resource r, and the resources that
+\* w requests.
+Req(w, r)  == Setup.request[w][r]
+ReqRes(w)  == {r \in Res : Req(w, r) > 0}
+
+\* The nominal quota of the node n for the flavor-resource pair fr.
+NominalOf(n, fr) == Setup.nominal[n][fr[1]][fr[2]]
+
 \* The smallest count that the scheduler can admit for w. The
 \* configurations replace the contract operator MinCount with it.
 MinCountOf(w) == Setup.minCount[w]
@@ -196,6 +230,9 @@ LimitOf(L)  == CHOOSE k \in L : TRUE
 
 \* The largest number of the finite set S; 0 if S is empty.
 MaxSet(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A k \in S : k <= m
+
+\* The smallest number of the finite, non-empty set S.
+MinSet(S) == CHOOSE m \in S : \A k \in S : m <= k
 
 VARIABLES
     \* The Workload object.
@@ -229,46 +266,47 @@ jobVars   == <<suspended, jobDone, parallelism, running>>
 schedVars == <<grant, flavor>>
 vars      == <<wlVars, jobVars, schedVars>>
 
------------------------------------------------------------------------------
-(* The quota tree (pkg/cache/scheduler/resource_node.go). The constant     *)
-(* parts (SubtreeQuota, localQuota, the potential capacity) are functions, *)
-(* so that TLC computes them only one time.                                *)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+(* The quota tree (pkg/cache/scheduler/resource_node.go). Each operator is *)
+(* for one flavor-resource pair fr. The constant parts (SubtreeQuota,      *)
+(* localQuota, the potential capacity) are functions, so that TLC          *)
+(* computes them only one time.                                            *)
 
-\* The borrowingLimit of the node n for the flavor f, as the scheduler
-\* reads it ({} if not set). It is a named guard.
-BorrowingLimitOf(n, f) == Setup.borrowingLimit[n][f]
+\* The borrowingLimit of the node n for fr, as the scheduler reads it ({}
+\* if not set). It is a named guard.
+BorrowingLimitOf(n, fr) == Setup.borrowingLimit[n][fr[1]][fr[2]]
 
-\* The node n keeps a part of its quota for f (a lendingLimit is set). It
+\* The node n keeps a part of its quota for fr (a lendingLimit is set). It
 \* is a named guard.
-KeepsQuota(n, f) == HasLimit(Setup.lendingLimit[n][f])
+KeepsQuota(n, fr) == HasLimit(Setup.lendingLimit[n][fr[1]][fr[2]])
 
-\* The subtree quota of the node n for the flavor f: its nominal quota and
-\* what its children lend (updateCohortResourceNode, accumulateFromChild).
-\* The local quota of n: the part of its subtree quota that n does not lend
+\* The subtree quota of the node n for fr: its nominal quota and what its
+\* children lend (updateCohortResourceNode, accumulateFromChild). The
+\* local quota of n: the part of its subtree quota that n does not lend
 \* (resourceNode.localQuota). Without a lendingLimit, it is 0.
 RECURSIVE SubtreeQuotaOf(_, _), LocalQuotaOf(_, _)
-SubtreeQuotaOf(n, f) ==
-    Setup.nominal[n][f]
-    + SumOver([m \in Children(n) |-> SubtreeQuotaOf(m, f) - LocalQuotaOf(m, f)],
+SubtreeQuotaOf(n, fr) ==
+    NominalOf(n, fr)
+    + SumOver([m \in Children(n) |-> SubtreeQuotaOf(m, fr) - LocalQuotaOf(m, fr)],
               Children(n))
-LocalQuotaOf(n, f) ==
-    IF KeepsQuota(n, f)
-    THEN Max(0, SubtreeQuotaOf(n, f) - LimitOf(Setup.lendingLimit[n][f]))
+LocalQuotaOf(n, fr) ==
+    IF KeepsQuota(n, fr)
+    THEN Max(0, SubtreeQuotaOf(n, fr) - LimitOf(Setup.lendingLimit[n][fr[1]][fr[2]]))
     ELSE 0
 
-SQ == [n \in Nodes |-> [f \in Flavors |-> SubtreeQuotaOf(n, f)]]
-LQ == [n \in Nodes |-> [f \in Flavors |-> LocalQuotaOf(n, f)]]
+SQ == [n \in Nodes |-> [fr \in FRs |-> SubtreeQuotaOf(n, fr)]]
+LQ == [n \in Nodes |-> [fr \in FRs |-> LocalQuotaOf(n, fr)]]
 
-\* The largest request that the node n can ever admit for f
+\* The largest request that the node n can ever admit for fr
 \* (potentialAvailable).
 RECURSIVE PotentialOf(_, _)
-PotentialOf(n, f) ==
-    IF Parent(n) = NoParent THEN SQ[n][f]
-    ELSE LET a  == LQ[n][f] + PotentialOf(Parent(n), f)
-             bl == BorrowingLimitOf(n, f)
-         IN  IF HasLimit(bl) THEN Min(SQ[n][f] + LimitOf(bl), a) ELSE a
+PotentialOf(n, fr) ==
+    IF Parent(n) = NoParent THEN SQ[n][fr]
+    ELSE LET a  == LQ[n][fr] + PotentialOf(Parent(n), fr)
+             bl == BorrowingLimitOf(n, fr)
+         IN  IF HasLimit(bl) THEN Min(SQ[n][fr] + LimitOf(bl), a) ELSE a
 
-PotentialAvailable == [n \in Nodes |-> [f \in Flavors |-> PotentialOf(n, f)]]
+PotentialAvailable == [n \in Nodes |-> [fr \in FRs |-> PotentialOf(n, fr)]]
 
 \* The height of the node n (getNodeHeight): 0 for a ClusterQueue.
 RECURSIVE HeightOf(_)
@@ -284,82 +322,91 @@ RootOf(n) == IF Parent(n) = NoParent THEN n ELSE RootOf(Parent(n))
 \* The nodes of the tree of the node n.
 TreeOf(n) == {m \in Nodes : RootOf(m) = RootOf(n)}
 
-\* The sum of the nominal quota for the flavor f of all nodes of the tree
-\* of n.
-TreeNominal(n, f) == SumOver([m \in TreeOf(n) |-> Setup.nominal[m][f]], TreeOf(n))
+\* The sum of the nominal quota for fr of all nodes of the tree of n.
+TreeNominal(n, fr) == SumOver([m \in TreeOf(n) |-> NominalOf(m, fr)], TreeOf(n))
 
-\* The capacity of the contract: the nominal quota of all nodes and
-\* flavors.
+\* The capacity of the contract: the nominal quota of all nodes, flavors
+\* and resources. The contract counts Pods. Each Pod requests at least 1
+\* of a resource, so the Pods of all reservations are at most this sum.
 TotalQuota ==
-    SumOver([n \in Nodes |-> SumOver(Setup.nominal[n], Flavors)], Nodes)
+    SumOver([n \in Nodes |-> SumOver([fr \in FRs |-> NominalOf(n, fr)], FRs)], Nodes)
 
 ASSUME MaxCount <= TotalQuota
 
 -----------------------------------------------------------------------------
-(* The usage in a snapshot. A snapshot is a record: u[c][f] is the usage   *)
-(* of the ClusterQueue c for the flavor f, and gone is the set of the      *)
-(* Workloads that a simulation removed (SimulateWorkloadRemoval).          *)
+(* The usage in a snapshot. A snapshot is a record: u[c][fr] is the usage  *)
+(* of the ClusterQueue c for the flavor-resource pair fr, and gone is the  *)
+(* set of the Workloads that a simulation removed                          *)
+(* (SimulateWorkloadRemoval).                                              *)
 
 \* w has an entry in the scheduler cache.
 InCache(w) == grant[w] > 0
 
+\* The usage of the set S of cache entries for fr in the ClusterQueue c:
+\* the count of each entry times the request of one Pod. e is the state
+\* of the cache (SchedEnv).
+UsageIn(e, S, c, fr) ==
+    SumOver([v \in S |-> e.grant[v] * Req(v, fr[2])],
+            {v \in S : QueueOf(v) = c /\ e.flavor[v] = fr[1]})
+
 \* The usage of the ClusterQueues in the scheduler cache. A finished
 \* Workload has no entry.
 CacheUsage ==
-    [c \in CQs |-> [f \in Flavors |->
-        SumOver(grant, {w \in W : InCache(w) /\ QueueOf(w) = c /\ flavor[w] = f})]]
+    [c \in CQs |-> [fr \in FRs |->
+        UsageIn([grant |-> grant, flavor |-> flavor], {w \in W : InCache(w)}, c, fr)]]
 
 \* The snapshot of the cache at the start of a cycle.
 Snap0 == [u |-> CacheUsage, gone |-> {}]
 
-\* The usage of the node n for f in the snapshot usage u: for a Cohort, the
-\* usage of its children above their local quota (accumulateFromChild).
+\* The usage of the node n for fr in the snapshot usage u: for a Cohort,
+\* the usage of its children above their local quota
+\* (accumulateFromChild).
 RECURSIVE NodeUsage(_, _, _)
-NodeUsage(u, n, f) ==
-    IF n \in CQs THEN u[n][f]
-    ELSE SumOver([m \in Children(n) |-> Max(0, NodeUsage(u, m, f) - LQ[m][f])],
+NodeUsage(u, n, fr) ==
+    IF n \in CQs THEN u[n][fr]
+    ELSE SumOver([m \in Children(n) |-> Max(0, NodeUsage(u, m, fr) - LQ[m][fr])],
                  Children(n))
 
 \* The free local quota of n (LocalAvailable).
-LocalAvailable(u, n, f) == Max(0, LQ[n][f] - NodeUsage(u, n, f))
+LocalAvailable(u, n, fr) == Max(0, LQ[n][fr] - NodeUsage(u, n, fr))
 
-\* What the parent of the node n can give to n for f, if the parent has pa
-\* free: pa, capped by the borrowingLimit of n.
-ParentShare(u, n, f, pa) ==
-    LET bl == BorrowingLimitOf(n, f)
-        lq == LQ[n][f]
+\* What the parent of the node n can give to n for fr, if the parent has
+\* pa free: pa, capped by the borrowingLimit of n.
+ParentShare(u, n, fr, pa) ==
+    LET bl == BorrowingLimitOf(n, fr)
+        lq == LQ[n][fr]
     IN  IF HasLimit(bl)
-        THEN Min((SQ[n][f] - lq) - Max(0, NodeUsage(u, n, f) - lq) + LimitOf(bl), pa)
+        THEN Min((SQ[n][fr] - lq) - Max(0, NodeUsage(u, n, fr) - lq) + LimitOf(bl), pa)
         ELSE pa
 
-\* The capacity that the node n can still use for f (available): its free
+\* The capacity that the node n can still use for fr (available): its free
 \* local quota and what its parent can give (ParentShare).
 RECURSIVE AvailableOf(_, _, _)
-AvailableOf(u, n, f) ==
-    IF Parent(n) = NoParent THEN SQ[n][f] - NodeUsage(u, n, f)
-    ELSE LocalAvailable(u, n, f) + ParentShare(u, n, f, AvailableOf(u, Parent(n), f))
+AvailableOf(u, n, fr) ==
+    IF Parent(n) = NoParent THEN SQ[n][fr] - NodeUsage(u, n, fr)
+    ELSE LocalAvailable(u, n, fr) + ParentShare(u, n, fr, AvailableOf(u, Parent(n), fr))
 
 \* ClusterQueueSnapshot.Available: never below 0.
 \* @code: pkg/cache/scheduler.ClusterQueueSnapshot.Available
-Available(u, c, f) == Max(0, AvailableOf(u, c, f))
+Available(u, c, fr) == Max(0, AvailableOf(u, c, fr))
 
-\* The node n borrows if it gets val more (BorrowingWith).
-BorrowingWith(u, n, f, val) == SQ[n][f] < NodeUsage(u, n, f) + val
+\* The node n borrows if it gets val more of fr (BorrowingWith).
+BorrowingWith(u, n, fr, val) == SQ[n][fr] < NodeUsage(u, n, fr) + val
 
 RECURSIVE Climb(_, _, _, _)
-\* The height of the lowest subtree that fits val more of f for the
+\* The height of the lowest subtree that fits val more of fr for the
 \* ClusterQueue c, and if this subtree is smaller than the whole tree
 \* (FindHeightOfLowestSubtreeThatFits). The result is a pair.
 \* @code: pkg/scheduler/preemption/classical.FindHeightOfLowestSubtreeThatFits
-Climb(u, k, f, rem) ==
-    IF ~BorrowingWith(u, k, f, rem) THEN <<HeightOf(k), Parent(k) # NoParent>>
+Climb(u, k, fr, rem) ==
+    IF ~BorrowingWith(u, k, fr, rem) THEN <<HeightOf(k), Parent(k) # NoParent>>
     ELSE IF Parent(k) = NoParent THEN <<HeightOf(k), FALSE>>
-    ELSE Climb(u, Parent(k), f, rem - LocalAvailable(u, k, f))
+    ELSE Climb(u, Parent(k), fr, rem - LocalAvailable(u, k, fr))
 
-LowestSubtree(u, c, f, val) ==
-    IF ~BorrowingWith(u, c, f, val) \/ Parent(c) = NoParent
+LowestSubtree(u, c, fr, val) ==
+    IF ~BorrowingWith(u, c, fr, val) \/ Parent(c) = NoParent
     THEN <<0, Parent(c) # NoParent>>
-    ELSE Climb(u, Parent(c), f, val - LocalAvailable(u, c, f))
+    ELSE Climb(u, Parent(c), fr, val - LocalAvailable(u, c, fr))
 
 \* The state that the snapshot operators read besides the snapshot: the
 \* cache entries and the Evicted condition. The operators with the suffix
@@ -370,18 +417,25 @@ SchedEnv == [grant |-> grant, flavor |-> flavor, evicted |-> evicted]
 \* The snapshot without the usage of the Workloads in S.
 \* @code: pkg/cache/scheduler.Snapshot.SimulateWorkloadRemoval
 SimRemoveIn(e, sn, S) ==
-    [u    |-> [c \in CQs |-> [f \in Flavors |->
-                 sn.u[c][f] - SumOver(e.grant, {v \in S \ sn.gone :
-                                                  QueueOf(v) = c /\ e.flavor[v] = f})]],
+    [u    |-> [c \in CQs |-> [fr \in FRs |-> sn.u[c][fr] - UsageIn(e, S \ sn.gone, c, fr)]],
      gone |-> sn.gone \cup S]
 
 SimRemove(sn, S) == SimRemoveIn(SchedEnv, sn, S)
 
------------------------------------------------------------------------------
+-----------------------------------------------------------------------------------------------------------------------------------------------------
 (* The target search of the classical algorithm (PreemptionTargets), with  *)
 (* the quota tree of this spec. A search p is a record: the preemptor w,   *)
-(* the flavor f and the count n that need preemption. One resource and one *)
-(* PodSet: the flavor f is the only flavor resource that needs preemption. *)
+(* the flavor f, the count n, the resources need that need preemption      *)
+(* (frsNeedPreemption), and the resources req of the request that the      *)
+(* search must fit (requestedQuota, workloadUsage). The oracle of the      *)
+(* flavor assigner searches for one resource (need = req = {r}). The       *)
+(* planner searches for the whole assignment.                              *)
+
+\* The flavor-resource pairs that need preemption (frsNeedPreemption).
+NeedFRs(p) == {<<p.f, r>> : r \in p.need}
+
+\* The request of the search: fr -> the quantity for n Pods.
+ReqOf(p) == [fr \in {<<p.f, r>> : r \in p.req} |-> p.n * Req(p.w, fr[2])]
 
 \* The ancestors of the node n, from its parent to the root
 \* (PathParentToRoot).
@@ -401,30 +455,36 @@ LcaPos(c, d) ==
 
 Lca == [c \in CQs |-> [d \in CQs |-> LcaPos(c, d)]]
 
-\* The node n uses more than its subtree quota of f in the snapshot usage u
-\* (it is not IsWithinNominalInResources).
+\* The node n uses more than its subtree quota of fr in the snapshot usage
+\* u.
+OverNominal(u, n, fr) == SQ[n][fr] < NodeUsage(u, n, fr)
+
+\* The node n uses more than its quota in at least one pair of F (it is
+\* not IsWithinNominalInResources).
 \* @code: pkg/cache/scheduler.IsWithinNominalInResources
-OverNominal(u, n, f) == SQ[n][f] < NodeUsage(u, n, f)
+OverIn(u, n, F) == \E fr \in F : OverNominal(u, n, fr)
 
 \* The ClusterQueue d and each Cohort on its path below the ancestor a use
-\* more than their quota of f.
-BelowOver(u, d, a, f) ==
-    /\ OverNominal(u, d, f)
-    /\ \A k \in 1..(PosIn(Path[d], a) - 1) : OverNominal(u, Path[d][k], f)
+\* more than their quota in F.
+BelowOver(u, d, a, F) ==
+    /\ OverIn(u, d, F)
+    /\ \A k \in 1..(PosIn(Path[d], a) - 1) : OverIn(u, Path[d][k], F)
 
-RECURSIVE AdvAt(_, _, _, _, _)
-\* The hierarchical advantage and the remaining request of the search for
-\* n of f from the ClusterQueue c, after the first i ancestors of c. The
-\* advantage starts with the fit in the quota of c, and it stays once an
-\* ancestor fits the remaining request (QuantitiesFitInQuota). The result
-\* is a pair.
+RECURSIVE AdvAt(_, _, _, _)
+\* The hierarchical advantage and the remaining request of the search with
+\* the request Q (fr -> quantity) from the ClusterQueue c, after the first
+\* i ancestors of c. The advantage starts with the fit of all of Q in the
+\* quota of c, and it stays once an ancestor fits the remaining request
+\* (QuantitiesFitInQuota). The result is a pair.
 \* @code: pkg/cache/scheduler.QuantitiesFitInQuota
-AdvAt(u, c, f, n, i) ==
-    IF i = 0 THEN <<SQ[c][f] >= u[c][f] + n, Max(0, n - LocalAvailable(u, c, f))>>
-    ELSE LET prev == AdvAt(u, c, f, n, i - 1)
+AdvAt(u, c, Q, i) ==
+    IF i = 0
+    THEN <<\A fr \in DOMAIN Q : SQ[c][fr] >= u[c][fr] + Q[fr],
+           [fr \in DOMAIN Q |-> Max(0, Q[fr] - LocalAvailable(u, c, fr))]>>
+    ELSE LET prev == AdvAt(u, c, Q, i - 1)
              a    == Path[c][i]
-         IN  <<prev[1] \/ SQ[a][f] >= NodeUsage(u, a, f) + prev[2],
-               Max(0, prev[2] - LocalAvailable(u, a, f))>>
+         IN  <<prev[1] \/ \A fr \in DOMAIN Q : SQ[a][fr] >= NodeUsage(u, a, fr) + prev[2][fr],
+               [fr \in DOMAIN Q |-> Max(0, prev[2][fr] - LocalAvailable(u, a, fr))]>>
 
 \* The class of the ClusterQueue of the candidate t for the search p in
 \* the snapshot S0. The walk goes from the parent of the preemptor
@@ -443,8 +503,8 @@ ClassIn(e, p, t, S0) ==
         i == Lca[c][d]
     IN  IF d = c THEN "same"
         ELSE IF i = 0 \/ Setup.reclaim[c] = "Never" THEN "none"
-        ELSE IF ~BelowOver(S0.u, d, Path[c][i], p.f) THEN "none"
-        ELSE IF AdvAt(S0.u, c, p.f, p.n, i - 1)[1] THEN "hierarchy"
+        ELSE IF ~BelowOver(S0.u, d, Path[c][i], NeedFRs(p)) THEN "none"
+        ELSE IF AdvAt(S0.u, c, ReqOf(p), i - 1)[1] THEN "hierarchy"
         ELSE "priority"
 
 \* The bucket of the ClusterQueue of t is still valid in the snapshot S:
@@ -454,16 +514,22 @@ ClassIn(e, p, t, S0) ==
 BucketValidIn(e, p, t, S0, S) ==
     LET c == QueueOf(p.w)
         d == QueueOf(t)
-    IN  BelowOver(S.u, d, Path[c][Lca[c][d]], p.f)
+    IN  BelowOver(S.u, d, Path[c][Lca[c][d]], NeedFRs(p))
 
-\* The preemptor fits in the snapshot S: n is available to its
-\* ClusterQueue, and if the attempt does not allow borrowing (b = FALSE),
-\* the ClusterQueue does not borrow with n more.
+\* The preemptor fits in the snapshot S: each pair of the request is
+\* available to its ClusterQueue, and if the attempt does not allow
+\* borrowing (b = FALSE), the ClusterQueue does not borrow in any pair.
 \* @code: pkg/scheduler/preemption.workloadQuotaFits
 QuotaFitsIn(e, p, S, b) ==
-    LET c == QueueOf(p.w) IN
-    /\ b \/ ~BorrowingWith(S.u, c, p.f, p.n)
-    /\ p.n <= Available(S.u, c, p.f)
+    LET c == QueueOf(p.w)
+        Q == ReqOf(p)
+    IN  \A fr \in DOMAIN Q :
+            /\ b \/ ~BorrowingWith(S.u, c, fr, Q[fr])
+            /\ Q[fr] <= Available(S.u, c, fr)
+
+\* The candidate t uses a resource that needs preemption for p.
+\* @code: pkg/scheduler/preemption/classical.WorkloadUsesResources
+UsesNeeded(p, t) == \E r \in p.need : Req(t, r) > 0
 
 \* The search of the classical algorithm with the rules of this spec. The
 \* preemption policies, the maxPriorityThreshold of borrowWithinCohort and
@@ -473,6 +539,7 @@ QuotaFitsIn(e, p, S, b) ==
 \* @code: pkg/scheduler/preemption/classical.isAboveBorrowingThreshold
 \* @code: pkg/scheduler/preemption/classical.IsBorrowingWithinCohortForbidden
 \* @code: pkg/workload.Ordering.GetQueueOrderTimestamp
+\* @code: pkg/scheduler/preemption.queueUnderNominalInResourcesNeedingPreemption
 Classic == INSTANCE PreemptionTargets WITH
     Workloads         <- W,
     Preemptor         <- LAMBDA p : p.w,
@@ -484,16 +551,19 @@ Classic == INSTANCE PreemptionTargets WITH
     BorrowThresholdOf <- LAMBDA c : Setup.borrowThreshold[c],
     PrioOf            <- LAMBDA e, w : Prio(w),
     IsEvicted         <- LAMBDA e, w : e.evicted[w],
-    InSnap            <- LAMBDA e, p, t, S : e.grant[t] > 0 /\ t \notin S.gone /\ e.flavor[t] = p.f,
+    InSnap            <- LAMBDA e, p, t, S : /\ e.grant[t] > 0 /\ t \notin S.gone
+                                             /\ e.flavor[t] = p.f /\ UsesNeeded(p, t),
     Class             <- ClassIn,
     BucketValid       <- BucketValidIn,
     QuotaFits         <- QuotaFitsIn,
     Without           <- SimRemoveIn,
-    UnderNominal      <- LAMBDA e, p, S0 : Setup.nominal[QueueOf(p.w)][p.f] > S0.u[QueueOf(p.w)][p.f],
+    UnderNominal      <- LAMBDA e, p, S0 :
+                             \A fr \in NeedFRs(p) :
+                                 NominalOf(QueueOf(p.w), fr) > S0.u[QueueOf(p.w)][fr],
     env               <- SchedEnv
 
-\* The target sets of the classical search for n Pods of w in the flavor f,
-\* one for each order of the candidates; {} in the set means no targets.
+\* The target sets of the classical search p, one for each order of the
+\* candidates; {} in the set means no targets.
 \* @code: pkg/scheduler/preemption.Preemptor.getTargets
 \* @code: pkg/scheduler/preemption.classicalPreemptionStrategy
 \* @code: pkg/scheduler/preemption/classical.classifyPreemptionVariant
@@ -501,7 +571,11 @@ Classic == INSTANCE PreemptionTargets WITH
 \* @code: pkg/scheduler/preemption/classical.cacheCandidateIterator.advanceToEligible
 \* @code: pkg/scheduler/preemption.PreemptionStrategy.searchTargets
 \* @code: pkg/scheduler/preemption.fillBackWorkloads
-TargetSets(sn, w, f, n) == Classic!TargetSets([w |-> w, f |-> f, n |-> n], sn)
+TargetSets(sn, p) == Classic!TargetSets(p, sn)
+
+\* The search of the oracle for n Pods of w in the flavor f and the
+\* resource r: only this pair needs preemption and must fit.
+OracleSearch(w, f, n, r) == [w |-> w, f |-> f, n |-> n, need |-> {r}, req |-> {r}]
 
 -----------------------------------------------------------------------------
 (* The flavor assigner (pkg/scheduler/flavorassigner).                     *)
@@ -515,35 +589,63 @@ ReclaimM  == 3
 FitM      == 4
 PreemptModes == {PreemptM, ReclaimM}
 
-\* An assignment: the flavor, the Pod count, the mode, the borrowing level
-\* and the preemption targets.
-Asg(w, f, n, m, b, T) == [w |-> w, f |-> f, n |-> n, mode |-> m, borrow |-> b, targets |-> T]
+\* The result for one resource of a flavor: the mode, the borrowing level,
+\* and the targets that the oracle found.
+RAsg(m, b, T) == [mode |-> m, borrow |-> b, targets |-> T]
 
-\* The result of the preemption oracle for the flavor f
-\* (PreemptionOracle.SimulatePreemption): one result for each order of the
-\* candidates. strict: no targets give NoFit, not NoCandidates (the call
-\* for canPreemptWithinClusterQueue).
+\* An assignment: the flavor, the Pod count, the mode, the borrowing level,
+\* the result for each requested resource (res, r -> RAsg) and the
+\* preemption targets. The mode is the worst mode of the resources, and the
+\* borrowing level is the deepest one (evaluateFlavorResources).
+Asg(w, f, n, m, b, R, T) ==
+    [w |-> w, f |-> f, n |-> n, mode |-> m, borrow |-> b, res |-> R, targets |-> T]
+
+\* The result of the preemption oracle for n Pods of w in the flavor f and
+\* the resource r (PreemptionOracle.SimulatePreemption): one result for
+\* each order of the candidates. strict: no targets give NoFit, not
+\* NoCandidates (the call for canPreemptWithinClusterQueue).
 \* @code: pkg/scheduler/preemption.PreemptionOracle.SimulatePreemption
-Oracle(sn, w, f, n, strict) ==
-    LET c == QueueOf(w) IN
-    {IF T = {}
-     THEN Asg(w, f, n, IF strict THEN NoFitM ELSE NoCandM, LowestSubtree(sn.u, c, f, n)[1], {})
-     ELSE Asg(w, f, n, IF \E v \in T : QueueOf(v) = c THEN PreemptM ELSE ReclaimM,
-              LowestSubtree(SimRemove(sn, T).u, c, f, n)[1], T)
-     : T \in TargetSets(sn, w, f, n)}
+Oracle(sn, w, f, n, r, strict) ==
+    LET c  == QueueOf(w)
+        fr == <<f, r>>
+        v  == n * Req(w, r)
+    IN  {IF T = {}
+         THEN RAsg(IF strict THEN NoFitM ELSE NoCandM, LowestSubtree(sn.u, c, fr, v)[1], {})
+         ELSE RAsg(IF \E x \in T : QueueOf(x) = c THEN PreemptM ELSE ReclaimM,
+                   LowestSubtree(SimRemove(sn, T).u, c, fr, v)[1], T)
+         : T \in TargetSets(sn, OracleSearch(w, f, n, r))}
 
-\* The possible results for n Pods of w in the flavor f (fitsResourceQuota).
+\* The possible results for n Pods of w in the flavor f and the resource r
+\* (fitsResourceQuota).
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.fitsResourceQuota
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.fitsMaxCapacity
-FlavorResults(sn, w, f, n) ==
+ResResults(sn, w, f, n, r) ==
     LET c  == QueueOf(w)
-        hb == LowestSubtree(sn.u, c, f, n)
-    IN  IF n > PotentialAvailable[c][f] THEN {Asg(w, f, n, NoFitM, 0, {})}
-        ELSE IF n <= Available(sn.u, c, f) THEN {Asg(w, f, n, FitM, hb[1], {})}
-        ELSE IF Setup.nominal[c][f] >= n \/ hb[2] \/ Setup.borrowWithin[c]
-             THEN Oracle(sn, w, f, n, FALSE)
-        ELSE IF Setup.withinCQ[c] # "Never" THEN Oracle(sn, w, f, n, TRUE)
-        ELSE {Asg(w, f, n, NoFitM, hb[1], {})}
+        fr == <<f, r>>
+        v  == n * Req(w, r)
+        hb == LowestSubtree(sn.u, c, fr, v)
+    IN  IF v > PotentialAvailable[c][fr] THEN {RAsg(NoFitM, 0, {})}
+        ELSE IF v <= Available(sn.u, c, fr) THEN {RAsg(FitM, hb[1], {})}
+        ELSE IF NominalOf(c, fr) >= v \/ hb[2] \/ Setup.borrowWithin[c]
+             THEN Oracle(sn, w, f, n, r, FALSE)
+        ELSE IF Setup.withinCQ[c] # "Never" THEN Oracle(sn, w, f, n, r, TRUE)
+        ELSE {RAsg(NoFitM, hb[1], {})}
+
+\* The resources whose quota the flavor assigner checks for w: all the
+\* resources that w requests. It is a named guard.
+CheckedRes(w) == ReqRes(w)
+
+\* The possible results for n Pods of w in the flavor f: one result for
+\* each resource, combined (evaluateFlavorResources). The flavor needs what
+\* its worst resource needs: the worst preemption mode and the deepest
+\* borrowing level, each one alone (pr-18823). The resource with the worst
+\* mode decides the mode of the flavor.
+\* @code: pkg/scheduler/flavorassigner.FlavorAssigner.evaluateFlavorResources
+FlavorResults(sn, w, f, n) ==
+    LET R  == CheckedRes(w)
+        RR == [r \in R |-> ResResults(sn, w, f, n, r)]
+    IN  {Asg(w, f, n, MinSet({g[r].mode : r \in R}), MaxSet({g[r].borrow : r \in R}), g, {}) :
+            g \in {g \in [R -> UNION {RR[r] : r \in R}] : \A r \in R : g[r] \in RR[r]}}
 
 \* The scan goes on to the next flavor (shouldTryNextFlavor).
 \* @code: pkg/scheduler/flavorassigner.shouldTryNextFlavor
@@ -563,7 +665,7 @@ IsPreferred(a, b) ==
     ELSE a.borrow < b.borrow
 
 \* The assignment without a flavor (worstGranularMode).
-NoAsg(w, n) == Asg(w, NoFlavor, n, NoFitM, 1000, {})
+NoAsg(w, n) == Asg(w, NoFlavor, n, NoFitM, 1000, [r \in {} |-> 0], {})
 
 \* The scan of the flavors fl (a sequence) from the position i, with the
 \* best assignment so far (findFlavorForPodSets, updateBestAssignment).
@@ -574,6 +676,35 @@ ScanFrom(sn, w, n, fl, i, best) ==
                 ELSE ScanFrom(sn, w, n, fl, i + 1,
                               IF IsPreferred(a, best) THEN a ELSE best)
                 : a \in FlavorResults(sn, w, fl[i], n)}
+
+\* The resources of the assignment a in the mode Preempt
+\* (flavorResourcesNeedPreemption). The mode Preempt of a resource also
+\* covers NoCandidates (preemptionMode.flavorAssignmentMode).
+\* @code: pkg/scheduler/preemption.flavorResourcesNeedPreemption
+NeedRes(a) == {r \in DOMAIN a.res : a.res[r].mode \in {NoCandM} \cup PreemptModes}
+
+\* The search of the planner for the assignment a: the resources in the
+\* mode Preempt need preemption, and the search must fit all the
+\* requested resources (buildContext).
+\* @code: pkg/scheduler/preemption.Preemptor.buildContext
+PlanSearch(a) ==
+    [w |-> a.w, f |-> a.f, n |-> a.n, need |-> NeedRes(a), req |-> CheckedRes(a.w)]
+
+\* The plan of the assignment a (nativePlanner.Plan): an assignment in the
+\* mode Preempt gets the targets of the search of the whole assignment.
+\* With one requested resource, this search is the search of the oracle,
+\* and the candidate order is the same, so the targets are the targets of
+\* the oracle. Without targets, the entry is NoCandidates (blockPreempt).
+\* @code: pkg/scheduler/assignment/native.nativePlanner.Plan
+PlanOf(sn, a) ==
+    LET p == PlanSearch(a) IN
+    IF a.mode \in {NoFitM, FitM} THEN {a}
+    ELSE IF p.need = p.req /\ Cardinality(p.req) = 1
+    THEN {[a EXCEPT !.targets = a.res[CHOOSE r \in p.req : TRUE].targets]}
+    ELSE {[a EXCEPT !.targets = T,
+                    !.mode    = IF T = {} THEN NoCandM
+                                ELSE IF a.mode = NoCandM THEN PreemptM ELSE a.mode]
+          : T \in TargetSets(sn, p)}
 
 \* The plan can admit w now or after the preemptions (Plan.CanFit).
 \* @code: pkg/scheduler/assignment.Plan.CanFit
@@ -598,7 +729,8 @@ Search(pf, lo, hi) ==
 \* @code: pkg/scheduler/flavorassigner.PodSetReducer.Reduce
 Plans(sn, w, fl) ==
     LET delta  == CountOf(w) - ReduceFloor(w)
-        PS(i)  == ScanFrom(sn, w, CountOf(w) - i, fl, 1, NoAsg(w, CountOf(w) - i))
+        PS(i)  == UNION {PlanOf(sn, a) :
+                             a \in ScanFrom(sn, w, CountOf(w) - i, fl, 1, NoAsg(w, CountOf(w) - i))}
     IN  UNION {IF CanFit(p0) \/ delta = 0 THEN {p0}
                ELSE {LET idx == Search(pf, 0, delta + 1)
                      IN  IF idx > delta THEN p0 ELSE pf[idx]
@@ -655,19 +787,26 @@ Orders(E) ==
 \* booked in the snapshot, the Workloads that earlier entries preempt
 \* (preemptedWorkloads), and the entries that the scheduler assumes.
 Acc0 == [base      |-> CacheUsage,
-         booked    |-> [c \in CQs |-> [f \in Flavors |-> 0]],
+         booked    |-> [c \in CQs |-> [fr \in FRs |-> 0]],
          preempted |-> {},
          admit     |-> {}]
 
 \* The snapshot with the booked usage.
 SnapOf(acc) ==
-    [u    |-> [c \in CQs |-> [f \in Flavors |-> acc.base[c][f] + acc.booked[c][f]]],
+    [u    |-> [c \in CQs |-> [fr \in FRs |-> acc.base[c][fr] + acc.booked[c][fr]]],
      gone |-> {}]
 
-\* The cycle books q Pods for the entry e (bookUsage, AddUsage).
+\* The usage of the assignment e: fr -> the quantity for its count, for
+\* each resource that the flavor assigner assigned
+\* (Assignment.Usage.Quota.Assigned).
+UsageOf(e) == [fr \in {<<e.f, r>> : r \in CheckedRes(e.w)} |-> e.n * Req(e.w, fr[2])]
+
+\* The cycle books the usage U (fr -> quantity) of the entry e (bookUsage,
+\* AddUsage).
 \* @code: pkg/scheduler.bookUsage
-Book(acc, e, q) ==
-    [acc EXCEPT !.booked[QueueOf(e.w)][e.f] = @ + q]
+Book(acc, e, U) ==
+    [acc EXCEPT !.booked[QueueOf(e.w)] =
+        [fr \in FRs |-> acc.booked[QueueOf(e.w)][fr] + (IF fr \in DOMAIN U THEN U[fr] ELSE 0)]]
 
 \* The Workloads that the fit check of the entry e removes from the
 \* snapshot (simulatePreemptions): the targets of the earlier entries and
@@ -681,19 +820,24 @@ FitsRemoves(acc, e) == acc.preempted \cup e.targets
 \* @code: pkg/scheduler.fits
 \* @code: pkg/cache/scheduler.ClusterQueueSnapshot.Fits
 FitsNow(acc, e) ==
-    e.n <= Available(SimRemove(SnapOf(acc), FitsRemoves(acc, e)).u, QueueOf(e.w), e.f)
+    LET u == SimRemove(SnapOf(acc), FitsRemoves(acc, e)).u
+        U == UsageOf(e)
+    IN  \A fr \in DOMAIN U : U[fr] <= Available(u, QueueOf(e.w), fr)
 
 \* The quota that an entry in the mode Preempt without targets reserves in
 \* the snapshot (quotaResourcesToReserve).
 \* @code: pkg/scheduler.quotaResourcesToReserve
 ToReserve(acc, e) ==
-    LET c   == QueueOf(e.w)
-        use == SnapOf(acc).u[c][e.f]
-        nom == Setup.nominal[c][e.f]
-        bl  == BorrowingLimitOf(c, e.f)
-    IN  IF e.borrow > 0
-        THEN IF HasLimit(bl) THEN Max(0, Min(e.n, nom + LimitOf(bl) - use)) ELSE e.n
-        ELSE Max(0, Min(e.n, nom - use))
+    LET c == QueueOf(e.w)
+        U == UsageOf(e)
+        Res1(fr) ==
+            LET use == SnapOf(acc).u[c][fr]
+                nom == NominalOf(c, fr)
+                bl  == BorrowingLimitOf(c, fr)
+            IN  IF e.borrow > 0
+                THEN IF HasLimit(bl) THEN Max(0, Min(U[fr], nom + LimitOf(bl) - use)) ELSE U[fr]
+                ELSE Max(0, Min(U[fr], nom - use))
+    IN  [fr \in DOMAIN U |-> Res1(fr)]
 
 \* An entry in the mode Preempt has no targets (blockPreempt). The cycle
 \* reserves capacity unless the ClusterQueue can always reclaim
@@ -708,9 +852,9 @@ Unreclaimable(acc, e) ==
 AfterAssignment(acc, a, deferred) ==
     IF a.mode = NoFitM THEN acc
     ELSE IF a.mode = NoCandM THEN Unreclaimable(acc, a)
-    ELSE IF deferred THEN Book(acc, a, a.n)
+    ELSE IF deferred THEN Book(acc, a, UsageOf(a))
     ELSE IF a.targets \cap acc.preempted # {} \/ ~FitsNow(acc, a) THEN acc
-    ELSE LET a1 == [Book(acc, a, a.n) EXCEPT !.preempted = @ \cup a.targets]
+    ELSE LET a1 == [Book(acc, a, UsageOf(a)) EXCEPT !.preempted = @ \cup a.targets]
          IN  IF a.mode = FitM THEN [a1 EXCEPT !.admit = @ \cup {a}] ELSE a1
 
 \* The targets of e overlap with the targets of an earlier entry. The
@@ -921,17 +1065,18 @@ TypeOK ==
 \* Origin: upstream intent (the quota of a Cohort is the sum of what its
 \* members lend; Available is never above the free quota).
 CohortQuotaSafety ==
-    \A n \in Nodes, f \in Flavors :
-        Parent(n) = NoParent => NodeUsage(CacheUsage, n, f) <= SQ[n][f]
+    \A n \in Nodes, fr \in FRs :
+        Parent(n) = NoParent => NodeUsage(CacheUsage, n, fr) <= SQ[n][fr]
 
 \* A node never uses more than its subtree quota plus its borrowingLimit.
 \* Origin: upstream intent (the API of borrowingLimit: "the max amount of
 \* quota for the [flavor, resource] combination that this ClusterQueue is
 \* allowed to borrow from the unused quota of other ClusterQueues").
 BorrowingLimitSafety ==
-    \A n \in Nodes, f \in Flavors :
-        Parent(n) # NoParent /\ HasLimit(Setup.borrowingLimit[n][f]) =>
-            NodeUsage(CacheUsage, n, f) <= SQ[n][f] + LimitOf(Setup.borrowingLimit[n][f])
+    \A n \in Nodes, fr \in FRs :
+        LET bl == Setup.borrowingLimit[n][fr[1]][fr[2]] IN
+        Parent(n) # NoParent /\ HasLimit(bl) =>
+            NodeUsage(CacheUsage, n, fr) <= SQ[n][fr] + LimitOf(bl)
 
 \* The other ClusterQueues of a tree never use the quota that a
 \* ClusterQueue does not lend (nominal - lendingLimit). This form does not
@@ -939,18 +1084,17 @@ BorrowingLimitSafety ==
 \* Origin: upstream intent (the API of lendingLimit: "the max amount of
 \* unused quota for the [flavor, resource] combination that this
 \* ClusterQueue can lend to other ClusterQueues in the same Cohort").
-\* The quota that the ClusterQueue c does not lend for f, read from the
+\* The quota that the ClusterQueue c does not lend for fr, read from the
 \* setup: nominal - lendingLimit, or 0 without a lendingLimit.
-Kept(c, f) ==
-    IF HasLimit(Setup.lendingLimit[c][f])
-    THEN Max(0, Setup.nominal[c][f] - LimitOf(Setup.lendingLimit[c][f]))
-    ELSE 0
+Kept(c, fr) ==
+    LET ll == Setup.lendingLimit[c][fr[1]][fr[2]] IN
+    IF HasLimit(ll) THEN Max(0, NominalOf(c, fr) - LimitOf(ll)) ELSE 0
 
 LendingLimitSafety ==
-    \A c \in CQs, f \in Flavors :
-        SumOver([d \in (TreeOf(c) \cap CQs) \ {c} |-> CacheUsage[d][f]],
+    \A c \in CQs, fr \in FRs :
+        SumOver([d \in (TreeOf(c) \cap CQs) \ {c} |-> CacheUsage[d][fr]],
                 (TreeOf(c) \cap CQs) \ {c})
-            <= TreeNominal(c, f) - Kept(c, f)
+            <= TreeNominal(c, fr) - Kept(c, fr)
 
 \* A cache entry has a flavor and a count between minCount and count.
 \* Origin: upstream intent (KEP-420, partial admission: "the number of
