@@ -20,6 +20,9 @@ EXTENDS Preemption
 \* The priority of a Workload: its number ("w1" has priority 1).
 PrioByName(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 3 [] w = "w4" -> 4
 
+\* The priorities of the open finding P2: w1 below w3 below w2.
+PrioLoop(w) == CASE w = "w1" -> 0 [] w = "w2" -> 4 [] w = "w3" -> 3 [] w = "w4" -> 4
+
 \* All Workloads have the same priority.
 PrioSame(w) == 1
 
