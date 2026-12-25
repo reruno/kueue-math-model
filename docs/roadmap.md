@@ -15,7 +15,7 @@ the level below it.
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 14 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 7 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
-| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, and keep the contract? | In progress: 1 open finding (S1, the same code as in `Scheduler`), 6 model limits (`docs/preemption.md`). |
+| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 3 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`), 8 model limits (`docs/preemption.md`). |
 
 ### Level 1: the contract (done)
 
@@ -582,10 +582,20 @@ lowers the admitted count. `MCLifecycle.witness-shrink-admission.cfg`
 shows that the contract reaches the step.
 
 The split with `Scheduler`: `Scheduler` has the flavor assigner, the
-quota tree and the limits, and it takes any minimal target set.
-`Preemption` has one flavor and one Cohort level, and it has the real
-target rules. Both specs model the same fit check of `processEntry`, so
-both have the open finding S1.
+quota tree and the limits. `Preemption` has one flavor and one Cohort
+level, the eviction writes, partial preemption, Fair Sharing and priority
+changes. Both specs use the classical target search of the shared module
+`tla-plus/PreemptionTargets.tla`: each spec gives the classes of the
+ClusterQueues, the bucket check and the fit from its own quota tree. Both
+specs model the same fit check of `processEntry`, so both have the open
+finding S1.
+
+Priority changes: the effective priority (`spec.priority` and, with the
+gate `PriorityBoost`, `spec.priorityBoost`) is state in `Preemption`. The
+job reconciler, the WorkloadPriorityClass reconciler or an external
+controller (KEP-7990) changes it between two cycles, a bounded number of
+times. `PreemptionsStop` checks that a finite number of changes starts
+only a finite number of preemptions.
 
 Not done yet:
 
@@ -600,9 +610,17 @@ Not done yet:
   with partial preemption, and Admission Fair Sharing (the design note
   is in `docs/preemption.md`).
 - The preemption limits and a hierarchical Cohort.
-- The real target rules in `Scheduler` (model limit 2 of `Scheduler`):
-  move the operators of the target search to a shared module when
-  `Scheduler` uses them (rule 4).
+- The target search in `Scheduler`: done for the classical algorithm
+  (the shared module `PreemptionTargets`). Not done: the
+  `maxPriorityThreshold` and the policy `LowerOrNewerEqualPriority` in
+  `Setup`, fair sharing and partial preemption in `Scheduler`, and a
+  hierarchical Cohort in `Preemption`.
+- Priority changes in `Scheduler`, and the gate
+  `PrioritizePreemptorWorkloads` (Alpha, off).
+- The inadmissible list in `Preemption`: the head of a ClusterQueue is
+  any pending Workload now. With priority changes in a Cohort, this
+  superset gives a false loop, so those configurations do not check
+  `PreemptionsStop` (`docs/preemption.md`, "The open finding P2").
 
 ### Level 3: TAS (in progress)
 

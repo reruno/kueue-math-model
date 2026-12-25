@@ -182,6 +182,17 @@ NoCohortBorrowing ==
     \A k \in Cohorts, f \in Flavors :
         Parent(k) # NoParent => NodeUsage(CacheUsage, k, f) <= SQ[k][f]
 
+\* The preemption oracle reclaims quota from another ClusterQueue, and a
+\* target has the variant HierarchicalReclaim: the preemptor fits in its
+\* own nominal quota (collectHierarchicalReclaimCQs).
+NoHierarchyTarget ==
+    ~\E w \in W :
+        /\ Queued(w)
+        /\ \E a \in Nominations(w) :
+               /\ a.mode = ReclaimM
+               /\ \E t \in a.targets :
+                      Classic!Variant([w |-> w, f |-> a.f, n |-> a.n], t, Snap0) = "Hierarchy"
+
 \* One cycle admits two Workloads. It is an action property.
 NoTwoAdmissionsInOneCycle ==
     [][Cardinality({w \in W : grant[w] = 0 /\ grant'[w] > 0}) <= 1]_vars

@@ -35,13 +35,17 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         exit
       }
       # The findings of Preemption: S1 of Scheduler, in the operator
-      # ReserveFits, and P1. Preemption does not extend Controllers, so it
-      # has none of the other findings. P1 is a preemption loop: it breaks
-      # only PreemptionsStop, and only with Fair Sharing and the strategy
-      # LessThanInitialShare.
+      # ReserveFits, P1 and P2. Preemption does not extend Controllers, so
+      # it has none of the other findings. P1 and P2 are preemption loops:
+      # they break only PreemptionsStop. P1 needs Fair Sharing and the
+      # strategy LessThanInitialShare. P2 needs the classical preemption,
+      # a Cohort, reclaimWithinCohort Any, and the priority order of
+      # PrioLoop (fixed, or reached by priority changes).
       if (FILENAME ~ /MCPreemption/) {
         if (ov["ReserveFits"] != "ReserveFitsWithTargets") f = f " S1"
         if (c["FairSharing"] == "TRUE" && ov["FsStrategies"] != "StrategiesFinal" && stop) f = f " P1"
+        if (c["FairSharing"] != "TRUE" && c["ReclaimPolicy"] == "\"Any\"" && ov["CQOf"] != "CQOfOne" &&
+            (ov["Prio"] == "PrioLoop" || c["PrioBudget"] != "0") && stop) f = f " P2"
         print f
         exit
       }

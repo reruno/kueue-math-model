@@ -16,4 +16,12 @@ SumOver(f, S) ==
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a < b THEN b ELSE a
 
+\* The range of a sequence.
+Range(s) == {s[i] : i \in DOMAIN s}
+
+\* The sequences that list each element of the finite set S once.
+Perms(S) ==
+    LET n == Cardinality(S)
+    IN  {s \in [1..n -> S] : \A i, k \in 1..n : i # k => s[i] # s[k]}
+
 =============================================================================

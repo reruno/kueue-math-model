@@ -32,6 +32,11 @@
 (*   - The eviction write of each target (IssueEviction), the write of the *)
 (*     retained count of a partial target (IssuePartial), and the          *)
 (*     preemptor that stays at the head of its ClusterQueue (sticky).      *)
+(*   - Priority changes: the job reconciler or the WorkloadPriorityClass   *)
+(*     reconciler writes a new spec.priority (UpdatePriority), or an       *)
+(*     external controller writes spec.priorityBoost (BoostPriority, gate  *)
+(*     PriorityBoost). The new effective priority applies from the next    *)
+(*     cycle to the entry order, the policies and the candidate order.     *)
 (*   - The job reconciler stops the Job of a target and releases its quota *)
 (*     (the steps of the contract). For a partial target, the job          *)
 (*     reconciler evicts the Pods above the retained count (ReclaimPod),   *)
@@ -57,7 +62,9 @@
 (*     Workload has one PodSet and its own batch/v1 Job. The Scheduler     *)
 (*     spec models the flavor assignment and the Cohort quota in depth;    *)
 (*     this spec keeps its own small quota operators (SimTotal,            *)
-(*     SimCQUsage, QuotaFits).                                             *)
+(*     SimCQUsage, QuotaFits). The classical target search is in the       *)
+(*     shared module PreemptionTargets (Classic), which Scheduler also     *)
+(*     uses. This spec gives it the classes of a one-level Cohort.         *)
 (*   - The snapshot of the search is a function: the usage of each         *)
 (*     Workload in it. A removed Workload has the usage 0, and a partial   *)
 (*     target has its retained count (SimulateWorkloadRemoval with a       *)
@@ -74,7 +81,14 @@
 (*     the inadmissible list of BestEffortFIFO, which skips a Workload     *)
 (*     until a requeue trigger. A cycle can also leave out a ClusterQueue  *)
 (*     (HeadSets). All Workloads exist in Init, so this also covers a      *)
-(*     Workload that a user creates later.                                 *)
+(*     Workload that a user creates later. The head does not follow the    *)
+(*     priority. For a safety property, this is a superset. For            *)
+(*     PreemptionsStop, it can give a false loop: a low priority head      *)
+(*     while a higher priority Workload waits in the active queue. Check   *)
+(*     each loop against the inadmissible list of Kueue.                   *)
+(*   - A run has at most PrioBudget priority changes, each one between two *)
+(*     cycles (see "Priority changes" below). PrioBudget = 0 gives fixed   *)
+(*     priorities.                                                         *)
 (*   - The condition PartiallyPreempted is not a variable: it is True      *)
 (*     while a retained count is pending (see retained).                   *)
 (*                                                                         *)
@@ -102,6 +116,16 @@
 (*       issue #21486 (setup 2). Override: FsStrategies <- StrategiesFinal *)
 (*       (the workaround of the issue), or no PreemptionsStop.             *)
 (*       Configuration: finding-fair-share-loop.                           *)
+(*   P2. Classical preemption with reclaimWithinCohort Any: w1 (low        *)
+(*       priority) reclaims the quota that w2 (high priority, another      *)
+(*       ClusterQueue) borrows, by its hierarchical advantage. w3 (middle  *)
+(*       priority, the ClusterQueue of w1) preempts w1 and needs to        *)
+(*       borrow. w2 goes before w3 in the next cycle and takes the freed   *)
+(*       quota. w3 has no candidates and is inadmissible, so w1 is the     *)
+(*       head again. It breaks PreemptionsStop. The loop needs no priority *)
+(*       change: the priority order w1 < w3 < w2 is enough. Override: no   *)
+(*       PreemptionsStop in a configuration that can reach this order.     *)
+(*       Configuration: finding-reclaim-any-loop.                          *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors; 3 and 6 also add some):       *)
 (*   1. One Cohort with one level, no borrowing limit, no lending limit,   *)
@@ -139,6 +163,11 @@
 (*      on). No FairSharingRefill (Alpha, off), no Fair Sharing together   *)
 (*      with partial preemption. The candidates have no reservation time   *)
 (*      and no UID: TLC checks every order with the same key (FsOrders).   *)
+(*   8. Priority changes: at most PrioBudget changes in a run, to values   *)
+(*      of PrioValues, and only between two cycles and after the eviction  *)
+(*      writes. A change in a cycle has the same effect, because a cycle   *)
+(*      uses its snapshot. No Pod PriorityClass (Kueue does not update     *)
+(*      it) and no PrioritizePreemptorWorkloads (Alpha, off).              *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
@@ -153,6 +182,12 @@
 (* Fair Sharing (fairSharing in the Kueue configuration): the constant     *)
 (* FairSharing; the configurations check both values. The FairSharing*     *)
 (* gates of model limit 7 (Beta, on) are on.                               *)
+(* PriorityBoost (Alpha, off): the constant PriorityBoost (BoostPriority). *)
+(* WorkloadPriorityClassWatchesWorkloads (Beta, on): the                   *)
+(* WorkloadPriorityClass reconciler also writes the class value back after *)
+(* a direct edit of spec.priority (UpdatePriority covers both writes).     *)
+(* PrioritizePreemptorWorkloads (Alpha, off): not modeled; with it, a      *)
+(* priority change (a new generation) ends IsPreemptor of the preemptor.   *)
 (* Wiki (background; the code is the truth):                               *)
 (*   https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/preemption.md *)
 (*                                                                         *)
@@ -185,8 +220,10 @@ CONSTANTS
                       \* LocalQueue).
     Nominal(_),       \* Nominal(c): the nominal quota of the ClusterQueue c,
                       \* in Pods.
-    Prio(_),          \* Prio(w): the effective priority of w (the model
-                      \* uses only priorities in Nat).
+    Prio(_),          \* Prio(w): the effective priority of w when the
+                      \* Workload is created (the model uses only
+                      \* priorities in Nat). The variable prio holds the
+                      \* current value.
     Rank(_),          \* Rank(w): the queue order timestamp of w (the
                       \* creation time). A lower rank is older.
     MaxCount,         \* The largest Pod count of one Workload.
@@ -214,10 +251,16 @@ CONSTANTS
                       \* the fair-sharing entry order.
     Weight(_),        \* Weight(c): spec.fairSharing.weight of the
                       \* ClusterQueue c (default 1).
-    FsStrategies      \* fairSharing.preemptionStrategies of the
+    FsStrategies,     \* fairSharing.preemptionStrategies of the
                       \* Configuration, as a sequence of
                       \* "LessThanOrEqualToFinalShare" and
                       \* "LessThanInitialShare" (parseStrategies).
+    PrioValues,       \* The effective priorities that a change of the
+                      \* priority can set (UpdatePriority, BoostPriority).
+    PrioBudget,       \* The largest number of priority changes in a run.
+                      \* 0: the priorities never change.
+    PriorityBoost     \* The feature gate PriorityBoost (Alpha, off): the
+                      \* effective priority adds spec.priorityBoost.
 
 ASSUME
     /\ Workloads # {} /\ CQs # {}
@@ -237,6 +280,7 @@ ASSUME
     /\ FsStrategies \in {<<"LessThanOrEqualToFinalShare", "LessThanInitialShare">>,
                          <<"LessThanOrEqualToFinalShare">>, <<"LessThanInitialShare">>}
     /\ ~(FairSharing /\ PartialPreemption)
+    /\ PrioValues \subseteq Nat /\ PrioBudget \in Nat /\ PriorityBoost \in BOOLEAN
 
 \* The value of issuer, of sticky[c] and of Elastic when they name no
 \* Workload.
@@ -267,6 +311,13 @@ VARIABLES
                 \* partialPreemption.retainedCount: the count that a
                 \* partial preemption asked w to shrink to; 0 if unset.
                 \* Kueue only lowers it, and it goes with the admission.
+    prio,       \* prio[w]: the effective priority of w
+                \* (priority.EffectivePriority): spec.priority, plus
+                \* spec.priorityBoost if the gate PriorityBoost is on.
+    \* The bound of the model on the priority changes.
+    \* @writes: none: the model counts the priority changes, so that a run
+    \*       has a finite number of them.
+    prioChanges, \* prioChanges: the number of priority changes so far.
     \* The Job object.
     \* @writes: api batch/Job
     suspended,  \* suspended[w]: the Job of w is stopped (Job.IsSuspended).
@@ -305,7 +356,8 @@ wlVars    == <<count, reserved, admission, admitted, evicted, finished>>
 jobVars   == <<suspended, jobDone, running>>
 cycleVars == <<cycle, booked, cyclePreempted>>
 schedVars == <<cycleVars, issuing, issuer, sticky>>
-vars      == <<wlVars, retained, jobVars, schedVars>>
+prioVars  == <<prio, prioChanges>>
+vars      == <<wlVars, retained, jobVars, schedVars, prioVars>>
 
 \* The contract. The quota of the contract is the nominal quota of the
 \* Cohort. The facts that this spec does not change have their initial
@@ -333,14 +385,6 @@ Pending(w) == Contract!Pending(w)
 \* while it has a reservation and is not finished (an evicted Workload
 \* keeps it until the release).
 ChargeFn == [w \in Workloads |-> Contract!Charge(w)]
-
-\* The range of a sequence.
-Range(s) == {s[i] : i \in DOMAIN s}
-
-\* The sequences that list each element of the finite set S once.
-Perms(S) ==
-    LET n == Cardinality(S)
-    IN  {s \in [1..n -> S] : \A i, k \in 1..n : i # k => s[i] # s[k]}
 
 \* There is a Cohort: the ClusterQueues have a parent (HasParent).
 HasParent == Cardinality(CQs) > 1
@@ -399,20 +443,30 @@ SnapOf(M) ==
 \* @code: pkg/cache/scheduler.Snapshot.RemoveWorkload
 Without(S, R) == [v \in Workloads |-> IF v \in R THEN 0 ELSE S[v]]
 
+\* The state that the snapshot operators read besides the snapshot: the
+\* counts and the entries of this cycle that booked their usage. The
+\* operators with the suffix In take it as an argument, so that the target
+\* search of PreemptionTargets can use them (Classic).
+SearchEnv == [count |-> count, booked |-> booked]
+
 \* The usage of the ClusterQueue c in the snapshot S, plus the usage that
 \* the entries of this cycle booked.
 \* @code: pkg/cache/scheduler.Snapshot.AddUsage
-SimCQUsage(c, S) ==
+SimCQUsageIn(e, c, S) ==
     SumOver(S, {v \in Workloads : CQOf(v) = c})
-    + SumOver(count, {v \in booked : CQOf(v) = c})
+    + SumOver(e.count, {v \in e.booked : CQOf(v) = c})
+
+SimCQUsage(c, S) == SimCQUsageIn(SearchEnv, c, S)
 
 \* The usage of the Cohort in the same snapshot.
-SimTotal(S) == SumOver(S, Workloads) + SumOver(count, booked)
+SimTotalIn(e, S) == SumOver(S, Workloads) + SumOver(e.count, e.booked)
 
 \* The ClusterQueue c uses more than its nominal quota in the snapshot S
 \* (it is not IsWithinNominalInResources).
 \* @code: pkg/cache/scheduler.IsWithinNominalInResources
-BorrowingCQ(c, S) == SimCQUsage(c, S) > Nominal(c)
+BorrowingCQIn(e, c, S) == SimCQUsageIn(e, c, S) > Nominal(c)
+
+BorrowingCQ(c, S) == BorrowingCQIn(SearchEnv, c, S)
 
 \* The preemptor p fits in the snapshot S. The Cohort has the available
 \* quota (ClusterQueueSnapshot.Available: without limits, the nominal
@@ -420,10 +474,20 @@ BorrowingCQ(c, S) == SimCQUsage(c, S) > Nominal(c)
 \* borrowing (b = FALSE), p must also fit in the nominal quota of its
 \* ClusterQueue (BorrowingWith).
 \* @code: pkg/scheduler/preemption.workloadQuotaFits
-QuotaFits(p, S, b) ==
+QuotaFitsIn(e, p, S, b) ==
     LET c == CQOf(p) IN
-    /\ count[p] <= TotalNominal - SimTotal(S)
-    /\ b \/ SimCQUsage(c, S) + count[p] <= Nominal(c)
+    /\ e.count[p] <= TotalNominal - SimTotalIn(e, S)
+    /\ b \/ SimCQUsageIn(e, c, S) + e.count[p] <= Nominal(c)
+
+QuotaFits(p, S, b) == QuotaFitsIn(SearchEnv, p, S, b)
+
+\* The preemptor p has a hierarchical advantage: it fits in the nominal
+\* quota of its ClusterQueue (QuantitiesFitInQuota of the ClusterQueue).
+\* With one level of Cohort, only the ClusterQueue counts.
+\* @code: pkg/cache/scheduler.QuantitiesFitInQuota
+AdvantageIn(e, p, S0) == SimCQUsageIn(e, CQOf(p), S0) + e.count[p] <= Nominal(CQOf(p))
+
+Advantage(p, S0) == AdvantageIn(SearchEnv, p, S0)
 
 -----------------------------------------------------------------------------
 (* The target search of the classical algorithm                            *)
@@ -432,126 +496,94 @@ QuotaFits(p, S, b) ==
 (* (ChargeFn), and the snapshot without the targets of the earlier entries *)
 (* of the cycle in the recompute of an overlap (simulateOtherPreemptions). *)
 
+\* The class of the ClusterQueue of the candidate t for the preemptor p.
+\* With one level of Cohort, the lowest common ancestor of two
+\* ClusterQueues is the Cohort. A ClusterQueue of the Cohort that borrows
+\* is in the hierarchy class if p has a hierarchical advantage, else in
+\* the priority class.
+\* @code: pkg/scheduler/preemption/classical.collectSameQueueCQ
+\* @code: pkg/scheduler/preemption/classical.collectHierarchicalReclaimCQs
+ClassIn(e, p, t, S0) ==
+    IF CQOf(t) = CQOf(p) THEN "same"
+    ELSE IF ~HasParent \/ ReclaimPolicy = "Never" \/ ~BorrowingCQIn(e, CQOf(t), S0) THEN "none"
+    ELSE IF AdvantageIn(e, p, S0) THEN "hierarchy"
+    ELSE "priority"
+
+\* The target search of the classical algorithm, with the one-level Cohort
+\* of this spec. The bucket of a ClusterQueue of another ClusterQueue is
+\* valid while that ClusterQueue borrows: the Cohort is the lowest common
+\* ancestor, so no Cohort is between them.
+\* @code: pkg/scheduler/preemption/classical.isAnyNodeBelowAncestorWithinNominal
+Classic == INSTANCE PreemptionTargets WITH
+    Workloads         <- Workloads,
+    Preemptor         <- LAMBDA p : p,
+    CQOf              <- CQOf,
+    RankOf            <- Rank,
+    WithinCQPolicyOf  <- LAMBDA c : WithinCQPolicy,
+    ReclaimPolicyOf   <- LAMBDA c : ReclaimPolicy,
+    BorrowPolicyOf    <- LAMBDA c : BorrowPolicy,
+    BorrowThresholdOf <- LAMBDA c : {BorrowMaxPriority},
+    PrioOf            <- LAMBDA e, w : e.prio[w],
+    IsEvicted         <- LAMBDA e, w : e.evicted[w],
+    InSnap            <- LAMBDA e, p, t, S : S[t] > 0,
+    Class             <- ClassIn,
+    BucketValid       <- LAMBDA e, p, t, S0, S : BorrowingCQIn(e, CQOf(t), S),
+    QuotaFits         <- QuotaFitsIn,
+    Without           <- LAMBDA e, S, R : Without(S, R),
+    UnderNominal      <- LAMBDA e, p, S0 : SimCQUsageIn(e, CQOf(p), S0) < Nominal(CQOf(p)),
+    env               <- [count |-> count, booked |-> booked, prio |-> prio, evicted |-> evicted]
+
+\* The operators of the search come from PreemptionTargets (Classic). The
+\* names below link them to the Kueue code.
+
 \* The candidate t passes the preemption policy pol for the preemptor p.
 \* @code: pkg/scheduler/preemption/policy.SatisfiesPreemptionPolicy
-SatisfiesPolicy(p, t, pol) ==
-    CASE pol = "LowerPriority"             -> Prio(t) < Prio(p)
-      [] pol = "LowerOrNewerEqualPriority" ->
-             \/ Prio(t) < Prio(p)
-             \/ Prio(t) = Prio(p) /\ Rank(p) < Rank(t)
-      [] pol = "Any"                       -> TRUE
-      [] OTHER                             -> FALSE
-
-\* The preemptor p has a hierarchical advantage: it fits in the nominal
-\* quota of its ClusterQueue (QuantitiesFitInQuota of the ClusterQueue).
-\* With one level of Cohort, only the ClusterQueue counts.
-\* @code: pkg/cache/scheduler.QuantitiesFitInQuota
-Advantage(p, S0) == SimCQUsage(CQOf(p), S0) + count[p] <= Nominal(CQOf(p))
-
-\* The candidate priority is not below the threshold of borrowWithinCohort.
-\* @code: pkg/scheduler/preemption/classical.isAboveBorrowingThreshold
-AboveBorrowingThreshold(t, p) ==
-    Prio(t) >= Prio(p) \/ Prio(t) > BorrowMaxPriority
+SatisfiesPolicy(p, t, pol) == Classic!SatisfiesPolicy(p, t, pol)
 
 \* The variant of the candidate t for the preemptor p: "WithinCQ",
 \* "Hierarchy", "ReclaimWithoutBorrowing", "ReclaimWhileBorrowing" or
-\* "Never". A Workload of another ClusterQueue is a candidate only if its
-\* ClusterQueue borrows (collectCandidatesForHierarchicalReclaim).
+\* "Never".
 \* @code: pkg/scheduler/preemption/classical.classifyPreemptionVariant
-\* @code: pkg/scheduler/preemption/classical.collectHierarchicalReclaimCQs
-\* @code: pkg/scheduler/preemption/classical.collectSameQueueCQ
-Variant(p, t, S0) ==
-    IF CQOf(t) = CQOf(p) THEN
-        IF WithinCQPolicy # "Never" /\ SatisfiesPolicy(p, t, WithinCQPolicy)
-        THEN "WithinCQ" ELSE "Never"
-    ELSE IF ~HasParent \/ ReclaimPolicy = "Never" \/ ~BorrowingCQ(CQOf(t), S0)
-              \/ ~SatisfiesPolicy(p, t, ReclaimPolicy) THEN "Never"
-    ELSE IF Advantage(p, S0) THEN "Hierarchy"
-    ELSE IF BorrowPolicy = "Never" \/ AboveBorrowingThreshold(t, p)
-    THEN "ReclaimWithoutBorrowing"
-    ELSE "ReclaimWhileBorrowing"
+\* @code: pkg/scheduler/preemption/classical.isAboveBorrowingThreshold
+Variant(p, t, S0) == Classic!Variant(p, t, S0)
 
 \* The candidates of p: the Workloads with a usage in the snapshot (also
 \* the evicted ones that keep their quota) whose variant is not "Never".
-Candidates(p, S0) ==
-    {t \in Workloads : S0[t] > 0 /\ t # p /\ Variant(p, t, S0) # "Never"}
+Candidates(p, S0) == Classic!Candidates(p, S0)
 
-\* The sort key of a candidate: the segment (evicted first; then the
-\* hierarchy, the priority and the same-queue candidates), then the lower
-\* priority first.
+\* The orders in which the iterator can give the candidates of p: the
+\* segments, then the lower priority first. The model has no reservation
+\* time and no UID, so TLC checks every order of the candidates with the
+\* same key.
 \* @code: pkg/scheduler/preemption/classical.newCacheCandidateIterator
 \* @code: pkg/scheduler/preemption/policy.CandidatesOrdering
-SortKey(p, t, S0) ==
-    LET v == Variant(p, t, S0)
-        g == IF v = "Hierarchy" THEN 1 ELSE IF v = "WithinCQ" THEN 3 ELSE 2
-    IN  <<IF evicted[t] THEN g ELSE g + 3, Prio(t)>>
-
-KeyLeq(a, b) == a[1] < b[1] \/ (a[1] = b[1] /\ a[2] <= b[2])
-
-\* The orders in which the iterator can give the candidates of p. The model
-\* has no reservation time and no UID, so TLC checks every order of the
-\* candidates with the same key.
-Orders(p, S0) ==
-    LET C == Candidates(p, S0) IN
-    {s \in Perms(C) :
-        \A i \in 1..(Len(s) - 1) : KeyLeq(SortKey(p, s[i], S0), SortKey(p, s[i + 1], S0))}
+Orders(p, S0) == Classic!Orders(p, S0)
 
 \* The attempts of the strategy: allowBorrowing TRUE, FALSE, or both in an
 \* order.
 \* @code: pkg/scheduler/preemption.classicalPreemptionStrategy
 \* @code: pkg/scheduler/preemption.queueUnderNominalInResourcesNeedingPreemption
-Attempts(p, S0) ==
-    LET C       == Candidates(p, S0)
-        noOther == \A t \in C : CQOf(t) = CQOf(p)
-        noHier  == \A t \in C : Variant(p, t, S0) # "Hierarchy"
-    IN  IF noOther THEN <<TRUE>>
-        ELSE IF /\ BorrowPolicy = "Never" /\ noHier
-                /\ SimCQUsage(CQOf(p), S0) < Nominal(CQOf(p))
-             THEN <<FALSE, TRUE>>
-             ELSE <<TRUE, FALSE>>
+Attempts(p, S0) == Classic!Attempts(p, S0)
 
 \* The iterator gives the candidate t in the attempt b, in the current
-\* snapshot S: a candidate of the same ClusterQueue always; a candidate of
-\* another ClusterQueue only while that ClusterQueue borrows, and a
-\* ReclaimWithoutBorrowing candidate only if the attempt does not allow
-\* borrowing.
+\* snapshot S.
 \* @code: pkg/scheduler/preemption/classical.cacheCandidateIterator.advanceToEligible
-\* @code: pkg/scheduler/preemption/classical.isAnyNodeBelowAncestorWithinNominal
-Valid(p, t, b, S0, S) ==
-    \/ CQOf(t) = CQOf(p)
-    \/ /\ ~(b /\ Variant(p, t, S0) = "ReclaimWithoutBorrowing")
-       /\ BorrowingCQ(CQOf(t), S)
+Valid(p, t, b, S0, S) == Classic!Valid(p, t, b, S0, S)
 
-RECURSIVE FillBackFrom(_, _, _, _, _, _)
 \* The fill-back: from the second-to-last target down to the first, put a
 \* target back if p still fits without its eviction. R is the target set
 \* so far.
 \* @code: pkg/scheduler/preemption.fillBackWorkloads
-FillBackFrom(p, b, S0, tg, k, R) ==
-    IF k < 1 THEN R
-    ELSE IF QuotaFits(p, Without(S0, R \ {tg[k]}), b)
-         THEN FillBackFrom(p, b, S0, tg, k - 1, R \ {tg[k]})
-         ELSE FillBackFrom(p, b, S0, tg, k - 1, R)
+FillBackFrom(p, b, S0, tg, k, R) == Classic!FillBackFrom(p, b, S0, tg, k, R)
 
-RECURSIVE EvictionWalk(_, _, _, _, _, _)
 \* The walk of the search without partial preemption: take the valid
-\* candidates of the order s from position i, until p fits. tg: the
-\* candidates taken so far. The result is the walked candidates when p
-\* fits, or <<>> if p never fits. p does not fit in S0, so a walk that
-\* fits takes at least one candidate.
+\* candidates of the order s from position i, until p fits. The result is
+\* the walked candidates when p fits, or <<>> if p never fits.
 \* @code: pkg/scheduler/preemption.PreemptionStrategy.searchTargets
-EvictionWalk(p, s, b, S0, i, tg) ==
-    IF i > Len(s) THEN <<>>
-    ELSE IF ~Valid(p, s[i], b, S0, Without(S0, Range(tg)))
-         THEN EvictionWalk(p, s, b, S0, i + 1, tg)
-         ELSE LET tg2 == Append(tg, s[i]) IN
-              IF QuotaFits(p, Without(S0, Range(tg2)), b) THEN tg2
-              ELSE EvictionWalk(p, s, b, S0, i + 1, tg2)
+EvictionWalk(p, s, b, S0, i, tg) == Classic!EvictionWalk(p, s, b, S0, i, tg)
 
 \* The targets of the walk after the fill-back; {} if p never fits.
-EvictionTargets(p, b, S0, walked) ==
-    IF walked = <<>> THEN {}
-    ELSE FillBackFrom(p, b, S0, walked, Len(walked) - 1, Range(walked))
+EvictionTargets(p, b, S0, walked) == Classic!EvictionTargets(p, b, S0, walked)
 
 -----------------------------------------------------------------------------
 (* The partial plan (partialPlan). K is a keep function: K[v] is what the  *)
@@ -805,7 +837,7 @@ FirstIn(s, X) ==
 \* checks every order of the candidates with the same key.
 \* @code: pkg/scheduler/preemption/policy.CandidatesOrdering
 FsKey(p, t) ==
-    <<IF evicted[t] THEN 0 ELSE 1, IF CQOf(t) = CQOf(p) THEN 1 ELSE 0, Prio(t)>>
+    <<IF evicted[t] THEN 0 ELSE 1, IF CQOf(t) = CQOf(p) THEN 1 ELSE 0, prio[t]>>
 
 FsKeyLeq(a, b) ==
     \/ a[1] < b[1]
@@ -1057,8 +1089,8 @@ BorrowKeys(e) ==
 \* @code: pkg/scheduler.compareEntries
 EntryLeq(a, b, bk) ==
     \/ ~bk[a] /\ bk[b]
-    \/ bk[a] = bk[b] /\ Prio(a.w) > Prio(b.w)
-    \/ bk[a] = bk[b] /\ Prio(a.w) = Prio(b.w) /\ Rank(a.w) <= Rank(b.w)
+    \/ bk[a] = bk[b] /\ prio[a.w] > prio[b.w]
+    \/ bk[a] = bk[b] /\ prio[a.w] = prio[b.w] /\ Rank(a.w) <= Rank(b.w)
 
 \* The orders of the set E of entries of one cycle. With Fair Sharing,
 \* the order of the cycle does not matter: the scheduler selects the next
@@ -1091,8 +1123,8 @@ EntryLess(a, b) ==
     IN  \/ da.b = 0 /\ db.b > 0
         \/ /\ (da.b = 0) = (db.b = 0)
            /\ \/ CompareDRS(da, db) < 0
-              \/ CompareDRS(da, db) = 0 /\ Prio(a.w) > Prio(b.w)
-              \/ CompareDRS(da, db) = 0 /\ Prio(a.w) = Prio(b.w) /\ Rank(a.w) < Rank(b.w)
+              \/ CompareDRS(da, db) = 0 /\ prio[a.w] > prio[b.w]
+              \/ CompareDRS(da, db) = 0 /\ prio[a.w] = prio[b.w] /\ Rank(a.w) < Rank(b.w)
 
 \* The positions in the cycle of the entry that the scheduler processes
 \* next. Without Fair Sharing, the cycle is in the entry order, so it is
@@ -1120,7 +1152,7 @@ StartCycle ==
     /\ \E H \in HeadSets \ {{}} :
            \E E \in EntrySets(H) : \E s \in EntryOrders(E) : cycle' = s
     /\ UNCHANGED <<wlVars, retained, jobVars, booked, cyclePreempted, issuing,
-                   issuer, sticky>>
+                   issuer, sticky, prioVars>>
 
 \* The cycle without the entry at the position i.
 Rest(i) == SubSeq(cycle, 1, i - 1) \o SubSeq(cycle, i + 1, Len(cycle))
@@ -1197,7 +1229,7 @@ ReserveEntry ==
     /\ EntryReady
     /\ e.fit /\ ReserveFits(e)
     /\ Contract!SetReservation(e.w, count[e.w])
-    /\ UNCHANGED <<count, finished, retained, jobVars>>
+    /\ UNCHANGED <<count, finished, retained, jobVars, prioVars>>
     /\ AdvanceCycle(i, booked, cyclePreempted)
     /\ sticky' = ClearSticky(e.w)
     /\ UNCHANGED <<issuing, issuer>>
@@ -1225,7 +1257,7 @@ IssueTargets(i, p, T) ==
     /\ issuer' = IF W = {} THEN None ELSE p
     /\ AdvanceCycle(i, booked \cup {p}, Merge(cyclePreempted, T))
     /\ sticky' = [sticky EXCEPT ![CQOf(p)] = p]
-    /\ UNCHANGED <<wlVars, retained, jobVars>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, prioVars>>
 
 \* The entry has targets. Without an overlap, it issues them if it fits
 \* with them. With an overlap, the scheduler searches again in the
@@ -1253,7 +1285,7 @@ DeferEntry ==
     /\ Overlaps(e) /\ RecomputeFits(e)
     /\ AdvanceCycle(i, booked \cup {e.w}, cyclePreempted)
     /\ sticky' = [sticky EXCEPT ![CQOf(e.w)] = e.w]
-    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer, prioVars>>
 
 \* The entry goes back to the queue with a reason other than
 \* PendingPreemption, so the queue does not keep it as the preemptor:
@@ -1275,7 +1307,7 @@ RequeueEntry ==
           /\ \E T \in RecomputedTargets(e.w) : T = NoTargets \/ ~EntryFits(e, T)
     /\ AdvanceCycle(i, booked, cyclePreempted)
     /\ sticky' = ClearSticky(e.w)
-    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer, prioVars>>
 
 \* The rest of the writes after the write of the target t.
 IssuingWithout(t) == [x \in DOMAIN issuing \ {t} |-> issuing[x]]
@@ -1290,7 +1322,7 @@ IssueEviction(t) ==
     /\ Contract!Evict(t)
     /\ issuing' = IssuingWithout(t)
     /\ issuer' = IF issuing' = NoTargets THEN None ELSE issuer
-    /\ UNCHANGED <<retained, cycleVars, sticky, jobVars>>
+    /\ UNCHANGED <<retained, cycleVars, sticky, jobVars, prioVars>>
 
 \* The eviction target t finished before its eviction write, because its
 \* Job completed. This spec keeps the contract here: the write does not
@@ -1302,7 +1334,7 @@ SkipEviction(t) ==
     /\ t \in DOMAIN issuing /\ issuing[t] = 0 /\ finished[t]
     /\ issuing' = IssuingWithout(t)
     /\ issuer' = IF issuing' = NoTargets THEN None ELSE issuer
-    /\ UNCHANGED <<wlVars, retained, jobVars, cycleVars, sticky>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, cycleVars, sticky, prioVars>>
 
 \* The preemptor asks the partial target t to shrink: one status patch
 \* with the retained count and PartiallyPreempted=True. The count only
@@ -1319,24 +1351,24 @@ IssuePartial(t) ==
                        IF reserved[t] /\ (@ = 0 \/ @ > issuing[t]) THEN issuing[t] ELSE @]
     /\ issuing' = IssuingWithout(t)
     /\ issuer' = IF issuing' = NoTargets THEN None ELSE issuer
-    /\ UNCHANGED <<wlVars, jobVars, cycleVars, sticky>>
+    /\ UNCHANGED <<wlVars, jobVars, cycleVars, sticky, prioVars>>
 
 -----------------------------------------------------------------------------
 (* The job reconciler, the Workload reconciler and the Job controller: the *)
 (* steps of the contract.                                                  *)
 
 \* @code: pkg/controller/core.WorkloadReconciler.syncAdmittedCondition
-AdmitAfterChecks(w) == Contract!AdmitAfterChecks(w) /\ UNCHANGED <<retained, schedVars>>
+AdmitAfterChecks(w) == Contract!AdmitAfterChecks(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileSuspendedJob
 \* @code: pkg/controller/jobframework.JobReconciler.startJob
-StartJob(w) == Contract!StartJob(w) /\ UNCHANGED <<retained, schedVars>>
+StartJob(w) == Contract!StartJob(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 \* The job reconciler stops the Job of an evicted Workload.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* @code: pkg/controller/jobframework.JobReconciler.stopJob
 \* @code: pkg/controller/jobs/job.Job.Stop
-StopJob(w) == Contract!StopJob(w) /\ UNCHANGED <<retained, schedVars>>
+StopJob(w) == Contract!StopJob(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 \* The job reconciler releases the quota of an evicted Workload after its
 \* Job stopped. The Workload goes back to the queue. The retained count
@@ -1346,11 +1378,11 @@ StopJob(w) == Contract!StopJob(w) /\ UNCHANGED <<retained, schedVars>>
 ReleaseAfterEviction(w) ==
     /\ Contract!ReleaseAfterEviction(w)
     /\ retained' = [retained EXCEPT ![w] = 0]
-    /\ UNCHANGED schedVars
+    /\ UNCHANGED <<schedVars, prioVars>>
 
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
 \* @code: pkg/workload.Finish
-MarkFinished(w) == Contract!MarkFinished(w) /\ UNCHANGED <<retained, schedVars>>
+MarkFinished(w) == Contract!MarkFinished(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 \* The ungater removes the scheduling gate of a Pod of the elastic Job only
 \* below the retained count, while a retained count is set: a Pod that the
@@ -1364,14 +1396,14 @@ UngateWithinRetained(w) == retained[w] = 0 \/ running[w] < retained[w]
 PodStart(w) ==
     /\ Contract!PodStart(w)
     /\ UngateWithinRetained(w)
-    /\ UNCHANGED <<retained, schedVars>>
+    /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 \* @env: kubernetes: the Job controller deletes a Pod of a suspended Job.
-PodStop(w) == Contract!PodStop(w) /\ UNCHANGED <<retained, schedVars>>
+PodStop(w) == Contract!PodStop(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 \* @env: kubernetes: the Pods complete, and the Job gets a terminal
 \*       condition.
-JobComplete(w) == Contract!JobComplete(w) /\ UNCHANGED <<retained, schedVars>>
+JobComplete(w) == Contract!JobComplete(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 -----------------------------------------------------------------------------
 (* The steps of a partial preemption after the request                     *)
@@ -1390,7 +1422,7 @@ ReclaimPod(w) ==
     /\ ~suspended[w] /\ ~jobDone[w]
     /\ running[w] > retained[w]
     /\ Contract!PodFail(w)
-    /\ UNCHANGED <<retained, schedVars>>
+    /\ UNCHANGED <<retained, schedVars, prioVars>>
 
 \* The admitted count after the release: the Pods that still run, but not
 \* above the admitted count and not below the retained count.
@@ -1411,7 +1443,68 @@ ReleaseReclaimedQuota(w) ==
     /\ ReleasedCount(w) < admission[w]
     /\ admission' = [admission EXCEPT ![w] = ReleasedCount(w)]
     /\ UNCHANGED <<count, reserved, admitted, evicted, finished, retained,
-                   jobVars, schedVars>>
+                   jobVars, schedVars, prioVars>>
+
+-----------------------------------------------------------------------------
+(* Priority changes                                                        *)
+(* The effective priority of a Workload can change after its creation,     *)
+(* also while it has a quota reservation. Kueue reads it in the order of   *)
+(* the queue, in the order of the entries, in the preemption policies and  *)
+(* in the candidate order. The model places each change between two        *)
+(* cycles: no cycle runs, and the preemption writes of the last entry are  *)
+(* done. This loses no behavior:                                           *)
+(*   - A cycle uses its snapshot: the heads and the cache entries keep the *)
+(*     priority that they had at the start of the cycle. A change during a *)
+(*     cycle shows only in the next cycle.                                 *)
+(*   - The preemption writes (IssuePreemptions) and the steps of the job   *)
+(*     reconciler and of the Job controller do not read the priority. So a *)
+(*     change during the writes has the same effect as a change after      *)
+(*     them.                                                               *)
+(* The queue keeps the sticky preemptor at the head after a change of its  *)
+(* priority (stickyMatches does not compare the priority or the            *)
+(* generation), so HeadsOf does not read the priority. The other order of  *)
+(* the queue is free in this model (HeadsOf).                              *)
+
+\* A change of the priority is possible now: the bound of the model
+\* allows one more change.
+PrioChangeAllowed == prioChanges < PrioBudget
+
+\* A change of the priority of w can happen now: w is not finished (the
+\* cache and the queue drop a finished Workload, so its priority changes
+\* nothing), no cycle runs, and no preemption write is in progress.
+CanChangePriority(w) ==
+    /\ PrioChangeAllowed
+    /\ ~finished[w]
+    /\ cycle = <<>> /\ issuing = NoTargets
+
+\* The job reconciler or the WorkloadPriorityClass reconciler writes a new
+\* spec.priority, with one Update of the Workload. The job reconciler does
+\* it when a user changes the label kueue.x-k8s.io/priority-class of the
+\* Job; the WorkloadPriorityClass reconciler does it when a user changes
+\* the value of the class, or when the Workload has another value than
+\* its class (WorkloadPriorityClassWatchesWorkloads, Beta, on). A
+\* reserved Workload keeps its class kind, so only the value changes. The
+\* model takes each Workload as a Workload with a WorkloadPriorityClass.
+\* @code: pkg/controller/jobframework.updateWorkloadPriority
+\* @code: pkg/controller/core.WorkloadPriorityClassReconciler.Reconcile
+UpdatePriority(w) ==
+    /\ CanChangePriority(w)
+    /\ \E v \in PrioValues \ {prio[w]} : prio' = [prio EXCEPT ![w] = v]
+    /\ prioChanges' = Min(prioChanges + 1, PrioBudget)
+    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars>>
+
+\* An external controller (for example kueue-priority-booster) writes
+\* spec.priorityBoost of w, and the effective priority changes. Only with
+\* the gate PriorityBoost (Alpha, off). The field is mutable at any time,
+\* also for a Workload with a Pod PriorityClass.
+\* @env: user: an external controller or an admin writes
+\*       spec.priorityBoost of the Workload (KEP-7990).
+BoostPriority(w) ==
+    /\ PriorityBoost
+    /\ CanChangePriority(w)
+    /\ \E v \in PrioValues \ {prio[w]} : prio' = [prio EXCEPT ![w] = v]
+    /\ prioChanges' = Min(prioChanges + 1, PrioBudget)
+    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -1430,6 +1523,8 @@ Init ==
     /\ cycle = <<>> /\ booked = {} /\ cyclePreempted = NoTargets
     /\ issuing = NoTargets /\ issuer = None
     /\ sticky = [c \in CQs |-> None]
+    /\ prio = [w \in Workloads |-> Prio(w)]
+    /\ prioChanges = 0
 
 \* All Workloads are finished.
 Done == \A w \in Workloads : finished[w]
@@ -1449,9 +1544,12 @@ JobStep(w) ==
     \/ MarkFinished(w) \/ PodStart(w) \/ PodStop(w) \/ JobComplete(w)
     \/ ReclaimPod(w) \/ ReleaseReclaimedQuota(w)
 
+\* The changes of the priority of w.
+PrioStep(w) == UpdatePriority(w) \/ BoostPriority(w)
+
 Next ==
     \/ SchedulerStep
-    \/ \E w \in Workloads : JobStep(w)
+    \/ \E w \in Workloads : JobStep(w) \/ PrioStep(w)
     \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -1469,6 +1567,9 @@ CycleOK ==
     /\ \E n \in 0..Cardinality(CQs) : DOMAIN cycle = 1..n
     /\ \A i \in DOMAIN cycle : IsEntry(cycle[i])
     /\ \A i, k \in DOMAIN cycle : i # k => CQOf(cycle[i].w) # CQOf(cycle[k].w)
+
+\* The values of prio[w].
+Priorities == {Prio(w) : w \in Workloads} \cup PrioValues
 
 \* The values of retained[w].
 RetainedValues(w) == IF PartialPreemption /\ w = Elastic THEN 0..MaxCount ELSE {0}
@@ -1489,12 +1590,16 @@ TypeOK ==
     /\ IsTargetMap(cyclePreempted) /\ IsTargetMap(issuing)
     /\ issuer \in Workloads \cup {None}
     /\ sticky \in [CQs -> Workloads \cup {None}]
+    /\ prio \in [Workloads -> Priorities]
+    /\ prioChanges \in 0..PrioBudget
 
 \* The preemptor evicts or shrinks a Workload only if the preemption policy
 \* of its ClusterQueue allows it: a Workload of the same ClusterQueue under
 \* withinClusterQueue, a Workload of another ClusterQueue under
 \* reclaimWithinCohort. This restates the API documentation of the
-\* policies, independent of SatisfiesPolicy.
+\* policies, independent of SatisfiesPolicy. The priorities are the current
+\* ones: a priority change happens only between cycles, so they are also
+\* the priorities of the decision.
 \* Origin: upstream intent (the API documentation of
 \* ClusterQueuePreemption: "LowerPriority: if the pending Workload fits
 \* within the nominal quota of its ClusterQueue, only preempt Workloads in
@@ -1505,9 +1610,9 @@ TypeOK ==
 PolicyAllows(p, t) ==
     LET pol == IF CQOf(t) = CQOf(p) THEN WithinCQPolicy ELSE ReclaimPolicy
     IN  \/ pol = "Any"
-        \/ pol = "LowerPriority" /\ Prio(t) < Prio(p)
+        \/ pol = "LowerPriority" /\ prio[t] < prio[p]
         \/ pol = "LowerOrNewerEqualPriority" /\
-               (Prio(t) < Prio(p) \/ (Prio(t) = Prio(p) /\ Rank(p) < Rank(t)))
+               (prio[t] < prio[p] \/ (prio[t] = prio[p] /\ Rank(p) < Rank(t)))
 
 \* A step asks t to shrink: a new retained count.
 NewShrink(t) == retained'[t] # 0 /\ retained'[t] # retained[t]
@@ -1651,13 +1756,19 @@ ContractUnchargeOnlyWhenDrained == Contract!UnchargeOnlyWhenDrained
 (* Temporal properties                                                     *)
 
 \* No preemption loop: a run has a finite number of evictions and of
-\* shrink requests. The Workloads and their priorities are fixed, and only
-\* a preemption evicts or shrinks, so an endless run of them is a loop of
-\* preemptions. The property needs no fairness: a run that stops makes no
-\* more evictions.
+\* shrink requests. The Workloads are fixed, a run has at most PrioBudget
+\* priority changes, and only a preemption evicts or shrinks, so an endless
+\* run of them is a loop of preemptions that no other change starts again.
+\* With priority changes, the property says that a change of the priority
+\* does not start a loop: after the last change, the preemptions stop. The
+\* property needs no fairness: a run that stops makes no more evictions.
 \* Origin: upstream intent (issue #2821, an endless preemption loop with
 \* borrowWithinCohort; the workspace rule that a new eviction trigger
-\* cannot loop).
+\* cannot loop). For the priority changes: KEP-7990
+\* (keps/7990-priority-boost, "Risks and Mitigations") accepts that two
+\* Workloads preempt each other again after each change of a boost, and
+\* leaves the pace to the external controller. So the rule applies only
+\* to the preemptions after the last change.
 PreemptionsStop ==
     <>[][\A t \in Workloads : (evicted'[t] => evicted[t]) /\ ~NewShrink(t)]_vars
 

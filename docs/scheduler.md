@@ -42,9 +42,33 @@ scheduler:
   (`Job.RunWithPodSetsInfo`), stop with the count restored
   (`Job.RestorePodSetsInfo`), and the Pods.
 
-The choice of the preemption targets belongs to the Preemption spec. Here,
-a target set is any minimal set of candidates that makes the request fit
-(model limit 2).
+The preemption targets come from the classical target search of Kueue
+(model limit 2). The search is in the shared module
+`tla-plus/PreemptionTargets.tla`, and `Preemption` uses the same module.
+
+## The target search
+
+The preemption oracle (`PreemptionOracle.SimulatePreemption`) runs the
+classical search of `Preemptor.getTargets` for one flavor and one count.
+`Oracle` gives one result for each order of the candidates. A search is a
+record `[w, f, n]`: the preemptor, the flavor and the count. The spec
+gives the shared module the parts that read its quota tree:
+
+| Part | Operator | Kueue code |
+|---|---|---|
+| The class of the ClusterQueue of a candidate: the same ClusterQueue, the hierarchy class, the priority class, or none. The walk goes from the parent of the preemptor ClusterQueue to the root. A ClusterQueue of another subtree is a candidate only if it and each Cohort between it and the lowest common ancestor use more than their quota. The class is `hierarchy` if the preemptor has the advantage before this ancestor. | `ClassIn`, `AdvAt`, `BelowOver` | `collectHierarchicalReclaimCQs`, `collectSubtreeCQs`, `QuantitiesFitInQuota`, `IsWithinNominalInResources` |
+| The bucket of a ClusterQueue of another subtree is valid while the same nodes still use more than their quota in the current snapshot. | `BucketValidIn` | `isAnyNodeBelowAncestorWithinNominal`, `advanceToEligible` |
+| The preemptor fits: the count is available, and an attempt without borrowing also needs no borrowing. | `QuotaFitsIn` | `workloadQuotaFits` |
+| The snapshot without the targets. | `SimRemoveIn` | `SimulateWorkloadRemoval` |
+
+The shared module gives the variant (`classifyPreemptionVariant`), the
+candidate order of the cache iterator, the attempts with and without
+borrowing (`classicalPreemptionStrategy`), the walk and the fill-back.
+No targets give `NoCandidates`, or `NoFit` for the call of
+`canPreemptWithinClusterQueue`. A target in the same ClusterQueue gives
+`Preempt`, else `Reclaim`. The final targets of the entry are the
+targets of the oracle: Kueue computes them again with the same snapshot
+and the same order.
 
 ## Why this level of abstraction
 
@@ -140,9 +164,9 @@ The setups are in `MCScheduler.tla`:
 | `MCScheduler.tree.cfg` | `SetupTree` | 2,720 | No error. |
 | `MCScheduler.progress.cfg` | `SetupFlat`, no evictions, `FairSpec` | 424 | No error: `ContractProgress`. |
 | `MCScheduler.inductive.cfg` | `SetupFlat` with 2 Workloads | 5,368 start states | No error: `IndInv` is inductive. |
-| 5 broken configurations | `SetupFlat` or `SetupInd` | 2 to 34,554 | Each fails on its own property, as expected. `broken-inductive-lemma` removes the lemma `GrantWithinBounds`. |
-| 6 witness configurations | `SetupFlat` or `SetupTree` | 2 to 117 | Each scenario is reachable: borrowing, partial admission, the second flavor, a Job that runs with a partial admission, a Cohort that borrows from its parent, two admissions in one cycle. |
-| `MCScheduler.finding-fit-after-other-preemptions.cfg` | `SetupThree`, S1 on | 97 | Fails on `CohortQuotaSafety`, as expected. |
+| 5 broken configurations | `SetupFlat` or `SetupInd` | 2 to 34,549 | Each fails on its own property, as expected. `broken-inductive-lemma` removes the lemma `GrantWithinBounds`. |
+| 7 witness configurations | `SetupFlat` or `SetupTree` | 2 to 49 | Each scenario is reachable: borrowing, partial admission, the second flavor, a Job that runs with a partial admission, a Cohort that borrows from its parent, two admissions in one cycle, a reclaim with a hierarchical advantage (`witness-hierarchy-target`). |
+| `MCScheduler.finding-fit-after-other-preemptions.cfg` | `SetupThree`, S1 on | 12 | Fails on `CohortQuotaSafety`, as expected. |
 
 ## Open finding S1
 
@@ -170,8 +194,10 @@ The header of `Scheduler.tla` lists them. In short:
 
 1. One resource, one PodSet, one resource group. All ClusterQueues list
    the flavors in the same order.
-2. The preemption targets are any minimal set of candidates. The candidate
-   rules are a superset of the classical rules.
+2. The preemption targets come from the classical search. Not modeled:
+   fair sharing, the `maxPriorityThreshold` of `borrowWithinCohort`, the
+   policy `LowerOrNewerEqualPriority`, partial preemption and priority
+   changes. Every order of the candidates with the same key is possible.
 3. The heads are any set with at most one Workload for each ClusterQueue.
    The FIFO timestamps are free.
 4. The flavor scan state is free (a superset of the code).
@@ -191,12 +217,15 @@ The header of `Scheduler.tla` lists them. In short:
 
 ## Operators that other specs can share
 
-These operators are local to `Scheduler.tla` now (rule 4). Move them to a
-shared module when a second spec uses them, for example `Preemption`:
+The target search is shared: `tla-plus/PreemptionTargets.tla`. These
+operators are local to `Scheduler.tla` now (rule 4). Move them to a
+shared module when a second spec uses them, for example `Preemption`
+with a hierarchical Cohort:
 
 - The quota tree: `SQ`, `LQ`, `PotentialAvailable`, `NodeUsage`,
   `LocalAvailable`, `ParentShare`, `AvailableOf`, `Available`,
   `BorrowingWith`, `LowestSubtree`.
 - The snapshot: `CacheUsage`, `SimRemove`.
-- The preemption candidates: `Candidate`, `TargetSets`.
+- The classes of the hierarchy: `ClassIn`, `AdvAt`, `BelowOver`,
+  `BucketValidIn`.
 - The pattern of one `Setup` record for each configuration.

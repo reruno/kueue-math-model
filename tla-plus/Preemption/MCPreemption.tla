@@ -20,6 +20,9 @@ EXTENDS Preemption
 \* The priority of a Workload: its number ("w1" has priority 1).
 PrioByName(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 3 [] w = "w4" -> 4
 
+\* The priorities of the open finding P2: w1 below w3 below w2.
+PrioLoop(w) == CASE w = "w1" -> 0 [] w = "w2" -> 4 [] w = "w3" -> 3 [] w = "w4" -> 4
+
 \* All Workloads have the same priority.
 PrioSame(w) == 1
 
@@ -109,6 +112,15 @@ FsVerifyNone(p, S0, F, rs) == TRUE
 \* ClusterQueues that borrow preempt each other).
 StrategyAny(st, pNew, tOld, tNew) == TRUE
 
+\* The bound of the model on the priority changes is gone: the priority of
+\* a Workload can change again after each preemption. The counter stays at
+\* PrioBudget, so the state space stays finite.
+\* MCPreemption.broken-priority-flapping.cfg: PreemptionsStop must fail
+\* (two Workloads preempt each other after each change). Kueue does not
+\* limit this (KEP-7990, "Two Workloads can preempt each other
+\* repeatedly"), so the property applies after the last change only.
+PrioChangeAlways == TRUE
+
 -----------------------------------------------------------------------------
 (* Witnesses: each property is FALSE in a scenario that must be reachable *)
 
@@ -142,7 +154,7 @@ NoReclaimWhileBorrowing ==
     ~\E i \in DOMAIN cycle :
         \E t \in DOMAIN cycle[i].targets :
             /\ CQOf(t) # CQOf(cycle[i].w)
-            /\ Prio(t) < Prio(cycle[i].w) /\ Prio(t) <= BorrowMaxPriority
+            /\ prio[t] < prio[cycle[i].w] /\ prio[t] <= BorrowMaxPriority
             /\ ~Advantage(cycle[i].w, ChargeFn)
 
 \* The targets of the next entry overlap, and the entry fits after the
@@ -164,7 +176,7 @@ NoFairCrossTarget ==
 \* a higher priority in another ClusterQueue (the tournament order).
 NoFairReorder ==
     ~\E i \in NextIdx, k \in DOMAIN cycle :
-        EntryReady /\ k # i /\ Prio(cycle[k].w) > Prio(cycle[i].w)
+        EntryReady /\ k # i /\ prio[cycle[k].w] > prio[cycle[i].w]
 
 \* With Fair Sharing, the final check rejects the targets of a search, and
 \* the nomination has no targets.
@@ -188,6 +200,21 @@ NoQuotaTakenFromPreemptor ==
 
 \* All Workloads finish.
 NotAllFinished == ~Done
+
+\* A preemptor evicts a Workload that had a higher or the same priority
+\* when both were created: only a priority change makes the target a
+\* candidate (with withinClusterQueue: LowerPriority). An action property.
+NoPreemptionAgainstCreationPriority ==
+    [][\A t \in Workloads :
+          ~evicted[t] /\ evicted'[t] => Prio(t) < Prio(issuer)]_vars
+
+\* The queue keeps a preemptor at the head of its ClusterQueue, while a
+\* pending Workload of the same ClusterQueue has a higher priority now: the
+\* priority of the preemptor went down after it issued its preemptions.
+NoStickyBelowPending ==
+    ~\E c \in CQs :
+        /\ sticky[c] # None /\ Pending(sticky[c])
+        /\ \E w \in PendingIn(c) : w # sticky[c] /\ prio[w] > prio[sticky[c]]
 
 -----------------------------------------------------------------------------
 (* Inductive check *)
@@ -232,6 +259,8 @@ IndInit ==
     /\ IssuingLemma
     /\ sticky \in [CQs -> Workloads \cup {None}]
     /\ StickyLemma
+    /\ prio \in [Workloads -> Priorities]
+    /\ prioChanges \in 0..PrioBudget
     /\ TypeOK
 
 =============================================================================
