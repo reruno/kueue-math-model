@@ -156,6 +156,21 @@ TracksChecks == Checks # {}
 \* Pending. For CheckNames = {}, the empty function.
 PendingChecks == [c \in Checks |-> "Pending"]
 
+\* The Jobs with an external controller: spec.managedBy of the Job is
+\* kueue.x-k8s.io/multikueue (the Job webhook sets it when the
+\* ClusterQueue has a MultiKueue AdmissionCheck). Kueue manages the
+\* Workload of such a Job as for any Job, but no Pod of the Job runs in
+\* this cluster. The Pods run in a worker cluster, and the MultiKueue
+\* controller copies status.active and the terminal condition of the
+\* remote Job to this Job (SyncJob). So running[j] is a late copy: it can
+\* rise while the Job is suspended (PodMayStart), and the Job can
+\* complete while running[j] is 0 (CanComplete). Each such Job is not a
+\* slot of the elastic Job.
+\* By default, {}: no Job has an external controller. The MultiKueue spec
+\* replaces this operator for its manager Jobs
+\* (ExternalJobs <- [Lifecycle] ManagerJobs).
+ExternalJobs == {}
+
 VARIABLES
     \* The Workload object.
     count,      \* count[w]: spec.podSets[0].count.
@@ -188,7 +203,9 @@ VARIABLES
     running,    \* running[j]: the active Pods of the Job: created and not
                 \* terminating. Here status.active is always equal to it.
                 \* For the elastic Job, only the Pods without the
-                \* scheduling gate count: a gated Pod does not run.
+                \* scheduling gate count: a gated Pod does not run. For a
+                \* Job with an external controller (ExternalJobs), it is
+                \* status.active, the copy of the remote Job.
     jobDone,    \* jobDone[j]: the Job has a terminal condition.
     parallelism \* parallelism[j]: spec.parallelism of the Job. For a Job
                 \* that is not elastic, it is always the count of its
@@ -320,6 +337,50 @@ Granted(j) ==
 \* The Job controller and Kueue run Pods of the Job j up to this count.
 PodLimit(j) == IF IsSlice(j) THEN Granted(j) ELSE parallelism[j]
 
+\* The Job j can get one more active Pod: the Job is not suspended. For a
+\* Job with an external controller, running[j] is the copy of
+\* status.active of the remote Job, so it can also rise while the Job is
+\* suspended, up to the admitted count. The worker can start the remote
+\* Job of a reservation that is not admitted yet, and a stopped remote Job
+\* keeps its Pods until they stop. The copy needs a charged quota
+\* (the admitted count is 0 without a charge).
+\* Origin: upstream intent: determineStatusUpdate copies the status when
+\* the manager Job and the remote Job are both suspended ("This is needed
+\* to await for updating the status.active field when the remote Job is
+\* evicted", PR #8151), and the MultiKueue controller calls SyncJob only
+\* for a manager Workload with a quota reservation (reconcileGroup, branch
+\* 2 deletes the remote objects of a Workload without one).
+PodMayStart(j) ==
+    \/ ~suspended[j]
+    \/ j \in ExternalJobs /\ running[j] < JobAdmittedCount(j)
+
+\* The Job j can get a terminal condition: Pods ran. The model does not
+\* count the succeeded Pods, so running[j] > 0 stands for "Pods ran" (see
+\* the model limits in the header). For a Job with an external controller,
+\* the Pods ran in another cluster, and the copy of the terminal condition
+\* can come before any copy of a running Pod, while the quota is charged.
+\* Origin: upstream intent: determineStatusUpdate copies the status of a
+\* finished remote Job also to a suspended manager Job ("Without this, the
+\* local Job could get stuck in the suspended state"). The MultiKueue
+\* controller calls SyncJob only for a manager Workload with a quota
+\* reservation (see PodMayStart).
+CanComplete(j) ==
+    \/ running[j] > 0
+    \/ j \in ExternalJobs /\ Charged(j)
+
+\* A step that ends the charge of the Workload w without a release after
+\* an eviction (FailToStart, UnreserveOnQueueStop) needs a Job without
+\* active Pods. For a Workload that is not a slot and is not admitted,
+\* this is always true, except for a Job with an external controller:
+\* its copy of status.active can be above 0 before the admission
+\* (PodMayStart). Then the step waits until the copy is 0, as the release
+\* does (CanRelease).
+\* Origin: model requirement, so that RunOnlyWithinAdmission holds for a
+\* Job with an external controller. MultiKueue does not model the queue
+\* stop and FailToStart (MultiKueue model limit 5), so its refinement does
+\* not check this rule against the code yet.
+ExternalDrained(w) == w \in ExternalJobs => running[w] = 0
+
 \* The scheduler considers only active Workloads.
 \* The queue manager holds only active Workloads.
 \* Regression: issue #6711, inactive Workloads were admitted.
@@ -428,8 +489,9 @@ CanRetire(w) ==
 \* for a finish (CanRetire): the Job of a slot that is not admitted can
 \* run with the Pods of an older slot that Kueue finished after the
 \* reservation of w. A Workload that is not a slot and is not admitted has
-\* no running Job.
-CanUnreserve(w) == IsSlice(w) => CanRetire(w)
+\* no running Job, but the Job of an external controller can have a copy
+\* of status.active above 0 (ExternalDrained).
+CanUnreserve(w) == (IsSlice(w) => CanRetire(w)) /\ ExternalDrained(w)
 
 -----------------------------------------------------------------------------
 (* Initial state: the job reconciler created a Workload for each suspended *)
@@ -662,10 +724,12 @@ StartJob(w) ==
 \* Workload. The Job stays suspended and gets no terminal condition. The
 \* cache drops the finished Workload, so its quota is free. For a slot of
 \* the elastic Job, the running Pods of the Job stay within the admitted
-\* count of its other slots.
+\* count of its other slots. For a Job with an external controller, see
+\* ExternalDrained.
 FailToStart(w) ==
     /\ TriesToStart(w)
     /\ IsSlice(w) => running[JobOf(w)] <= JobAdmittedCountWithout(w)
+    /\ ExternalDrained(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, created, replFor, checks, jobVars>>
@@ -748,10 +812,12 @@ ReleaseDeleted(w) ==
 \* The Job controller creates a Pod, and the Pod runs. It creates Pods up
 \* to the PodSet count (spec.parallelism of the Job). For the elastic Job,
 \* a new Pod has the scheduling gate, and it runs only after Kueue removes
-\* the gate, up to the granted count (PodLimit).
+\* the gate, up to the granted count (PodLimit). For a Job with an
+\* external controller, this step is a copy of status.active that rises,
+\* also while the Job is suspended (PodMayStart).
 PodStart(j) ==
     /\ j \in Jobs
-    /\ ~suspended[j] /\ ~jobDone[j]
+    /\ PodMayStart(j) /\ ~jobDone[j]
     /\ running[j] < PodLimit(j)
     /\ running' = [running EXCEPT ![j] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
@@ -783,10 +849,12 @@ PodFail(j) ==
 \* active Pods, and then examines the completion with active == 0. If
 \* enough Pods succeeded before, the Job gets Complete. The guard
 \* running[w] > 0 is an approximation of "Pods ran": the model does not
-\* count succeeded Pods (see the model limits in the header).
+\* count succeeded Pods (see the model limits in the header). For a Job
+\* with an external controller, this step is the copy of the terminal
+\* condition (CanComplete).
 JobComplete(j) ==
     /\ j \in Jobs
-    /\ ~jobDone[j] /\ running[j] > 0
+    /\ ~jobDone[j] /\ CanComplete(j)
     /\ jobDone' = [jobDone EXCEPT ![j] = TRUE]
     /\ running' = [running EXCEPT ![j] = 0]
     /\ UNCHANGED <<wlVars, suspended, parallelism>>
@@ -1103,9 +1171,12 @@ JobDoneLemma(j) == jobDone[j] => running[j] = 0
 \* is a Job.
 \* For the elastic Job, the lemma does not hold: a new slot of the Job
 \* can get a reservation (which clears Evicted) while the Pods of the
-\* stopped Job still run.
+\* stopped Job still run. For a Job with an external controller, it does
+\* not hold either: the copy of status.active can rise while the Job is
+\* suspended (PodMayStart), and ExternalDrained guards FailToStart.
 DrainLemma(j) ==
-    ~IsSlice(j) /\ suspended[j] /\ running[j] > 0 => evicted[j] \/ deleting[j]
+    ~IsSlice(j) /\ j \notin ExternalJobs /\ suspended[j] /\ running[j] > 0 =>
+        evicted[j] \/ deleting[j]
 
 \* The lemmas of the elastic Job j. Without a charge, the Job has no
 \* running Pods, and it is suspended or done. The slots are created in
@@ -1122,7 +1193,11 @@ ElasticJobLemma(j) ==
 \* (reconcileDeletedWorkload comes before reconcileFinishedJob). The lemma
 \* about a Workload that is not admitted covers a pending Workload, and a
 \* reserved Workload whose Job did not start in this reservation (the
-\* release of UnreserveOnQueueStop does not wait for the Job).
+\* release of UnreserveOnQueueStop does not wait for the Job). For a Job
+\* with an external controller, the lemma keeps only the stopped Job: the
+\* copy of status.active and the terminal condition can come before the
+\* admission (PodMayStart, CanComplete), and RunOnlyWithinAdmission bounds
+\* the copy.
 IndBody ==
     /\ QuotaSafety
     /\ RunOnlyWithinAdmission
@@ -1132,9 +1207,10 @@ IndBody ==
     /\ \A w \in Workloads :
         /\ AdmissionLemma(w)
         /\ ~IsSlice(w) /\ ~admitted[w] /\ ~finished[w] =>
-               /\ running[w] = 0
                /\ suspended[w] \/ jobDone[w]
-               /\ jobDone[w] => deleting[w]
+               /\ w \notin ExternalJobs =>
+                      /\ running[w] = 0
+                      /\ jobDone[w] => deleting[w]
     /\ \A j \in Jobs :
         /\ JobDoneLemma(j)
         /\ DrainLemma(j)

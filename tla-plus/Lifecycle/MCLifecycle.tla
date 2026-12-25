@@ -36,6 +36,12 @@ PartialMinCount(w) == 1
 OneCheck  == {"ac1"}
 TwoChecks == {"ac1", "ac2"}
 
+\* The configurations with a Job with an external controller replace
+\* ExternalJobs with this: the Job of the Workload "w1" has
+\* spec.managedBy kueue.x-k8s.io/multikueue, and the other Jobs do not.
+\* These configurations name the Workloads with strings.
+OneExternal == {"w1"}
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -137,6 +143,17 @@ RetryEvictsNever(w) == FALSE
 \* must fail.
 RejectDeactivatesNever(w) == FALSE
 
+\* FailToStart and UnreserveOnQueueStop end the charge of a Workload with
+\* an external controller also while its copy of status.active is above 0.
+\* MCLifecycle.broken-external-drained.cfg: RunOnlyWithinAdmission must
+\* fail.
+ExternalDrainedAlways(w) == TRUE
+
+\* The copy of status.active of a suspended Job with an external
+\* controller rises also without a charged quota.
+\* MCLifecycle.broken-external-rise.cfg: RunOnlyWithinAdmission must fail.
+PodMayStartUnbounded(j) == ~suspended[j] \/ j \in ExternalJobs
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -232,6 +249,18 @@ NoAdmitAtReservation ==
 \* reconciler must set the checks to Pending again (ResetRetryChecks).
 NoRetryAfterRelease ==
     ~\E w \in Workloads : evicted[w] /\ ~reserved[w] /\ HasRetry(w)
+
+\* A Job gets a terminal condition while its status.active is 0: the copy
+\* of the end of a remote Job (ExternalJobs, CanComplete). An action
+\* property: a Job with running Pods gets the same state after JobComplete.
+NoCompleteWithoutRunning ==
+    [][\A j \in Jobs : ~(~jobDone[j] /\ jobDone'[j] /\ running[j] = 0)]_vars
+
+\* The status.active of a suspended Job rises: the copy of a remote Job that
+\* runs before the admission, or that keeps its Pods after a stop
+\* (ExternalJobs, PodMayStart).
+NoRiseWhileSuspended ==
+    [][\A j \in Jobs : ~(suspended[j] /\ suspended'[j] /\ running'[j] > running[j])]_vars
 
 -----------------------------------------------------------------------------
 (* Inductive check *)
