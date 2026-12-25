@@ -13,7 +13,7 @@ the level below it.
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 18 open findings, 9 model limits. |
-| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 7 model limits. |
+| 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 9 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
 | 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 3 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`), 8 model limits (`docs/preemption.md`). |
 
@@ -524,7 +524,7 @@ contract (`ContractSpec`):
   contract does not change: it already allows an admitted count from 1 to
   the count of a slot.
 
-The open findings E1 to E4 and E6 to E9, and the model limits 1 to 7 are in
+The open findings E1 to E4 and E6 to E9, and the model limits 1 to 9 are in
 the header of `ElasticJob.tla`. The README has a summary of the findings.
 E5 (a scale-down frees the quota before the extra Pods stop) is the
 intended behavior, so the contract changed instead.
@@ -550,22 +550,75 @@ The configurations:
   count. A second Workload `a` (count 1) competes for the quota, because
   a full slot always fits without it. All other configurations set the
   gate off.
+- `MCElasticJob.inductive.cfg` checks that `ElasticIndInv` is
+  inductive for the start states with one created slot.
+  `MCElasticJob.broken-inductive-status-lemma.cfg` shows that
+  `ElasticStatusLemma` is necessary.
+- The safety configurations also check `FinishTargetsReplaced`
+  (normalizeActiveSlices never finishes the head of the slice chain while
+  the Job runs) and `UngateWithinGrant` (the ungater never lets more Pods
+  run than the admitted slots grant).
+- `MCElasticJob.converge.cfg` checks `SlicesConverge` and
+  `ReplacementResolves` under `ElasticRunSpec`: without disruptions, and
+  without the completion of the Job.
+- `MCElasticJob.liveness-start1.cfg` and `MCElasticJob.liveness-start2.cfg`
+  check the release of the quota with the disruptions: each liveness
+  property of a slot has only the fairness that it needs
+  (`ElasticReleaseFairness`).
 
 Not done yet:
 
-- An inductive invariant and an inductive configuration for `ElasticJob`.
-- A liveness configuration of `ElasticJob` with the disruptions (a fair
-  spec). The progress configuration has no disruptions.
+- An inductive check of `ElasticIndInv` for the start states with two
+  created slots (model limit 8). The inductive configuration checks the
+  start states with one created slot.
+- The deactivation in the liveness check of the scale-up (model limit 9).
 - A configuration with a second elastic Job that competes for the quota.
-  The partial scale-up configurations have a second Workload that is not
+  It needs a change of the contract (see "Two elastic Jobs" below). The
+  partial scale-up configurations have a second Workload that is not
   elastic.
 - A progress configuration with the partial scale-up. With two slots, a
   partially admitted slot cannot get its probe slot (model limit 1).
-- The properties `FinishTargetsReplaced`, `UngateWithinGrant`,
-  `SlicesConverge` and `ReplacementResolves` of the plan.
 - A check of the deactivation together with two scale steps or with
   patch errors. With the deactivation, each part has more than 2.2
   million states (more than 15 minutes on a slow runner).
+
+#### Two elastic Jobs (design note)
+
+A configuration with a second elastic Job that competes for the quota
+needs a change of the contract. This task did not change `Lifecycle`, so
+the configuration does not exist yet. The current contract has one
+elastic Job:
+
+- `ElasticSlices` is one sequence of slots. `JobOf` maps each slot to
+  `ElasticSlices[1]`, and `SlicesOf` gives all slots to that one Job.
+- `Usage` adds one charge for all slots:
+  `MaxOf({Charge(w) : w \in Slices})`. With two elastic Jobs, the
+  usage must add the charge of each Job.
+- `JobCharge` and `JobAdmittedCount` use all `Slices`. The slice chain
+  (`SliceIndex`, the creation order) uses the one sequence.
+
+`ElasticJob` also has one Job: `EJ == ElasticSlices[1]`, one `scales`
+counter, and one selection of the job reconciler (`Sel`, `Kind`,
+`NormFinish`) and of the ungater (`UngaterActive`).
+
+A possible change, in this order:
+
+1. In `Lifecycle`, make `ElasticSlices` a sequence of sequences, one for
+   each elastic Job. Let `JobOf(w)` give the first slot of the sequence
+   of `w`, and `SlicesOf(j)` the slots of the Job `j`. Let `Usage` add
+   `JobCharge(j)` for each elastic Job. Keep `NoElasticSlices` and the
+   one-Job case as they are, so that the state counts of the current
+   configurations do not change. Keep all checks of `Lifecycle` passing.
+2. In `ElasticJob`, give the selection of the job reconciler, the
+   ungater, `scales` and the Pod steps a parameter `j`.
+3. Add `MCElasticJob.two-jobs.cfg`: two Jobs with one or two slots each,
+   `Quota` less than the sum of the counts, and one scale step.
+
+The state space grows with each slot. With two slots for each Job, the
+configuration needs a bound such as `ShortRun` or a split by the start
+counts. Open question for the developer: change the contract in this
+way, or keep the second Job as a Workload that is not elastic (as the
+partial scale-up configurations do)?
 
 ### Level 3: the scheduler (in progress)
 

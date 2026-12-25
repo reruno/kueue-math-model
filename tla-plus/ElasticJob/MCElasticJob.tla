@@ -130,6 +130,31 @@ CoveredBySmaller(w) ==
            /\ \/ EntryCharge(v) < EntryCharge(w)
               \/ EntryCharge(v) = EntryCharge(w) /\ SliceIndex(v) > SliceIndex(w)
 
+\* normalizeActiveSlices keeps only the selected slot: it finishes the
+\* latest slot with a reservation (latestWithQuotaReservation) while a
+\* pending replacement waits. MCElasticJob.broken-normalize-finishes-head.cfg:
+\* FinishTargetsReplaced must fail.
+NormFinishKeepsSelectedOnly ==
+    LET li == Listed IN
+    IF EvictedOwners = {} /\ Cardinality(li) > 1
+    THEN LET ns == NormSel IN {w \in li : w # ns}
+    ELSE {}
+
+\* The ungater ignores the admission: it ungates up to MaxCount Pods.
+\* MCElasticJob.broken-ungate-above-grant.cfg: UngateWithinGrant must fail.
+UngaterGrantIgnoresAdmission == IF UngaterActive = NoSlice THEN 0 ELSE MaxCount
+
+\* Kueue never finishes a replaced slot: neither the goroutine of the
+\* admission nor normalizeActiveSlices.
+\* MCElasticJob.broken-no-finish-replaced.cfg: SlicesConverge must fail.
+NeverFinishReplaced(r) == FALSE
+
+\* The snapshot gives no credit for the replaced slot. Then a scale-up
+\* does not fit while the old slot keeps its charge.
+\* MCElasticJob.broken-no-replaced-credit.cfg: ReplacementResolves must
+\* fail.
+NoReplacedCredit(w) == 0
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -181,9 +206,243 @@ NoPartialScaleUp ==
 \* count of a slot that was admitted with fewer Pods (probeLvl).
 NoProbeAdmitted == ~\E w \in Slots : probeLvl[w] # 0 /\ admitted[w]
 
+\* The Pods of the Job run up to the grant of a new slot, above the
+\* admission of the slot that it replaced: the ungater uses the grant of
+\* the new slot after a scale-up (UngateWithinGrant).
+NoRunAboveReplaced ==
+    ~\E w \in Slots :
+        LET r == replFor[w] IN
+        /\ r # NoSlice /\ admitted[w] /\ ~finished[w] /\ finished[r]
+        /\ running[EJ] > admission[r]
+
 \* The job reconciler must change the count of the selected slot, and the
 \* API server rejects the update: the new count is below the minCount
 \* (issue #19351).
 NoRejectedResize == ~(Kind = "resize" /\ ~ResizeAccepted(Sel, parallelism[EJ]))
+
+
+-----------------------------------------------------------------------------
+(* Liveness checks with disruptions                                        *)
+
+\* As "Liveness checks with less fairness" in MCControllers.tla: each
+\* property P(w) of a slot w is checked under ElasticSpec, with only the
+\* fairness that it needs: ElasticReleaseFairness(w) => P(w). The
+\* disruptions (preemption, eviction, deactivation, patch errors) stay
+\* steps of the spec and get no fairness. The steps of the scheduler get
+\* no fairness: the release of the quota does not need them.
+
+\* The start of the liveness configurations (ElasticStart, one part for
+\* each start count).
+ElasticStart1Spec == ElasticStart1 /\ [][ElasticNext]_allVars
+ElasticStart2Spec == ElasticStart2 /\ [][ElasticNext]_allVars
+
+\* The job reconciler stops the Job for the selected slot (SelectedStep
+\* without the release and the start). As in SelectedStep, \E w \in {Sel}
+\* binds the slot of the current state: in a primed expression of the
+\* step, Sel would be the slot of the next state.
+\* @env: model: StopJob of Controllers for the selected slot (StopJob has
+\*       the @code fields).
+ElasticStopStep ==
+    /\ Selects
+    /\ \E w \in {Sel} : StopJob(w)
+    /\ UNCHANGED elasticVars
+
+\* The strict writes that free the quota of the slot w: the Workload
+\* reconciler evicts the inactive w (EvictInactive), the job reconciler
+\* releases the quota of the evicted w (ReleaseAfterEviction for the
+\* selected slot), or a controller finishes w: normalizeActiveSlices
+\* (NormalizeFinish), the done Job (FinishDoneJob), or the goroutine of
+\* the admission of the new slot (FinishReplaced).
+\* @env: model: the steps of Controllers and of ElasticJob (the steps have
+\*       their own fields).
+ElasticFreeQuotaWrite(w) ==
+    \/ EvictInactive(w) /\ UNCHANGED elasticVars
+    \/ Selects /\ Sel = w /\ ReleaseAfterEviction(w) /\ UNCHANGED elasticVars
+    \/ NormalizeFinish(w)
+    \/ FinishDoneJob /\ finished'[w]
+    \/ \E v \in Slots : FinishReplaced(v) /\ finished'[w]
+
+\* The steps of the job reconciler for the selected slot or for the slots
+\* that it finishes: it finishes the slots of NormFinish, changes the count
+\* of the selected slot (also for a done Job), creates a new slot, releases
+\* the quota of the selected evicted slot, or finishes the selected slot of
+\* a done Job. The release and the finish of a slot w can wait for these
+\* steps on other slots: the job reconciler handles one evicted slot at a
+\* time (Sel is the first of EvictedOwners), and the finish of a done Job
+\* waits for Proceeds.
+\* @env: model: the steps of Controllers and of ElasticJob (the steps have
+\*       their own fields).
+ElasticReconcileStep ==
+    \/ \E v \in Slots : NormalizeFinish(v)
+    \/ ResizeSlice
+    \/ CreateSlice
+    \/ Selects /\ \E v \in {Sel} : ReleaseAfterEviction(v) /\ UNCHANGED elasticVars
+    \/ FinishDoneJob
+
+\* The fairness that the release of the quota of the slot w needs:
+\* - WF_ ElasticHandleEvent(v) for each slot v: the job reconciler selects
+\*   the slot from the copies of all slots (Sel), and a strict write needs
+\*   the current copy (StrictWrite).
+\* - WF_ ElasticStopStep and WF_ PodStopE: ReleaseAfterEviction waits
+\*   until the Job is suspended and its Pods stopped.
+\* - SF_ ElasticReconcileStep: the release and the finish of w can wait
+\*   for these steps on other slots. They are strict writes too.
+\* - SF_ ElasticFreeQuotaWrite(w): a user can change spec.active of w
+\*   again and again, and each change makes the copy stale. One SF_ of the
+\*   disjunction gives 2 cases in the negation (see MCControllers.tla).
+\*   ElasticReconcileStep alone is not enough: its steps on another slot
+\*   can come again and again (the scheduler admits that slot again, and
+\*   a preemption evicts it), while the step of w waits.
+ElasticReleaseFairness(w) ==
+    /\ \A v \in Slots : WF_allVars(ElasticHandleEvent(v))
+    /\ WF_allVars(ElasticStopStep)
+    /\ WF_allVars(PodStopE)
+    /\ SF_allVars(ElasticReconcileStep)
+    /\ SF_allVars(ElasticFreeQuotaWrite(w))
+
+ElasticEvictionCompletesIfFair ==
+    \A w \in Slots :
+        ElasticReleaseFairness(w) => Contract!EvictionCompletesFor(w)
+
+ElasticJobCompletionFreesQuotaIfFair ==
+    (\A w \in Slots : ElasticReleaseFairness(w))
+        => Contract!JobCompletionFreesQuotaFor(EJ)
+
+ElasticDeactivationFreesQuotaIfFair ==
+    \A w \in Slots :
+        ElasticReleaseFairness(w) => Contract!DeactivationFreesQuotaFor(w)
+
+-----------------------------------------------------------------------------
+(* Inductive check *)
+
+\* A lemma of ElasticIndInv that a broken inductive configuration removes
+\* (StatusLemmaOf <- NoStatusLemma, so ElasticStatusLemma is TRUE). TLC
+\* must find a violation of ElasticIndInv: the lemma is necessary.
+NoStatusLemma(sa, r, g) == TRUE
+
+\* The objects of one slot that satisfy ObjLemma: the candidates for the
+\* object and for its informer copy.
+IndObjs == {o \in CopyType : ObjLemma(o)}
+
+\* The records of the slot w that satisfy SlotLemmas, without a copy of a
+\* replaced slot (replTarget = {}, finishing = FALSE). TLC filters the
+\* records without the informer copy first (SlotObjLemmas), then adds each
+\* copy and filters again. The first slot always exists.
+\* The dummy argument stops TLC from computing the set at the start of each
+\* run (see LocalStates in MCControllers.tla).
+IndSlotStates(w, unused) ==
+    LET objs  == {o \in IndObjs : SliceIndex(w) = 1 => o.created}
+        part  == {o @@
+                  [replFor |-> rf, queue |-> q, cache |-> k, inflight |-> f,
+                   copyCount |-> n, preemptExpected |-> pe] :
+                      o \in objs, rf \in IF SliceIndex(w) = 1 THEN {NoSlice}
+                                         ELSE {NoSlice} \cup {v \in Slots : SliceIndex(v) < SliceIndex(w)},
+                      q \in QueueStates, k \in CacheStates, f \in BOOLEAN,
+                      n \in 0..MaxCount, pe \in BOOLEAN}
+        good  == {x \in part : SlotObjLemmas(x)}
+    IN  {r \in {x @@ [seen |-> c, stale |-> st, genCurrent |-> g,
+                      replTarget |-> {}, finishing |-> FALSE] :
+                    x \in good, c \in IndObjs, st \in BOOLEAN, g \in BOOLEAN} :
+            SlotLemmas(r)}
+
+\* The record of the slot w before its creation (as in ElasticInit).
+IndNewSlot(w) ==
+    NewObj @@ [replFor |-> NoSlice, queue |-> "none", cache |-> "none",
+               inflight |-> FALSE, copyCount |-> 0, preemptExpected |-> FALSE,
+               seen |-> NewObj, stale |-> FALSE, genCurrent |-> FALSE,
+               replTarget |-> {}, finishing |-> FALSE]
+
+\* The records of the elastic Job that satisfy ElasticJobLemmas and
+\* ElasticStatusLemma (StatusLemmaOf).
+IndJobStates ==
+    {j \in [suspended: BOOLEAN, stopping: BOOLEAN, running: 0..MaxCount,
+            gated: 0..MaxCount, jobDone: BOOLEAN, parallelism: 1..MaxCount,
+            statusActive: 0..MaxCount] :
+        /\ StatusLemmaOf(j.statusActive, j.running, j.gated)
+        /\ j.jobDone => j.gated = 0 /\ j.running = 0
+        /\ j.stopping => j.suspended
+        /\ j.suspended /\ ~j.stopping => j.statusActive = 0
+        /\ j.running + j.gated <= MaxCount}
+
+\* Sets the variables from the records: f maps each slot to its record, j
+\* is the record of the elastic Job.
+IndAssign(f, j, sc, bm) ==
+    /\ count        = [w \in Workloads |-> f[w].count]
+    /\ active       = [w \in Workloads |-> f[w].active]
+    /\ reserved     = [w \in Workloads |-> f[w].reserved]
+    /\ admission    = [w \in Workloads |-> f[w].admission]
+    /\ admitted     = [w \in Workloads |-> f[w].admitted]
+    /\ evicted      = [w \in Workloads |-> f[w].evicted]
+    /\ finished     = [w \in Workloads |-> f[w].finished]
+    /\ deleting     = [w \in Workloads |-> FALSE]
+    /\ gone         = [w \in Workloads |-> FALSE]
+    /\ dt           = [w \in Workloads |-> FALSE]
+    /\ created      = [w \in Workloads |-> f[w].created]
+    /\ replFor      = [w \in Workloads |-> f[w].replFor]
+    /\ suspended    = [x \in Jobs |-> j.suspended]
+    /\ stopping     = [x \in Jobs |-> j.stopping]
+    /\ running      = [x \in Jobs |-> j.running]
+    /\ jobDone      = [x \in Jobs |-> j.jobDone]
+    /\ statusActive = [x \in Jobs |-> j.statusActive]
+    /\ terminating  = [x \in Jobs |-> 0]
+    /\ parallelism  = [x \in Jobs |-> j.parallelism]
+    /\ queue        = [w \in Workloads |-> f[w].queue]
+    /\ bulkMoved    = bm
+    /\ cache        = [w \in Workloads |-> f[w].cache]
+    /\ inflight     = [w \in Workloads |-> f[w].inflight]
+    /\ older        = [w \in Workloads |-> {}]
+    /\ copyDT       = [w \in Workloads |-> FALSE]
+    /\ copyCount    = [w \in Workloads |-> f[w].copyCount]
+    /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
+    /\ seen         = [w \in Workloads |-> f[w].seen]
+    /\ stale        = [w \in Workloads |-> f[w].stale]
+    /\ hist         = [w \in Workloads |-> <<>>]
+    /\ cqObj        = "live"
+    /\ cqMem        = "active"
+    /\ gated        = [x \in Jobs |-> j.gated]
+    /\ genCurrent   = [w \in Workloads |-> f[w].genCurrent]
+    /\ probeLvl     = [w \in Workloads |-> 0]
+    /\ minCount     = [w \in Workloads |-> 0]
+    /\ seenMin      = [w \in Workloads |-> 0]
+    /\ replTarget   = [w \in Workloads |-> f[w].replTarget]
+    /\ finishing    = [w \in Workloads |-> f[w].finishing]
+    /\ scales       = sc
+
+\* The slots after the first one.
+LaterSlots == {w \in Slots : SliceIndex(w) > 1}
+
+\* The start states with one created slot: all states that satisfy
+\* ElasticIndInv in which only the first slot exists (model limit 8 of
+\* ElasticJob), split by the reservation of the first slot (res), so that
+\* each part takes less than 15 minutes in CI. The records satisfy the
+\* lemmas of one slot and of the Job, so TLC filters only with the lemmas
+\* that relate them (the count of the current generation, the bulk-move
+\* map and ElasticCrossLemmas). TLC also checks ElasticIndInv in each
+\* start state (an invariant of the configuration).
+IndInitOneSlot(res) ==
+    LET s1 == {r \in IndSlotStates(EJ, 0) : r.reserved = res} IN
+    \E r \in s1, j \in IndJobStates :
+        /\ r.genCurrent => r.count = j.parallelism
+        /\ \E sc \in 0..ScaleBudget,
+              bm \in IF r.queue = "inadm" /\ r.cache = "none"
+                     THEN SUBSET {<<n, NoSlice>> : n \in 1..MaxCount}
+                     ELSE {{}} :
+               /\ IndAssign([w \in Workloads |-> IF w = EJ THEN r ELSE IndNewSlot(w)],
+                            j, sc, bm)
+               /\ ElasticCrossLemmas
+
+IndInitPending  == IndInitOneSlot(FALSE)
+IndInitReserved == IndInitOneSlot(TRUE)
+
+\* One step from each start state of IndInitOneSlot. A state in which a
+\* later slot exists only stutters: TLC checks ElasticIndInv in it (an
+\* invariant of the configuration), but does not take a step from it.
+\* The other states are start states, which TLC already checked. So TLC
+\* checks exactly one step from each start state.
+IndNextOneSlot ==
+    \/ /\ ~\E w \in LaterSlots : created[w]
+       /\ ElasticNext
+    \/ /\ \E w \in LaterSlots : created[w]
+       /\ UNCHANGED allVars
 
 =============================================================================

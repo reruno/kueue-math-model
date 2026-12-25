@@ -96,7 +96,9 @@
 (* Model limits (each one removes behaviors):                              *)
 (*   1. One elastic Job. Its slots are finite: when all slots exist, the   *)
 (*      job reconciler creates no new slot (the create step is not         *)
-(*      enabled).                                                          *)
+(*      enabled). A second elastic Job needs a change of the contract:     *)
+(*      Lifecycle has one sequence ElasticSlices, and JobOf maps each slot *)
+(*      to ElasticSlices[1] (docs/roadmap.md, "Two elastic Jobs").         *)
 (*   2. Out of scope: TAS, the partial admission of a Job with the         *)
 (*      annotation job-min-parallelism (PartialAdmission), partial         *)
 (*      preemption, MultiKueue, the deletion of a slot, WaitForPodsReady,  *)
@@ -115,6 +117,16 @@
 (*   6. The user changes spec.parallelism at most ScaleBudget times.       *)
 (*   7. With PartialScaleUp, the informer has no history                   *)
 (*      (WatchHistory = 0), so that seenMin is the minCount of seen.       *)
+(*   8. ElasticIndInv is inductive only for the start states with one      *)
+(*      created slot (IndInitOneSlot in MCElasticJob.tla), without the     *)
+(*      extensions and with patch errors. The configurations start1,       *)
+(*      start2, errors-start1 and errors-start2 check it as an invariant   *)
+(*      in all reachable states. The start states with two created slots   *)
+(*      are not checked inductively.                                       *)
+(*   9. The liveness checks with the disruptions (liveness-start1 and      *)
+(*      liveness-start2) check the deactivation only with the scale-down   *)
+(*      (start count 2). The part of the scale-up has no deactivation      *)
+(*      (AllActive).                                                       *)
 (*                                                                         *)
 (* Deadlock check: in ElasticSpec, every state has a successor, as in      *)
 (* Controllers: Deactivate or Reactivate of a created slot is always       *)
@@ -871,6 +883,22 @@ ElasticProgressSpec ==
     /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
     /\ WF_allVars(ElasticProgressJobStep)
 
+\* The runs without disruptions in which the Job does not have to
+\* complete: ElasticProgressSpec without the fairness of JobCompleteE. A Job
+\* can run for a long time, and its slots must still converge without the
+\* completion of the Job (SlicesConverge, ReplacementResolves). In
+\* ElasticProgressSpec, the completion of the Job finishes all slots, so
+\* these properties hold there also when the scale-up waits for good.
+ElasticRunJobStep ==
+    \/ \E w \in Slots : NormalizeFinish(w)
+    \/ ResizeSlice \/ CreateSlice \/ SelectedStart \/ FinishDoneJob
+    \/ PodCreate \/ Ungate \/ PodStopE
+
+ElasticRunSpec ==
+    /\ ElasticInit /\ [][ElasticProgressNext]_allVars
+    /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
+    /\ WF_allVars(ElasticRunJobStep)
+
 -----------------------------------------------------------------------------
 (* Invariants                                                              *)
 
@@ -897,5 +925,282 @@ ElasticTypeOK ==
            /\ replTarget[w] \subseteq [slot: Workloads, obj: CopyType, ok: BOOLEAN]
            /\ Cardinality(replTarget[w]) <= 1
            /\ finishing[w] => replTarget[w] # {}
+
+
+-----------------------------------------------------------------------------
+(* Properties of the slots                                                 *)
+
+\* The slot w heads its chain: it has a quota reservation, it is not
+\* evicted, and no slot with a quota reservation replaces it. The running
+\* Pods of the Job belong to it.
+HeadsChain(w) ==
+    /\ Charged(w) /\ ~evicted[w]
+    /\ ~\E v \in Slots : replFor[v] = w /\ Charged(v)
+
+\* While the Job runs, Kueue never finishes the slot that heads the chain:
+\* it finishes only a slot that a slot with a quota reservation replaces, or
+\* an evicted slot. A finish for a permanent start error (FailToStart) needs
+\* a suspended Job, and the finish of the slots of a done Job needs a done
+\* Job.
+\* Origin: upstream intent. normalizeActiveSlices keeps "the admitted
+\* workload at the head of the replacement chain"
+\* (latestWithQuotaReservation) and finishes the other slices, and
+\* Scheduler.admit finishes the old slice "only after the replacement
+\* admission succeeds" (replaceWorkloadSlice, PR #11195 for issue #9015).
+\* PR #11198 (issue #11166) fixed a sort that made EnsureWorkloadSlices
+\* finish the wrong slice.
+FinishTargetsReplaced ==
+    [][\A w \in Slots :
+          HeadsChain(w) /\ ~suspended[EJ] /\ ~jobDone[EJ] => ~finished'[w]]_allVars
+
+\* A Pod that the ungater ungates runs within the granted count of the
+\* active slot (Lifecycle!Granted): the admitted count, capped at the
+\* count, of the latest slot that is admitted, not finished and not
+\* evicted. The ungater counts the Pods that run, so the running Pods stay
+\* within the grant after the step.
+\* Origin: upstream intent. podsToUngate counts the ungated Pods
+\* ("Already-ungated pods consume quota too") and ungates up to the
+\* granted count of the active slice (ExtractGrantedPodSetCounts, PR
+\* #14835: the ungater "never ungates more Pods than the admission
+\* actually granted").
+UngateWithinGrant ==
+    [][running'[EJ] > running[EJ] => running'[EJ] <= Contract!Granted(EJ)']_allVars
+
+\* The created slots that are not finished.
+OpenSlots == {w \in Slots : created[w] /\ ~finished[w]}
+
+\* Under ElasticRunSpec: the Job does not keep two open slots for good.
+\* The scheduler admits the new slot and finishes the old one, or the job
+\* reconciler finishes the extra slots.
+\* Origin: upstream intent. normalizeActiveSlices keeps at most one slice
+\* with a quota reservation and at most one pending replacement of it, and
+\* Scheduler.admit finishes the old slice after the admission of the new
+\* one ("The job reconciler handles recovery if finishing the old slice
+\* fails").
+SlicesConverge == (Cardinality(OpenSlots) > 1) ~> (Cardinality(OpenSlots) <= 1)
+
+\* Under ElasticRunSpec: a new slot that replaces another slot does not stay
+\* pending for good: the scheduler reserves quota for it, or Kueue finishes
+\* it. The snapshot gives the charge of the replaced slot to the new slot
+\* as a credit, so the new slot needs only the difference.
+\* Origin: upstream intent (ReplacedWorkloadSlice, the credit of the
+\* replaced slice in the flavor assigner, KEP-77).
+ReplacementResolvesFor(w) ==
+    (created[w] /\ replFor[w] # NoSlice /\ Pending(w)) ~> (reserved[w] \/ finished[w])
+ReplacementResolves == \A w \in Slots : ReplacementResolvesFor(w)
+
+-----------------------------------------------------------------------------
+(* Inductive invariant                                                     *)
+(*                                                                         *)
+(* ElasticIndInv holds in every reachable state of the configurations that *)
+(* list it (MCElasticJob.start1.cfg, start2.cfg, errors-start1.cfg and     *)
+(* errors-start2.cfg). MCElasticJob.inductive.cfg and                      *)
+(* inductive-reserved.cfg check that it is inductive for the start states  *)
+(* with one created slot: TLC starts from each such state that satisfies   *)
+(* it, and checks that each step keeps it (model limit 8). The lemmas      *)
+(* below describe one slot as a record (SlotRec), so that MCElasticJob.tla *)
+(* can build the start states from the records of one slot.                *)
+(* Origin: model assumption (the proof method of rule 13 in AGENTS.md).    *)
+
+\* The scope of ElasticIndInv: the constants of the configurations that
+\* check it. The overrides of the correct configurations turn the open
+\* findings off (JobCopy, UngaterCopy, PatchApplies and the others); the
+\* lemmas need them, but a constant cannot name an override.
+IndScope ==
+    /\ Contract!NonSlices = {}
+    /\ ~AdmissionChecks /\ ~AmbiguousErrors /\ ~JobStatusLag /\ ~EvictInFlight
+    /\ ~TerminatingPods /\ StopWaitsForPods /\ ~WorkloadDeletion /\ ~CQDeletion
+    /\ ~WaitForPodsReady /\ WatchHistory = 0 /\ ~PartialScaleUp
+
+\* The variables that have one value in the scope.
+IndFixed ==
+    /\ \A w \in Workloads :
+           /\ ~deleting[w] /\ ~gone[w] /\ ~dt[w] /\ ~copyDT[w] /\ older[w] = {}
+           /\ hist[w] = <<>> /\ probeLvl[w] = 0 /\ minCount[w] = 0 /\ seenMin[w] = 0
+    /\ terminating[EJ] = 0
+    /\ cqObj = "live" /\ cqMem = "active"
+
+\* The facts about one slot, as a record.
+SlotRec(w) ==
+    [count |-> count[w], created |-> created[w], active |-> active[w],
+     reserved |-> reserved[w], admission |-> admission[w], admitted |-> admitted[w],
+     evicted |-> evicted[w], finished |-> finished[w], deleting |-> deleting[w],
+     gone |-> gone[w], dt |-> dt[w], replFor |-> replFor[w],
+     queue |-> queue[w], cache |-> cache[w], inflight |-> inflight[w],
+     copyCount |-> copyCount[w], preemptExpected |-> preemptExpected[w],
+     seen |-> seen[w], stale |-> stale[w], genCurrent |-> genCurrent[w],
+     replTarget |-> replTarget[w], finishing |-> finishing[w]]
+
+\* The object of a slot that Kueue did not create yet (see Init).
+NewObj ==
+    [active |-> TRUE, reserved |-> FALSE, admitted |-> FALSE, evicted |-> FALSE,
+     finished |-> FALSE, deleting |-> FALSE, gone |-> FALSE, dt |-> FALSE,
+     count |-> 0, admission |-> 0, created |-> FALSE]
+
+\* The lemmas of one Workload object o (the object in the API server, or
+\* an older object in the informer copy), with AdmissionChecks off: the
+\* conditions of Lifecycle!ConditionsConsistent.
+ObjLemma(o) ==
+    /\ o.admitted <=> o.reserved
+    /\ o.reserved <=> o.admission # 0
+    /\ o.created <=> o.count # 0
+    /\ ~o.created => o = NewObj
+
+\* The lemmas about the object, the scheduler and the queue of one slot. r
+\* is a record like SlotRec(w). It does not read seen, stale and the
+\* variables of the replaced slot, so that MCElasticJob.tla can filter the
+\* records before it adds them.
+SlotObjLemmas(r) ==
+    LET o == RecObj(r) IN
+    /\ ObjLemma(o)
+    /\ ~r.created =>
+           /\ r.replFor = NoSlice /\ r.queue = "none" /\ r.cache = "none"
+           /\ ~r.inflight /\ r.copyCount = 0 /\ ~r.preemptExpected
+    \* The scheduler. A patch in flight comes from a pop of a pending copy.
+    \* The event of a finished slot removes the assumed entry while the
+    \* patch is in flight.
+    /\ r.inflight =>
+           /\ ~r.reserved /\ r.queue # "nom" /\ r.copyCount # 0
+           /\ r.cache = "assumed" \/ (r.cache = "none" /\ r.finished)
+    /\ r.cache = "assumed" => r.inflight \/ (r.reserved /\ ~r.finished)
+    /\ r.queue = "nom" => ~r.inflight /\ r.cache = "none" /\ ~r.reserved /\ r.copyCount # 0
+    /\ r.queue = "out" => r.inflight \/ r.reserved
+    \* The preemptor.
+    /\ r.preemptExpected => r.evicted
+    \* CacheCoversReservations for one slot.
+    /\ r.reserved /\ ~r.finished => r.cache # "none"
+
+\* The lemmas about the informer copy seen of one slot. r is a record like
+\* SlotRec(w). After seen come at most one strict write (it needs
+\* ~stale), then any number of loose writes and user writes. The strict
+\* writes to a slot are Evict, EvictInactive, ResizeSlice,
+\* ReleaseAfterEviction and the finish (NormalizeFinish, FinishReplaced,
+\* FailToStart, MarkFinished). The loose writes are the admission patch,
+\* the NoFit write and the eviction of the preemptor. The user writes
+\* change only spec.active.
+SlotCopyLemmas(r) ==
+    LET o == RecObj(r)
+        c == r.seen
+    IN
+    /\ ObjLemma(c)
+    /\ ~r.stale => c = o
+    /\ c.created => r.created
+    \* The create event is not handled yet: only the user wrote after the
+    \* create.
+    /\ r.created /\ ~c.created =>
+           /\ r.stale /\ ~r.reserved /\ ~r.evicted /\ ~r.finished
+           /\ r.queue = "none" /\ r.cache = "none" /\ ~r.inflight /\ r.copyCount = 0
+           /\ ~r.preemptExpected
+    \* A finished copy: only the user writes after the finish.
+    /\ c.finished =>
+           /\ r.finished /\ r.reserved = c.reserved /\ r.admission = c.admission
+           /\ r.evicted = c.evicted /\ r.count = c.count
+    \* The event handler adds a slot to the cache only from a copy with a
+    \* reservation, and removes it at the event of a copy without one.
+    /\ r.cache = "synced" <=> CopyCharged(c)
+    \* A copy with a reservation. Only a strict write changes the count
+    \* (a scale-down), finishes the slot, or removes the reservation (after
+    \* an eviction). The preemptor writes the admission of the copy.
+    /\ CopyCharged(c) =>
+           /\ ~r.inflight
+           /\ c.evicted => r.evicted
+           /\ r.reserved => r.admission = c.admission /\ r.count <= c.count
+           /\ r.count # c.count => r.reserved /\ ~r.finished
+           /\ ~r.reserved => ~r.finished /\ c.evicted /\ r.count = c.count
+           /\ r.finished => r.reserved /\ r.evicted = c.evicted
+    \* A copy without a reservation. Only the admission patch reserves
+    \* quota, from the copy of the last pop (copyCount).
+    /\ CopyPending(c) /\ c.created =>
+           /\ r.reserved =>
+                  /\ ~r.finished /\ r.cache = "assumed" /\ ~r.inflight /\ ~r.evicted
+                  /\ r.stale /\ r.admission = r.copyCount
+           /\ r.finished => ~r.reserved /\ r.evicted = c.evicted /\ r.count = c.count
+           /\ ~r.reserved /\ r.evicted # c.evicted =>
+                  r.evicted /\ ~c.active /\ r.count = c.count /\ ~r.finished
+    \* The scheduler pops only a pending copy, and no patch reserves quota
+    \* before the patch of the pop.
+    /\ r.queue = "nom" \/ r.inflight => ~c.reserved
+    \* Only the event of the finished slot removes the assumed entry while
+    \* the patch is in flight. The event also removes the slot from the
+    \* queue.
+    /\ r.inflight /\ r.cache = "none" => c.finished /\ r.queue = "none"
+    /\ r.queue = "out" /\ ~r.inflight => CopyPending(c)
+    /\ r.queue \in {"heap", "inadm"} => CopyAdmissible(c)
+    \* QueueHoldsAdmissible for one slot.
+    /\ CopyAdmissible(o) /\ o.created /\ ~r.stale /\ ~r.inflight =>
+           r.queue \in {"heap", "inadm", "nom"}
+
+\* The lemmas about the copy of the replaced slot that the scheduler keeps
+\* (replTarget) and the finish of the goroutine (finishing). r is a record
+\* like SlotRec(w).
+SlotReplLemmas(r) ==
+    /\ r.finishing => r.replTarget # {} /\ ~r.inflight /\ r.queue # "nom"
+    /\ r.replTarget # {} =>
+           /\ r.queue = "nom" \/ r.inflight \/ r.finishing
+           /\ r.replFor # NoSlice
+           /\ \A t \in r.replTarget : t.slot = r.replFor
+    /\ ~r.created => ~r.genCurrent /\ r.replTarget = {} /\ ~r.finishing
+
+\* All lemmas about one slot.
+SlotLemmas(r) == SlotObjLemmas(r) /\ SlotCopyLemmas(r) /\ SlotReplLemmas(r)
+
+\* The lemma "status.active of the elastic Job counts the running Pods and
+\* the gated Pods". The Job controller writes status.active with each Pod
+\* change (JobStatusLag is off). It is a separate operator, so that
+\* MCElasticJob.broken-inductive-status-lemma.cfg can remove it
+\* (StatusLemmaOf). The inductive start states use StatusLemmaOf for the
+\* records of the Job.
+StatusLemmaOf(sa, r, g) == sa = r + g
+ElasticStatusLemma == StatusLemmaOf(statusActive[EJ], running[EJ], gated[EJ])
+
+\* The other lemmas about the elastic Job and its Pods. A done Job has no
+\* Pods. Write 3 of Job.Stop succeeds only when status.active is 0, and no
+\* Pod starts after it.
+ElasticJobLemmas ==
+    /\ jobDone[EJ] => gated[EJ] = 0
+    /\ stopping[EJ] => suspended[EJ]
+    /\ suspended[EJ] /\ ~stopping[EJ] => statusActive[EJ] = 0
+    /\ running[EJ] + gated[EJ] <= MaxCount
+
+\* The lemmas about all slots.
+SlotsLemmas ==
+    \* Only one slot can have the name of the current generation: the job
+    \* reconciler creates a slot only if no slot has the name, and Scale
+    \* changes the generation.
+    /\ \A v, u \in Slots : genCurrent[v] /\ genCurrent[u] => v = u
+    /\ \A v \in Slots : genCurrent[v] => count[v] = parallelism[EJ]
+    \* The scheduler processes one head at a time.
+    /\ \A v, u \in Slots : queue[v] = "nom" /\ queue[u] = "nom" => v = u
+    \* The bulk-move map holds the hashes of the slots of BulkHolders (see
+    \* Controllers): the inadmissible slots without a cache entry. A slot
+    \* with a cache entry that goes to the list leaves it at the event of
+    \* its reservation, without a move. As BulkLemma of Controllers, but
+    \* with any count: a resize changes the count of a pending slot in the
+    \* list, and its old hash stays in the map.
+    /\ bulkMoved \subseteq {<<n, replFor[v]>> : v \in BulkHolders, n \in 1..MaxCount}
+
+\* The lemmas that relate the slots, the Job and the quota: the lemmas
+\* about all slots, the contract lemmas (Lifecycle!IndInv) and the
+\* invariants of the controllers. The inductive start states build the
+\* other lemmas into the records, and filter only with these lemmas.
+ElasticCrossLemmas ==
+    /\ SlotsLemmas
+    /\ Contract!IndInv
+    /\ Contract!CapacitySafety
+    /\ SnapshotQuotaSafety
+    /\ CacheCoversReservations
+    /\ CacheCoversJobs
+    /\ QueueHoldsAdmissible
+
+\* An inductive invariant for the scope IndScope, with the open findings
+\* turned off. It implies the invariants of MCElasticJob.start2.cfg.
+ElasticIndInv ==
+    /\ IndScope
+    /\ ElasticTypeOK
+    /\ IndFixed
+    /\ \A w \in Slots : SlotLemmas(SlotRec(w))
+    /\ ElasticStatusLemma
+    /\ ElasticJobLemmas
+    /\ ElasticCrossLemmas
 
 =============================================================================
