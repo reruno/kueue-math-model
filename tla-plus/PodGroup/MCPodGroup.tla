@@ -53,6 +53,13 @@ BrokenKept(g, s, A) == TRUE
 \* UngateOnlyWhenAdmitted: Run does not wait for the admission.
 BrokenCanUngate(g) == exists[g] /\ ~finished[g] /\ ~deleting[g]
 
+\* The reconciler selects excess Pods even while the store has
+\* outstanding expectations.
+BrokenCanRemoveExcess(g, s) == CanSelectExcess(g, s)
+
+\* The reconciler overlooks an unretriable group that did not succeed.
+BrokenChecksUnretriableEnd(g) == FALSE
+
 \* FinalizersReleasedFor: finalizeJob does not remove the finalizers.
 BrokenFinalizesFinished(g) == FALSE
 
@@ -108,7 +115,22 @@ NoFinalizedFinish ==
 
 \* Kueue finishes the Workload of a single Pod that is gone: Kueue deleted
 \* the Pod for an eviction (FinishOrphan).
-NoOrphanFinish == ~\E g \in Singles : finished[g] /\ ~groupDone[g]
+NoOrphanFinish == ~\E g \in Singles : finished[g] /\ parked[g] /\ SingleGone(g)
+
+\* The user deletes a single Pod before Kueue admits its Workload. The
+\* orphan finish ends the charge for the reservation.
+NoDeletedSingleFinishBeforeAdmission ==
+    ~\E g \in Singles :
+        SingleGone(g) /\ finished[g] /\ reserved[g] /\ ~admitted[g]
+
+\* An unretriable group finishes its Workload after a Pod failure.
+NoUnretriableFailureFinish ==
+    ~\E g \in UnretriableGroups :
+        finished[g] /\ Num(g, Succeeded) = 0 /\ Num(g, Failed) > 0
+
+\* The informer still offers an excess Pod that the store expects.
+NoExcessRemovalPending ==
+    ~\E g \in Workloads, s \in PodStates : ExcessRemovalPending(g, s)
 
 \* Kueue finishes the Workload of a single Pod that failed.
 NoFailedSingleFinish == ~\E g \in Singles : finished[g] /\ Num(g, Failed) > 0
@@ -171,6 +193,13 @@ IndInit ==
     /\ created   = [g \in Workloads |-> TRUE]
     /\ replFor   = [g \in Workloads |-> Contract!NoSlice]
     /\ IndInv
+
+\* All Workloads in an unretriable configuration belong to groups
+\* whose Pods have retriable-in-group: "false".
+AllGroups == Workloads \ Singles
+
+\* The Jobs of a single Pod can disappear.
+SingleJobs == Singles
 
 \* The groups are symmetric, and the single Pods are symmetric: no step
 \* depends on the name of a group or of a single Pod. Only the

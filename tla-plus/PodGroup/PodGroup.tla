@@ -61,16 +61,13 @@
 (*     does not count a terminating single Pod, as status.active of a      *)
 (*     batch/v1 Job does not (terminating Pods are out of the scope of     *)
 (*     Lifecycle). PodCapacitySafety counts them (open finding PG2).       *)
-(*   - finished: Finished=True, but not for the Workload of a single Pod   *)
-(*     that Kueue finishes because the Pod is gone (CFinished). Lifecycle  *)
-(*     has no Job deletion. That Workload has no reservation, and Kueue    *)
-(*     never reserves it again, so the contract sees a pending Workload    *)
-(*     that the scheduler never selects.                                   *)
+(*   - finished: Finished=True, including the orphan finish of a single   *)
+(*     Pod after JobDeleted.                                              *)
 (*   - suspended: not started, a history variable. Kueue starts the group  *)
 (*     with the first ungated Pod. The model step StopDone stops it after  *)
 (*     the job reconciler deleted the ungated Pods.                        *)
-(*   - jobDone: groupDone, a history variable. It becomes TRUE when the    *)
-(*     group is finished (GroupFinished) for the first time.               *)
+(*   - jobDone: groupDone. The group ends or Load observes that the single *)
+(*     Pod is gone.                                                       *)
 (*   - parallelism: the count. The model has no partial admission.         *)
 (* The steps of the scheduler and of the Workload reconciler reuse the     *)
 (* contract steps. The steps of the Pod integration write the facts        *)
@@ -107,24 +104,15 @@
 (*   1. One ClusterQueue, no Cohort, no preemption policy (Evict can       *)
 (*      happen at any time), no node capacity: kube-scheduler can always   *)
 (*      bind an ungated Pod.                                               *)
-(*   2. Batch groups only: no serving groups (pod-group-serving), no       *)
-(*      groups with retriable-in-group: false (Kueue finishes such a group *)
-(*      when no Pod is active, also without a running Pod, and JobComplete *)
-(*      of Lifecycle needs running > 0; docs/pod-group.md, open question   *)
-(*      5), one role for each group, no partial admission, no TAS, no      *)
-(*      prebuilt Workload, no owner (StatefulSet, LeaderWorkerSet).        *)
+(*   2. Batch groups only. For an unretriable group, all its Pods have     *)
+(*      retriable-in-group: false, and their informer copies are current. *)
+(*      No serving groups, several roles, partial admission, TAS,        *)
+(*      prebuilt Workload or owner (StatefulSet, LeaderWorkerSet).        *)
 (*      FailToStart has no step: the group start fails for good only for a *)
 (*      Pod that does not match its role.                                  *)
-(*   3. Single Pods: the user does not delete a single Pod (only Kueue     *)
-(*      deletes it, for an eviction or a Workload deletion). If the Pod   *)
-(*      never ran, Kueue then finishes the Workload while the Job is not  *)
-(*      done, and only the hidden finish (CFinished) of a Workload without *)
-(*      a reservation fits the contract: Lifecycle has no Job deletion    *)
-(*      (docs/pod-group.md, open question 4). The Workload of a stopped   *)
-(*      single Pod stays parked (Requeued=False) also after a             *)
-(*      reactivation: the model has no eviction reason, and Kueue requeues *)
-(*      it again only after a deactivation. No prebuilt Workload, no      *)
-(*      Deployment owner.                                                  *)
+(*   3. A parked Workload of a single Pod stays parked after a            *)
+(*      reactivation. The model has no eviction reason. No prebuilt       *)
+(*      Workload or Deployment owner.                                     *)
 (*   4. ReclaimablePods: the Succeeded Pods of a running group still use   *)
 (*      the quota. In Kueue, reconcileReclaimablePods frees it. The        *)
 (*      contract has no reclaimable Pods (limit 1 of Lifecycle).          *)
@@ -191,7 +179,7 @@ CONSTANTS
     ElasticSlices,    \* Must be <<>>: no elastic Job.
     \* The user.
     PodBudget,        \* The most Pods that the user creates for one group.
-    UserDeletes,      \* TRUE if the user can delete a Pod of a group.
+    UserDeletes,      \* TRUE if the user can delete a Pod.
     Singles,          \* The members of Workloads that are single Pods: a
                       \* Pod without the label
                       \* kueue.x-k8s.io/pod-group-name. Its Workload has a
@@ -204,6 +192,11 @@ CONSTANTS
                       \* write later: the job reconciler reads an old copy
                       \* of the Pods of a group (see lag).
 
+\* Groups whose Pods have retriable-in-group: "false". By default, all
+\* groups are retriable. Each configuration that enables unretriable
+\* groups also enables the corresponding Lifecycle event.
+UnretriableGroups == {}
+
 ASSUME
     /\ ElasticSlices = <<>>
     /\ MaxCount \in Nat \ {0}
@@ -213,7 +206,8 @@ ASSUME
     /\ FastGroups \subseteq Workloads \ Singles
     /\ PodLag \in BOOLEAN
     \* With PodLag, the user does not delete a Workload (model limit 5).
-    /\ PodLag => ~WorkloadDeletion
+    /\ PodLag => ~WorkloadDeletion /\ UnretriableGroups = {}
+    /\ UnretriableGroups \subseteq Workloads \ Singles
 
 -----------------------------------------------------------------------------
 (* The states of a Pod                                                     *)
@@ -335,8 +329,8 @@ VARIABLES
     \* @writes: none: history variables for the mapping to the contract.
     started,    \* started[g]: Kueue ungated a Pod for the admission, and
                 \* did not stop the group after that (see StopDone).
-    groupDone,  \* groupDone[g]: the group was finished (GroupFinished)
-                \* once.
+    groupDone,  \* groupDone[g]: the group reached a terminal state, or
+                \* Load observed that the single Pod was gone.
     \* @writes: none: the state of a reconcile in progress.
     stopping    \* stopping[g]: the job reconciler deleted the single Pod
                 \* in reconcileEvicted, and releases the quota next in the
@@ -471,14 +465,18 @@ PendingOps(g) == exists[g] /\ \E x \in DOMAIN lag[g] : x[3]
 \* never asks Finished for it.
 SingleEnded == (Succeeded \cup Failed) \ Deleting
 
-\* The group with the bag b of Pods is finished: the count of Succeeded
-\* Pods is the total count. The model has only retriable batch groups
-\* (model limit 2). A single Pod is finished when it is Succeeded or
-\* Failed.
+\* A group finishes after all expected Pods succeed, or if it is
+\* unretriable and every Pod has a terminal phase. An empty list has
+\* no annotated Pod. A deletion timestamp alone is not a terminal phase.
 \* @code: pkg/controller/jobs/pod.Pod.Finished
+\* @code: pkg/controller/jobs/pod.Pod.isUnretriableGroup
+\* @code: pkg/util/pod.IsTerminated
 FinishedIn(g, b) ==
     IF IsSingle(g) THEN BagNum(b, SingleEnded) > 0
-    ELSE BagNum(b, Succeeded) = count[g]
+    ELSE \/ BagNum(b, Succeeded) = count[g]
+         \/ /\ g \in UnretriableGroups
+            /\ BagNum(b, Succeeded \cup Failed) > 0
+            /\ BagNum(b, PodStates \ (Succeeded \cup Failed)) = 0
 
 \* The group is finished in the API server, and in the list of the job
 \* reconciler.
@@ -495,20 +493,10 @@ RunCount == [g \in Workloads |-> Num(g, CountedRunning(g))]
 \* The contract variable suspended.
 Stopped == [g \in Workloads |-> ~started[g]]
 
-\* The contract variable finished: Finished=True, but not for the Workload
-\* of a single Pod that Kueue finished because the Pod is gone, before the
-\* Pod ended (FinishOrphan). See the header. For a group, finished implies
-\* groupDone (WorkloadLemma), so the configurations without single Pods
-\* use finished as it is, which TLC checks faster.
-CFinished ==
-    IF Singles = {} THEN finished
-    ELSE [g \in Workloads |-> finished[g] /\ groupDone[g]]
-
 Contract == INSTANCE Lifecycle
                 WITH running <- RunCount, suspended <- Stopped,
                      nominalQuota <- Quota,
                      jobDone <- groupDone, parallelism <- count,
-                     finished <- CFinished,
                      \* The spec does not track the AdmissionCheck states
                      \* (the default CheckNames = {} of Lifecycle): the
                      \* checks are abstract.
@@ -636,35 +624,31 @@ CreatePod(g) ==
     /\ made' = [made EXCEPT ![g] = @ + 1]
     /\ UNCHANGED <<wlVars, exists, started, groupDone, stopping>>
 
-\* @env: user: the user deletes a Pod of the group (not a single Pod:
-\*       model limit 3).
+\* @env: user: the user deletes a Pod. The API server sets its deletion
+\*       timestamp and the Pod keeps its finalizer.
 DeletePod(g, s) ==
-    /\ UserDeletes /\ ~IsSingle(g)
+    /\ UserDeletes /\ ~stopping[g]
     /\ s \notin Deleting /\ pods[g][s] > 0
     /\ EnvMove(g, s, DeleteOf(s))
     /\ UNCHANGED <<wlVars, exists, made, started, groupDone, stopping>>
 
-\* The steps below reuse a contract step. The contract sees CFinished, not
-\* finished, so each one keeps finished itself, and checks it where Kueue
-\* does.
-
 \* @env: user: the user sets spec.active=false.
 Deactivate(g) ==
     /\ exists[g]
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!Deactivate(g)
 
 \* @env: user: the user sets spec.active=true.
 Reactivate(g) ==
     /\ exists[g]
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!Reactivate(g)
 
 \* @env: user: the user deletes the Workload. The finalizer
 \*       kueue.x-k8s.io/resource-in-use keeps it.
 DeleteWorkload(g) ==
     /\ exists[g] /\ ~finished[g]
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!DeleteWorkload(g)
 
 -----------------------------------------------------------------------------
@@ -683,7 +667,7 @@ InQueue(g) == ~parked[g]
 Reserve(g) ==
     /\ exists[g] /\ ~deleting[g] /\ ~finished[g]
     /\ InQueue(g)
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!Reserve(g)
 
 \* All AdmissionChecks of g are Ready. The Workload reconciler sets
@@ -692,7 +676,7 @@ Reserve(g) ==
 \* @code: pkg/workload.SyncAdmittedCondition
 AdmitAfterChecks(g) ==
     /\ ~finished[g]
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!AdmitAfterChecks(g)
 
 \* A component evicts g (see Lifecycle!Evict).
@@ -700,7 +684,7 @@ AdmitAfterChecks(g) ==
 \* @code: pkg/workload.Evict
 Evict(g) ==
     /\ ~finished[g]
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!Evict(g)
 
 \* The Workload reconciler evicts an inactive Workload.
@@ -708,7 +692,7 @@ Evict(g) ==
 \* @code: pkg/workload.Evict
 EvictInactive(g) ==
     /\ exists[g] /\ ~finished[g]
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!EvictInactive(g)
 
 \* The Workload reconciler removes the reservation of g that is not
@@ -718,7 +702,7 @@ EvictInactive(g) ==
 \* @code: pkg/controller/core.WorkloadReconciler.markUnadmitted
 UnreserveOnQueueStop(g) ==
     /\ ~finished[g]
-    /\ UNCHANGED <<grpVars, finished, parked>>
+    /\ UNCHANGED <<grpVars, parked>>
     /\ Contract!UnreserveOnQueueStop(g)
 
 -----------------------------------------------------------------------------
@@ -799,6 +783,14 @@ CreateWorkload(g) ==
 -----------------------------------------------------------------------------
 (* Actions of the job reconciler: FindMatchingWorkloads                    *)
 
+\* A Pod of class s can be selected as excess in the informer list.
+CanSelectExcess(g, s) ==
+    /\ ~IsSingle(g) /\ exists[g]
+    /\ s \in Active \ {"Rx"} /\ List(g)[s] > 0
+    /\ IsExcess(g, s, Active)
+
+CanRemoveExcess(g, s) == CanSelectExcess(g, s) /\ ~PendingOps(g)
+
 \* FindMatchingWorkloads removes the finalizer of an excess active Pod
 \* and deletes it (model limit 7). It runs for each reconcile of a group
 \* with a Workload, also for a finished or deleted Workload. For a single
@@ -808,10 +800,7 @@ CreateWorkload(g) ==
 \* @code: pkg/controller/jobs/pod.Pod.FindMatchingWorkloads
 \* @code: pkg/controller/jobs/pod.Pod.removeExcessPods
 RemoveExcess(g, s) ==
-    /\ ~IsSingle(g) /\ exists[g] /\ ~PendingOps(g)
-    /\ s \in Active /\ List(g)[s] > 0
-    /\ s # "Rx"
-    /\ IsExcess(g, s, Active)
+    /\ CanRemoveExcess(g, s)
     /\ \E h \in ExcessHandles(g, s) : KueueExcess(g, h)
     /\ UNCHANGED <<wlVars, exists, made, started, groupDone, stopping>>
 
@@ -944,9 +933,8 @@ ReleaseAfterEviction(g) ==
 \* @code: pkg/workload.Finish
 MarkFinished(g) ==
     /\ PastDeletion(g) /\ ListFinished(g)
-    /\ finished' = [finished EXCEPT ![g] = TRUE]
-    /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, parked, grpVars>>
+    /\ UNCHANGED <<parked, grpVars>>
+    /\ Contract!MarkFinished(g)
 
 \* The job reconciler removes the finalizer of the Pods of a finished
 \* Workload.
@@ -1048,6 +1036,18 @@ FinalizeDeletedSingle(g, s) ==
     /\ \E h \in HandlesIn(g, 2, s) : KueueUnfin(g, h, FALSE)
     /\ UNCHANGED <<wlVars, exists, made, started, groupDone, stopping>>
 
+\* The user created the single Pod, and the API server removed it.
+SingleGone(g) == IsSingle(g) /\ made[g] = 1 /\ Num(g, PodStates) = 0
+
+\* Load observes that the single Pod is gone. This is JobDeleted of
+\* the contract. The reconcile that stopped the Pod releases quota
+\* before Load can observe the deletion.
+\* @code: pkg/controller/jobs/pod.Pod.Load
+ObserveSingleDeletion(g) ==
+    /\ exists[g] /\ ~stopping[g] /\ SingleGone(g)
+    /\ UNCHANGED <<exists, pods, lag, made, started, parked, stopping>>
+    /\ Contract!JobDeleted(g)
+
 \* finalizeWorkloads finishes the Workload of a gone single Pod
 \* (FinishOrphanedWorkloads; the Workload has a controller reference to
 \* the Pod).
@@ -1066,10 +1066,9 @@ CanFinishOrphan(g) == TRUE
 FinishOrphan(g) ==
     /\ IsSingle(g) /\ CanFinishOrphan(g)
     /\ exists[g] /\ ~deleting[g] /\ ~finished[g]
-    /\ made[g] = 1 /\ Num(g, PodStates) = 0
-    /\ finished' = [finished EXCEPT ![g] = TRUE]
-    /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, parked, grpVars>>
+    /\ SingleGone(g)
+    /\ UNCHANGED <<parked, grpVars>>
+    /\ Contract!MarkFinished(g)
 
 -----------------------------------------------------------------------------
 (* Actions of Kubernetes                                                   *)
@@ -1081,8 +1080,27 @@ Bind(g, s) ==
     /\ EnvMove(g, s, BindOf(s))
     /\ UNCHANGED <<wlVars, exists, made, started, groupDone, stopping>>
 
-\* The group is finished after the Pod in the state s ends in the state t:
-\* for a single Pod, if it was not deleting.
+\* @env: kubernetes: kube-scheduler binds an ungated Pod, and the
+\*       kubelet fails it before it enters the Running phase.
+PendingPodFails(g) ==
+    /\ g \in UnretriableGroups /\ pods[g]["P"] > 0
+    /\ EnvMove(g, "P", "F")
+    /\ UNCHANGED <<wlVars, exists, made, started, groupDone, stopping>>
+
+\* Pod.Finished also detects failure for an unretriable group.
+ChecksUnretriableEnd(g) == g \in UnretriableGroups /\ ListFinished(g)
+
+\* The job reconciler observes the terminal group before it writes
+\* Finished. It can observe a terminal group with no running Pod.
+\* @code: pkg/controller/jobs/pod.Pod.Finished
+ObserveUnretriableEnd(g) ==
+    /\ PastDeletion(g) /\ ChecksUnretriableEnd(g)
+    /\ UNCHANGED <<exists, pods, lag, made, started, parked, stopping>>
+    /\ Contract!JobEndsWithoutRunning(g)
+
+\* A successful group and a single Pod that is not deleting map
+\* directly to JobComplete. For unretriable groups whose Pods fail,
+\* the reconcile observes the failure after the last Pod ends.
 EndsGroup(g, s, t) ==
     IF IsSingle(g) THEN s \in {"R", "R0"}
     ELSE BagNum(Moved(pods[g], s, t), Succeeded) = count[g]
@@ -1166,7 +1184,8 @@ DisruptionStep(g) ==
     \/ Evict(g) \/ EvictInactive(g) \/ UnreserveOnQueueStop(g)
     \/ Deactivate(g) \/ Reactivate(g) \/ DeleteWorkload(g)
     \/ StopDone(g) \/ ReleaseAfterEviction(g) \/ RemoveWorkload(g)
-    \/ FinishOrphan(g)
+    \/ ObserveSingleDeletion(g) \/ FinishOrphan(g)
+    \/ PendingPodFails(g) \/ ObserveUnretriableEnd(g)
     \/ \E s \in PodStates :
            \/ DeletePod(g, s) \/ StopPod(g, s)
            \/ DeletionStop(g, s) \/ DeletionFinalize(g, s)
@@ -1198,6 +1217,8 @@ Fairness(g) ==
     /\ WF_vars(RemoveWorkload(g))
     /\ WF_vars(\E s \in PodStates : FinalizeTerminatingGroup(g, s))
     /\ WF_vars(\E s \in PodStates : FinalizeDeletedSingle(g, s))
+    /\ WF_vars(ObserveSingleDeletion(g))
+    /\ WF_vars(ObserveUnretriableEnd(g))
     /\ WF_vars(FinishOrphan(g))
     /\ WF_vars(\E x \in DOMAIN lag[g] : HandleEvent(g, x))
     /\ WF_vars(\E s \in {"Rd", "Rx"} : \E t \in EndsOf(s) : PodEnd(g, s, t))
@@ -1250,6 +1271,23 @@ TypeOK ==
     /\ parked    \in [Workloads -> BOOLEAN]
     /\ stopping  \in [Workloads -> BOOLEAN]
 
+\* The API server removed or finalized this Pod after an excess removal.
+\* The store still expects the Pod event, and the old copy is still
+\* eligible for excess removal.
+ExcessRemovalPending(g, s) ==
+    /\ CanSelectExcess(g, s)
+    /\ \E h \in ExcessHandles(g, s) :
+           h[3] /\ (h[1] = Gone \/ h[1] = "Rx")
+
+\* The reconciler does not select the same excess Pod before it
+\* observes the first removal. This checks the attempt even if the
+\* second API call would change nothing.
+\* Origin: upstream intent. FindMatchingWorkloads returns errPendingOps
+\* until Load observes the expected events.
+NoRepeatedExcessRemoval ==
+    \A g \in Workloads, s \in PodStates :
+        ExcessRemovalPending(g, s) => ~CanRemoveExcess(g, s)
+
 \* The ungated Pods of a group that can run, run or succeeded are at most
 \* the total count. If this fails, Kueue starts more Pods than the
 \* Workload admits.
@@ -1259,13 +1297,6 @@ TypeOK ==
 UngatedWithinCount ==
     \A g \in Workloads : Num(g, Active \cap Ungated) <= count[g]
 
-\* The single Pod g was deleted by Kueue, or is gone, and the Workload is
-\* not deleted: Kueue deleted the Pod for an eviction (the user does not
-\* delete a single Pod, model limit 3).
-SinglePodStopped(g) ==
-    /\ IsSingle(g) /\ made[g] = 1 /\ ~deleting[g] /\ ~groupDone[g]
-    /\ Num(g, PodStates \ Deleting) = 0
-
 \* After Kueue deleted a single Pod for an eviction and released the
 \* quota, the Workload never gets a reservation again.
 \* Origin: upstream intent. clearAdmissionAfterEviction: "A pod-owned
@@ -1274,7 +1305,7 @@ SinglePodStopped(g) ==
 \* SkipReassignmentForPodOwnedWorkloads,
 \* https://github.com/kubernetes-sigs/kueue/pull/12980).
 DeletedSingleNotRequeued ==
-    \A g \in Workloads : SinglePodStopped(g) /\ ~stopping[g] => ~reserved[g]
+    \A g \in Singles : parked[g] => ~reserved[g]
 
 \* The Pods in the phase Running, also the terminating ones, of all groups
 \* and single Pods.
@@ -1331,6 +1362,18 @@ WorkloadCreatedFor(g) == <>[]EnoughPods(g) => <>exists[g]
 \* to release quota", gate FinishOrphanedWorkloads).
 StoppedSingleFinishesFor(g) == parked[g] ~> (finished[g] \/ ~exists[g])
 
+\* Origin: observed behavior. Once Load reports a missing single Pod,
+\* finalizeWorkloads finishes its Workload or removes its finalizer.
+DeletedSingleFinishes ==
+    \A g \in Singles : (SingleGone(g) /\ exists[g]) ~> (finished[g] \/ ~exists[g])
+
+\* Origin: observed behavior. reconcileFinishedJob sets the Workload
+\* to Finished when Finished reports an unretriable group is done.
+UnretriableGroupFinishes ==
+    \A g \in UnretriableGroups :
+        (<>[](exists[g] /\ GroupFinished(g))) => <>(finished[g] \/ deleting[g])
+
+
 \* Under ProgressSpec: every group finishes, also when the groups compete
 \* for quota.
 \* Origin: model assumption (each Pod succeeds once it runs).
@@ -1381,11 +1424,8 @@ WorkloadLemma(g) ==
               ELSE \A s \in PodStates \ {"Rx"} : pods[g][s] = 0
     \* The user created all Pods.
     /\ SumOver(pods[g], PodStates) <= made[g]
-    \* The model has no FailToStart: only a finished group finishes its
-    \* Workload. A single Pod also by FinishOrphan, after the Pod is gone.
-    \* That Workload is parked, so it has no reservation (CFinished).
-    /\ finished[g] /\ ~groupDone[g] =>
-           IsSingle(g) /\ parked[g] /\ Num(g, PodStates) = 0
+    \* A Workload finishes only when its Job ends or the Pod is gone.
+    /\ finished[g] => groupDone[g]
 
 \* The lemmas of IndInv about the Pods of g. Without the first one,
 \* IndInv is not inductive (MCPodGroup.broken-inductive-lemma.cfg).
@@ -1398,8 +1438,13 @@ PodLemma(g) ==
            finished[g] \/ deleting[g]
     \* groupDone tells the truth while the Workload is not finished or
     \* deleted.
-    /\ GroupFinished(g) => groupDone[g]
-    /\ groupDone[g] /\ ~finished[g] /\ ~deleting[g] => GroupFinished(g)
+    /\ g \notin UnretriableGroups /\ GroupFinished(g) => groupDone[g]
+    /\ groupDone[g] /\ ~finished[g] /\ ~deleting[g] =>
+           \/ GroupFinished(g)
+           \/ IsSingle(g) /\ Num(g, PodStates \ Deleting) = 0
+           \* The API server can remove the last failed Pod after the
+           \* reconcile observes the end of an unretriable group.
+           \/ g \in UnretriableGroups /\ Num(g, PodStates) = 0
     \* A finished group has no ungated Pending Pod: the Succeeded Pods
     \* fill the total count.
     /\ groupDone[g] => Num(g, {"P", "P0"}) = 0
@@ -1415,15 +1460,14 @@ SingleLemma(g) ==
            \* Kueue removes the finalizer of a single Pod that is not
            \* deleting only for a finished Workload.
            /\ Num(g, {"G0", "S0", "F0"}) > 0 => finished[g]
-           \* Only Kueue deletes a single Pod: for a deleted Workload, or
-           \* for an eviction.
-           /\ Num(g, Deleting) > 0 => deleting[g] \/ stopping[g] \/ parked[g]
-           /\ Num(g, {"Rx"}) > 0 \/ (made[g] = 1 /\ Num(g, PodStates) = 0) =>
-                  deleting[g] \/ parked[g]
+           \* The Pod can be deleting without a Workload eviction.
+           /\ ~UserDeletes =>
+                  /\ Num(g, Deleting) > 0 => deleting[g] \/ stopping[g] \/ parked[g]
+                  /\ Num(g, {"Rx"}) > 0 \/ SingleGone(g) => deleting[g] \/ parked[g]
            \* A parked Workload: the Pod is deleted or gone, and the
            \* Workload has no reservation (DeletedSingleNotRequeued).
            /\ parked[g] =>
-                  /\ ~reserved[g] /\ ~started[g] /\ ~groupDone[g]
+                  /\ ~started[g]
                   /\ made[g] = 1 /\ (exists[g] \/ deleting[g])
                   /\ Num(g, PodStates \ Deleting) = 0
            \* The reconcile that deleted the Pod for an eviction releases

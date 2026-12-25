@@ -946,9 +946,11 @@ Not done yet:
 `docs/pod-group.md` explains the abstraction, the mapping to the contract
 and to the code, and the limits. The spec refines the contract directly:
 the group Workload is the contract Workload, and the Pods of the group
-are the contract Job. The contract does not change. Two history variables
-(`started`, `groupDone`) map the Pods to `suspended` and `jobDone` of the
-contract.
+are the contract Job. Two history variables (`started`, `groupDone`)
+map the Pods to `suspended` and `jobDone` of the contract. The contract
+allows the Job to end without a running Pod (`JobEndsWithoutRunning`) or
+to disappear (`JobDeleted`). PodGroup enables these events for
+unretriable groups and single Pods, respectively.
 
 What the spec has:
 
@@ -966,7 +968,10 @@ What the spec has:
 - Single Pods (the constant `Singles`): a Workload for each Pod,
   `Pod.IsActive` always false, the parked Workload
   (`SkipReassignmentForPodOwnedWorkloads`), the finalizer of a deleted
-  Pod, and the orphan finish (`FinishOrphanedWorkloads`).
+  Pod, and the orphan finish (`FinishOrphanedWorkloads`). The user can
+  delete the Pod before admission.
+- Unretriable groups. The job reconciler can finish a group if every
+  Pod in its list has a terminal phase.
 - The informer lag of the Pods of a group (the constant `PodLag`): the
   job reconciler reads an informer copy of the Pods, the write kinds of
   the Pod writes, and the store `finalizedPods` of the expectations
@@ -975,19 +980,16 @@ What the spec has:
   the Workload with the first runnable Pod.
 - The properties `UngatedWithinCount`, `UngateOnlyWhenAdmitted`,
   `FinalizersReleased`, `WorkloadCreated`, `DeletedSingleNotRequeued`,
-  `StoppedSingleFinishes` and `PodCapacitySafety`, and all contract
-  properties.
+  `StoppedSingleFinishes`, `DeletedSingleFinishes`,
+  `UnretriableGroupFinishes`, `NoRepeatedExcessRemoval` and
+  `PodCapacitySafety`, and all contract properties.
 
 The open findings PG1, PG2 and PG3 and the model limits are in the header of
 `PodGroup.tla`.
 
 Not done yet:
 
-- The user deletes a single Pod. It needs a contract step for the
-  deletion of a Job (an open question in `docs/pod-group.md`).
 - Serving groups, several roles.
-- Unretriable groups. They need a contract step for a Job that is done
-  without a running Pod (an open question in `docs/pod-group.md`).
 - ReclaimablePods. It needs a change of the contract: the charge becomes
   `admission - reclaimable` (an open question in `docs/pod-group.md`).
 - The grace period of a terminating Pod (`PodActivity`). It needs a
