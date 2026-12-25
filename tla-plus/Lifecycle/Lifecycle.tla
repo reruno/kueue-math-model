@@ -79,7 +79,9 @@ CONSTANTS
                      \* the slots of the elastic Job (ElasticSlices).
     Quota,           \* The nominal quota of the ClusterQueue, in Pods.
     MaxCount,        \* The largest Pod count of one Workload.
-    AdmissionChecks, \* TRUE if the ClusterQueue has AdmissionChecks.
+    AdmissionChecks, \* TRUE if the ClusterQueue has AdmissionChecks. Their
+                     \* names are CheckNames. With CheckNames = {}, the
+                     \* states of the checks are abstract (see CheckNames).
     WorkloadDeletion,\* TRUE if a user can delete a Workload object while
                      \* its Job stays.
     ElasticSlices    \* The Workload slots (WorkloadSlices) of the one
@@ -130,6 +132,30 @@ NoSlice == "none"
 \* The largest number in the finite set S of numbers; 0 if S is empty.
 MaxOf(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A k \in S : k <= m
 
+\* The states of an AdmissionCheck in the status of a Workload.
+CheckStates == {"Pending", "Ready", "Retry", "Rejected"}
+
+\* The names of the AdmissionChecks of the ClusterQueue whose states the
+\* model tracks. By default, {}: the states are abstract, as before the
+\* check states were in the contract. Then the Workload reconciler can
+\* admit a reserved Workload at any time (the checks became Ready), an
+\* eviction at any time stands for a Retry check, and a deactivation at
+\* any time stands for a Rejected check. The feature specs that do not
+\* track the states use this default. A configuration that tracks them
+\* replaces this operator (CheckNames <- OneCheck, or
+\* CheckNames <- [Lifecycle] OneCheck in a lower-level spec).
+CheckNames == {}
+
+\* The AdmissionChecks of the ClusterQueue whose states the model tracks.
+Checks == IF AdmissionChecks THEN CheckNames ELSE {}
+
+\* The model tracks the states of the AdmissionChecks.
+TracksChecks == Checks # {}
+
+\* The check states of a Workload after an eviction: every check is
+\* Pending. For CheckNames = {}, the empty function.
+PendingChecks == [c \in Checks |-> "Pending"]
+
 VARIABLES
     \* The Workload object.
     count,      \* count[w]: spec.podSets[0].count.
@@ -151,6 +177,11 @@ VARIABLES
     replFor,    \* replFor[w]: the annotation
                 \* kueue.x-k8s.io/workload-slice-replacement-for: the slot
                 \* that w replaces, or NoSlice.
+    checks,     \* checks[w][c]: the state of the AdmissionCheck c in
+                \* status.admissionChecks of w: "Pending", "Ready",
+                \* "Retry" or "Rejected" (see Checks). "Pending" also
+                \* stands for an entry that the Workload reconciler did
+                \* not add yet: Kueue treats both as not Ready.
     \* The Job object j (see Jobs) and its Pods.
     suspended,  \* suspended[j]: spec.suspend of the Job: the Job
                 \* controller stops its Pods. See StopJob.
@@ -164,7 +195,7 @@ VARIABLES
                 \* Workload.
 
 wlVars  == <<count, active, reserved, admission, admitted, evicted, finished,
-            deleting, created, replFor>>
+            deleting, created, replFor, checks>>
 jobVars == <<suspended, running, jobDone, parallelism>>
 vars    == <<wlVars, jobVars>>
 
@@ -321,6 +352,49 @@ CanRemove(w) ==
 \* Workload.
 CanAdmit(w) == active[w]
 
+\* All checks in the check states ck are Ready.
+ChecksReadyIn(ck) == \A c \in Checks : ck[c] = "Ready"
+
+\* All AdmissionChecks of w are Ready. With CheckNames = {}, this is TRUE:
+\* the abstract checks can become Ready at any time.
+AllChecksReady(w) == ChecksReadyIn(checks[w])
+
+\* w has a check in the state Retry, or in the state Rejected.
+HasRetry(w)    == \E c \in Checks : checks[w][c] = "Retry"
+HasRejected(w) == \E c \in Checks : checks[w][c] = "Rejected"
+
+\* The Workload reconciler sets Admitted only if all checks of w are
+\* Ready (SyncAdmittedCondition).
+ChecksAllowAdmit(w) == AllChecksReady(w)
+
+\* The reservation write sets Admitted only if the ClusterQueue has no
+\* AdmissionChecks, or if the model tracks the check states and all
+\* checks of w are Ready (the scheduler calls HasAllRequiredChecks, then
+\* SyncAdmittedCondition). With the abstract checks, the checks of a
+\* pending Workload are not all Ready.
+ReserveAdmits(w) ==
+    IF ~AdmissionChecks THEN TRUE ELSE TracksChecks /\ ChecksAllowAdmit(w)
+
+\* ReserveAdmits for a write from a copy with the check states ck. The
+\* Controllers spec uses it: the scheduler writes the reservation from the
+\* copy that it popped.
+ReserveAdmitsWith(ck) ==
+    IF ~AdmissionChecks THEN TRUE ELSE TracksChecks /\ ChecksReadyIn(ck)
+
+\* The check states of w after an eviction: the eviction write sets all
+\* checks to Pending (ResetChecksOnEviction). So a new eviction for a
+\* Retry check needs a new write of the check controller.
+ChecksAfterEviction(w) == PendingChecks
+
+\* The Workload reconciler evicts w for a Retry check only if w is active
+\* and has no Rejected check: Rejected wins, and an inactive Workload
+\* gets EvictInactive first.
+RetryEvicts(w) == active[w] /\ HasRetry(w) /\ ~HasRejected(w)
+
+\* The Workload reconciler deactivates w for a Rejected check only if w
+\* has a reservation or is evicted, and is not finished.
+RejectDeactivates(w) == HasRejected(w) /\ (reserved[w] \/ evicted[w]) /\ ~finished[w]
+
 \* No other slot of the elastic Job is evicted and keeps its reservation,
 \* except the slot that w replaces.
 SliceMayStart(w) ==
@@ -380,6 +454,7 @@ Init ==
     /\ deleting  = [w \in Workloads |-> FALSE]
     /\ created   = [w \in Workloads |-> CreatedAtStart(w)]
     /\ replFor   = [w \in Workloads |-> NoSlice]
+    /\ checks    = [w \in Workloads |-> PendingChecks]
     /\ suspended = [j \in Jobs |-> TRUE]
     /\ running   = [j \in Jobs |-> 0]
     /\ jobDone   = [j \in Jobs |-> FALSE]
@@ -390,13 +465,17 @@ Init ==
 (* actions: they write some fields, and the action keeps the others.       *)
 
 \* The status write of a quota reservation of n Pods: QuotaReserved, the
-\* admission and, if the ClusterQueue has no AdmissionChecks, Admitted. It
-\* clears Evicted.
-SetReservation(w, n) ==
+\* admission and Admitted if ReserveAdmits(w): the ClusterQueue has no
+\* AdmissionChecks, or all tracked checks of w are Ready. It clears
+\* Evicted. The check states do not change. SetReservationAs is the same
+\* write with the Admitted value a.
+SetReservationAs(w, n, a) ==
     /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
     /\ admission' = [admission EXCEPT ![w] = n]
-    /\ admitted'  = [admitted  EXCEPT ![w] = ~AdmissionChecks]
+    /\ admitted'  = [admitted  EXCEPT ![w] = a]
     /\ evicted'   = [evicted   EXCEPT ![w] = FALSE]
+
+SetReservation(w, n) == SetReservationAs(w, n, ReserveAdmits(w))
 
 \* The status write of a release: no reservation, no admission, and not
 \* Admitted.
@@ -416,29 +495,32 @@ Reserve(w) ==
     /\ \E n \in ReserveCounts(w) :
            /\ Fits(w, n)
            /\ SetReservation(w, n)
-    /\ UNCHANGED <<count, active, finished, deleting, created, replFor, jobVars>>
+    /\ UNCHANGED <<count, active, finished, deleting, created, replFor, checks, jobVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors                  *)
 
 \* All AdmissionChecks of w are Ready. The Workload reconciler sets
-\* Admitted. The check controllers are not modeled: a check can become
-\* Ready, or cause an eviction (Retry) or a deactivation (Rejected).
+\* Admitted. With CheckNames = {}, the states are abstract: a check can
+\* become Ready at any time, an eviction at any time stands for Retry, and
+\* a deactivation at any time stands for Rejected.
 AdmitAfterChecks(w) ==
     /\ AdmissionChecks
     /\ CanAdmit(w)
+    /\ ChecksAllowAdmit(w)
     /\ reserved[w] /\ ~admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ admitted' = [admitted EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, evicted, finished,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
 
 \* A component evicts a reserved w for any reason: preemption, PodsReady
 \* timeout, a Retry check, or a stopped queue with HoldAndDrain (only for
 \* an admitted w; UnreserveOnQueueStop is the step for a w that is not
 \* admitted). Evicted=True, the checks go
-\* back to Pending, the quota stays reserved. Admitted does not change: it
-\* becomes False only in the release write (ReleaseAfterEviction). The
-\* preemption policy is not modeled, so an eviction can happen at any time.
+\* back to Pending (ChecksAfterEviction), the quota stays reserved.
+\* Admitted does not change: it becomes False only in the release write
+\* (ReleaseAfterEviction). The preemption policy is not modeled, so an
+\* eviction can happen at any time.
 \* Here the evictor sees the current reservation. In Kueue, the preemptor
 \* selects its targets from the scheduler cache snapshot, not from the API
 \* server, and it evicts the cache copy. The Controllers spec models the
@@ -446,18 +528,34 @@ AdmitAfterChecks(w) ==
 Evict(w) ==
     /\ reserved[w] /\ ~evicted[w] /\ ~finished[w]
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
+    /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
                    deleting, created, replFor, jobVars>>
 
 \* The Workload reconciler evicts an inactive Workload that is not
 \* evicted. It does not examine the reservation: it also sets Evicted on
 \* an inactive Workload without a reservation (workload.Evict writes the
-\* condition also without status.admission).
+\* condition also without status.admission). The eviction sets the
+\* checks to Pending, as Evict does.
 EvictInactive(w) ==
     /\ ~active[w] /\ ~evicted[w] /\ ~finished[w]
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
+    /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
                    deleting, created, replFor, jobVars>>
+
+\* The Workload reconciler sets the checks of an inactive Workload that is
+\* already evicted to Pending. It does this when it removes
+\* DeactivationTarget (the contract does not track it), so that a
+\* Rejected check does not deactivate the Workload again after a
+\* reactivation. The contract allows it at any time for such a Workload.
+ResetChecksOfInactive(w) ==
+    /\ ~active[w] /\ evicted[w] /\ ~finished[w]
+    /\ checks[w] # PendingChecks
+    /\ checks' = [checks EXCEPT ![w] = PendingChecks]
+    /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
+                   finished, deleting, created, replFor, jobVars>>
+
 
 \* The Workload reconciler removes the reservation of a w that is not
 \* admitted, because its LocalQueue or ClusterQueue is stopped,
@@ -472,7 +570,7 @@ UnreserveOnQueueStop(w) ==
     /\ CanUnreserve(w)
     /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
-                   replFor, jobVars>>
+                   replFor, checks, jobVars>>
 
 \* A user, or Kueue for a DeactivationTarget, sets spec.active=false. A
 \* user can also do it for a finished Workload. Then Kueue does nothing,
@@ -481,14 +579,58 @@ Deactivate(w) ==
     /\ active[w] /\ created[w]
     /\ active' = [active EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<count, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
 
 \* A user sets spec.active=true again, also for a finished Workload.
 Reactivate(w) ==
     /\ ~active[w] /\ created[w]
     /\ active' = [active EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
+
+-----------------------------------------------------------------------------
+(* The AdmissionCheck states                                               *)
+
+\* The controller of the AdmissionCheck c sets the state s of c in the
+\* status of w. A check controller acts only on a Workload with a quota
+\* reservation that is not finished (the ProvisioningRequest controller
+\* also skips an evicted Workload; a generic controller can still write
+\* while the eviction is in progress). Its write is strict: it applies to
+\* the current object.
+SetCheckState(w, c, s) ==
+    /\ c \in Checks /\ s \in CheckStates \ {checks[w][c]}
+    /\ reserved[w] /\ ~finished[w]
+    /\ checks' = [checks EXCEPT ![w][c] = s]
+    /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
+                   finished, deleting, created, replFor, jobVars>>
+
+\* A check of w becomes Ready: the step of SetCheckState without a
+\* disruption.
+CheckReady(w) == \E c \in Checks : SetCheckState(w, c, "Ready")
+
+\* The Workload reconciler evicts w with the reason AdmissionCheck,
+\* because a check of w is in the state Retry (RetryEvicts). The eviction
+\* sets the checks to Pending (Evict).
+EvictOnRetry(w) == RetryEvicts(w) /\ Evict(w)
+
+\* A check controller set Retry after the eviction of w already set the
+\* checks to Pending, and the job reconciler released the quota. The
+\* Workload reconciler sets the checks to Pending again, before it
+\* requeues w. The requeue backoff is not modeled, so the step can happen
+\* at any time.
+ResetRetryChecks(w) ==
+    /\ RetryEvicts(w)
+    /\ ~reserved[w] /\ evicted[w] /\ ~finished[w]
+    /\ checks' = [checks EXCEPT ![w] = PendingChecks]
+    /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
+                   finished, deleting, created, replFor, jobVars>>
+
+\* The Workload reconciler deactivates w, because a check of w is in the
+\* state Rejected (RejectDeactivates). In Kueue, it first sets
+\* DeactivationTarget (reason AdmissionCheck), and then spec.active=false
+\* in a second write. The contract does not track DeactivationTarget, so
+\* this is one step. Then EvictInactive evicts w.
+DeactivateOnReject(w) == RejectDeactivates(w) /\ Deactivate(w)
 
 -----------------------------------------------------------------------------
 (* Actions of the job reconciler                                           *)
@@ -526,7 +668,7 @@ FailToStart(w) ==
     /\ IsSlice(w) => running[JobOf(w)] <= JobAdmittedCountWithout(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
 
 \* The job reconciler stops the Job of an evicted, not admitted, or deleted
 \* Workload. It does not stop the elastic Job for a slot that is not
@@ -564,7 +706,7 @@ ReleaseAfterEviction(w) ==
     /\ evicted[w] /\ reserved[w] /\ ~finished[w] /\ JobNotDone(w)
     /\ CanRelease(w)
     /\ ClearReservation(w)
-    /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor,
+    /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor, checks,
                    jobVars>>
 
 \* The job reconciler sets Finished on the Workload of a done Job. The
@@ -575,7 +717,7 @@ MarkFinished(w) ==
     /\ jobDone[JobOf(w)] /\ created[w] /\ ~finished[w]
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
 
 \* A user deletes the Workload. The finalizer keeps the object, so the API
 \* server only sets deletionTimestamp. The Job stays.
@@ -584,7 +726,7 @@ DeleteWorkload(w) ==
     /\ created[w] /\ ~deleting[w] /\ ~finished[w]
     /\ deleting' = [deleting EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, created, replFor, jobVars>>
+                   finished, created, replFor, checks, jobVars>>
 
 \* The job reconciler removes the finalizer of a deleted Workload with a
 \* reservation, and the API server removes the object. The quota is free.
@@ -594,7 +736,7 @@ ReleaseDeleted(w) ==
     /\ deleting[w] /\ reserved[w] /\ ~finished[w]
     /\ CanRemove(w)
     /\ ClearReservation(w)
-    /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor,
+    /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor, checks,
                    jobVars>>
 
 -----------------------------------------------------------------------------
@@ -675,7 +817,7 @@ CreateSlice(w) ==
     /\ count'   = [count   EXCEPT ![w] = parallelism[j]]
     /\ \E r \in ReplacementTargets(w) : replFor' = [replFor EXCEPT ![w] = r]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, jobVars>>
+                   deleting, checks, jobVars>>
 
 \* Kueue changes the count of the slot w in place to spec.parallelism of
 \* its Job (CanResize).
@@ -686,7 +828,7 @@ ResizeSlice(w) ==
     /\ CanResize(w)
     /\ count' = [count EXCEPT ![w] = parallelism[j]]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
 
 \* After a partial preemption, Kueue lowers the admitted count of the
 \* admitted slot w to n, once the running Pods of the Job are within n.
@@ -706,7 +848,7 @@ ShrinkAdmission(w, n) ==
     /\ running[JobOf(w)] <= n
     /\ admission' = [admission EXCEPT ![w] = n]
     /\ UNCHANGED <<count, active, reserved, admitted, evicted, finished,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
 
 \* Kueue finishes the slot w, because another slot of the Job took over
 \* (CanRetire). The cache drops the finished slot.
@@ -715,7 +857,7 @@ RetireSlice(w) ==
     /\ CanRetire(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, checks, jobVars>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -726,17 +868,21 @@ RetireSlice(w) ==
 Done == \A w \in Workloads : finished[w] \/ ~created[w]
 Terminate == Done /\ UNCHANGED vars
 
-\* The events that do not disrupt a Workload.
+\* The events that do not disrupt a Workload. A check becomes Ready.
 ProgressStep(w) ==
-    \/ Reserve(w) \/ AdmitAfterChecks(w)
+    \/ Reserve(w) \/ CheckReady(w) \/ AdmitAfterChecks(w)
     \/ StartJob(w) \/ PodStart(w) \/ JobComplete(w) \/ MarkFinished(w)
 
-\* The events that disrupt a Workload, and their cleanup steps.
+\* The events that disrupt a Workload, and their cleanup steps. A check
+\* controller can set any state (Retry, Rejected, and also Pending or
+\* Ready again).
 DisruptionStep(w) ==
     \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
     \/ StopJob(w) \/ PodStop(w) \/ PodFail(w) \/ ReleaseAfterEviction(w)
     \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
+    \/ \E c \in Checks, s \in CheckStates : SetCheckState(w, c, s)
+    \/ ResetRetryChecks(w) \/ ResetChecksOfInactive(w)
 
 \* The steps of the elastic Job.
 SliceStep(w) ==
@@ -760,6 +906,16 @@ Spec == Init /\ [][Next]_vars
 \* (docs/check-performance.md, step 10).
 RefinementSpec == Init /\ [][UNCHANGED vars \/ Next]_vars
 
+\* The Workload reconciler acts on the check states. The fairness is
+\* strong: a check controller and the other steps can change the state
+\* again and again. TLC evaluates TracksChecks first, so the fairness
+\* costs nothing when the model does not track the states.
+CheckFairness ==
+    TracksChecks =>
+        \A w \in Workloads :
+            /\ SF_vars(EvictOnRetry(w))
+            /\ SF_vars(DeactivateOnReject(w))
+
 \* Fairness for the cleanup steps: the job reconciler, the Workload
 \* reconciler and the Job controller keep working. Evictions, reservations
 \* and user actions get no fairness. The job reconciler finishes an
@@ -781,6 +937,7 @@ CleanupFairness ==
     /\ \A w \in Slices :
            /\ SF_vars(evicted[w] /\ RetireSlice(w))
            /\ SF_vars(PodStop(w))
+    /\ CheckFairness
 
 FairSpec == Spec /\ CleanupFairness
 
@@ -823,6 +980,7 @@ TypeOK ==
     /\ evicted   \in [Workloads -> BOOLEAN]
     /\ finished  \in [Workloads -> BOOLEAN]
     /\ deleting  \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
+    /\ checks    \in [Workloads -> [Checks -> CheckStates]]
     /\ suspended \in [Jobs -> BOOLEAN]
     /\ running   \in [Jobs -> 0..MaxCount]
     /\ jobDone   \in [Jobs -> BOOLEAN]
@@ -907,6 +1065,7 @@ ConditionsConsistent ==
         /\ created[w] <=> count[w] # 0
         /\ ~created[w] => active[w] /\ ~reserved[w] /\ ~evicted[w] /\ ~finished[w]
                           /\ ~deleting[w] /\ replFor[w] = NoSlice
+                          /\ checks[w] = PendingChecks
 
 \* The annotation replacement-for names an older slot of the same Job.
 \* Origin: upstream intent (KEP-77, section WorkloadSliceAnnotation: the
@@ -1007,6 +1166,26 @@ InactiveNeverReserved ==
 InactiveNeverAdmitted ==
     [][\A w \in Workloads : ~active[w] => (admitted'[w] => admitted[w])]_vars
 
+\* A Workload becomes Admitted only when all its AdmissionChecks are
+\* Ready: in the reservation write or in the write of the Workload
+\* reconciler. A check can leave Ready after the admission: then Admitted
+\* stays, so the rule is about the step, not about the state.
+\* Origin: upstream intent (SyncAdmittedCondition: "Admitted" needs
+\* HasAllChecksReady; KEP-993, AdmissionChecks).
+AdmittedOnlyWhenChecksReady ==
+    [][\A w \in Workloads : ~admitted[w] /\ admitted'[w] => AllChecksReady(w)']_vars
+
+\* An eviction sets all checks of the Workload to Pending. So a Workload
+\* that a Retry check evicted is evicted again for Retry only after a new
+\* write of the check controller: no Retry loop without a state change by
+\* the check controller. Only the check controller sets a check to Retry
+\* (the contract has no other step that does).
+\* Origin: upstream intent (prepareForEviction calls
+\* ResetChecksOnEviction; KEP-993: "the Workload is evicted and the
+\* AdmissionChecks are reset to Pending").
+EvictionResetsChecks ==
+    [][\A w \in Workloads : ~evicted[w] /\ evicted'[w] => checks'[w] = PendingChecks]_vars
+
 \* The quota of w is uncharged only when its Job has no running Pods.
 \* Origin: upstream intent (reconcileEvicted).
 \* For the elastic Job: the admitted count of the Job drops only to a value
@@ -1070,6 +1249,30 @@ DeactivationFreesQuota == \A w \in Workloads : DeactivationFreesQuotaFor(w)
 \* deleted Workload, reconcileDeletedWorkload).
 DeletionFreesQuotaFor(w) == deleting[w] ~> ~Charged(w)
 DeletionFreesQuota == \A w \in Workloads : DeletionFreesQuotaFor(w)
+
+\* Under FairSpec: a Retry check of a reserved, active Workload leads to an
+\* eviction, unless the check controller changes the state first or a
+\* check is Rejected. With EvictionCompletes, the quota is then free.
+\* Origin: upstream intent (reconcileCheckBasedEviction: "Evicted due to
+\* AdmissionCheck ... Retry").
+\* The property names the facts and not the guard RetryEvicts, so that a
+\* broken configuration can replace the guard.
+RetryWaits(w) == active[w] /\ HasRetry(w) /\ ~HasRejected(w)
+RetryEvictsFor(w) ==
+    (reserved[w] /\ ~evicted[w] /\ ~finished[w] /\ RetryWaits(w))
+        ~> (evicted[w] \/ ~reserved[w] \/ finished[w] \/ ~RetryWaits(w))
+RetryEvictsWorkload == \A w \in Workloads : RetryEvictsFor(w)
+
+\* Under FairSpec: a Rejected check of an active Workload with a
+\* reservation, or an evicted one, leads to a deactivation, unless the
+\* check controller changes the state first.
+\* Origin: upstream intent (reconcileCheckBasedEviction sets
+\* DeactivationTarget for a Rejected check, and reconcileActive then sets
+\* spec.active=false).
+RejectWaits(w) == HasRejected(w) /\ (reserved[w] \/ evicted[w]) /\ ~finished[w]
+RejectedDeactivatesFor(w) ==
+    (active[w] /\ RejectWaits(w)) ~> (~active[w] \/ ~RejectWaits(w))
+RejectedDeactivates == \A w \in Workloads : RejectedDeactivatesFor(w)
 
 \* Under ProgressSpec: without disruptions, every Workload finishes, also
 \* when the Workloads compete for quota.

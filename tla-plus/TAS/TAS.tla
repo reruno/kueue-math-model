@@ -234,7 +234,11 @@ vars    == <<wlVars, tasVars, jobVars, podVars, envVars>>
 \* running of the contract.
 RunCount == [w \in Workloads |-> SumOver(run[w], Nodes)]
 
-Contract == INSTANCE Lifecycle WITH running <- RunCount
+Contract == INSTANCE Lifecycle WITH
+    running <- RunCount,
+    \* The spec does not track the AdmissionCheck states (the default
+    \* CheckNames = {} of Lifecycle): the checks are abstract.
+    checks  <- [w \in Workloads |-> [c \in {} |-> "Pending"]]
 
 -----------------------------------------------------------------------------
 (* The topology                                                            *)

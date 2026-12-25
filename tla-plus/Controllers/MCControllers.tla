@@ -118,14 +118,72 @@ PreemptKeepsAdmitted(w) == admitted[w]
 \* (EvictInFlight).
 PreemptAppliesIfReserved(w) == reserved[w] \/ cache[w] = "assumed"
 
+\* Open finding 15 off: the status write of a Workload that the scheduler
+\* did not nominate keeps the check states of the API server (for
+\* example, a strict apply that fails with a conflict and retries from
+\* the new object).
+NoFitKeepsChecks(w) == checks[w]
+
+\* Open finding 16 off: the admission patch writes the check states of the
+\* API server, and Admitted only if they are all Ready.
+PatchKeepsChecks(w, pc) == checks[w]
+
+\* Open finding 17 off: the event handler moves an inadmissible Workload
+\* back to the heap when its copy loses the last Retry or Rejected check.
+InadmissibleLeavesOnCheckReset(w, n) ==
+    ~(CopyChecksFailed(w) /\ ~\E c \in Checks : n.checks[c] \in {"Retry", "Rejected"})
+
+\* Open finding 18 off: the status write of a Workload that the scheduler
+\* did not nominate keeps the DeactivationTarget of the API server.
+NoFitKeepsDT(w) == dt[w]
+
 \* Open finding E7 of ElasticJob off: the Workload reconciler removes the
 \* reservation of a slot for a stopped queue only if the other slots still
 \* cover the Job (Lifecycle!CanUnreserve). For a Workload that is not a
 \* slot, it changes nothing.
 UnreserveIfCovered(w) == Contract!CanUnreserve(w)
 
+\* The names of the AdmissionChecks whose states the configurations with
+\* tracked check states use (CheckNames <- [Lifecycle] OneCheck).
+OneCheck  == {"ac1"}
+TwoChecks == {"ac1", "ac2"}
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
+
+\* The Workload reconciler sets Admitted also when a check is not Ready.
+\* MCControllers.broken-admit-checks-not-ready.cfg:
+\* ContractAdmittedOnlyWhenChecksReady must fail.
+AdmitChecksNotReady(w) == TRUE
+
+\* The eviction of the preemptor keeps the check states.
+\* MCControllers.broken-preempt-keeps-checks.cfg:
+\* ContractEvictionResetsChecks must fail.
+PreemptKeepsChecks(w) == checks[w]
+
+\* The Workload reconciler always sees a DeactivationTarget, so it never
+\* acts on a Retry or a Rejected check.
+\* MCControllers.broken-retry-never-evicts.cfg:
+\* ContractRetryEvictsIfFair must fail.
+\* MCControllers.broken-reject-never-targets.cfg:
+\* ContractRejectedDeactivatesIfFair must fail.
+NoTargetNever(w) == FALSE
+
+\* The Workload reconciler does not evict for HoldAndDrain.
+\* MCControllers.broken-drain-never.cfg: DrainEvictsIfFair must fail.
+DrainNever(w) == FALSE
+
+\* The Workload reconciler does not remove the reservation for a stopped
+\* queue.
+\* MCControllers.broken-stop-never-releases.cfg: StopReleasesIfFair must
+\* fail.
+QueueBlocksNever(w) == FALSE
+
+\* The queue manager does not add the Workloads of the LocalQueue again
+\* when its stop policy changes to None.
+\* MCControllers.broken-resume-adds-none.cfg: QueueHoldsAdmissible must
+\* fail.
+ResumeAddsNone(v) == queue[v]
 
 \* The scheduler skips the quota check.
 \* MCControllers.broken-snapshot-quota.cfg: SnapshotQuotaSafety must fail.
@@ -256,6 +314,27 @@ NoDeactivationByTarget == ~\E w \in Workloads : dt[w] /\ ~active[w]
 \* the Pods of the Job stop while the Job keeps the stopping annotation.
 NoPodsStopBeforeRestore == ~\E w \in Workloads : stopping[w] /\ running[w] = 0
 
+\* The admission patch sets Admitted together with the reservation,
+\* because all checks of the copy of the scheduler are Ready (the
+\* Workload reconciler removed an earlier reservation for a stopped queue
+\* and kept the check states). It is an action property, because the
+\* state after the step does not show which step set Admitted.
+NoAdmitAtReservation ==
+    [][\A w \in Workloads : ~(~reserved[w] /\ reserved'[w] /\ admitted'[w])]_vars
+
+\* The Workload reconciler evicts a Workload for a Retry check.
+NoEvictionOnRetry ==
+    [][\A w \in Workloads : ~(~evicted[w] /\ evicted'[w] /\ Contract!HasRetry(w))]_vars
+
+\* The Workload reconciler evicts an admitted Workload for HoldAndDrain.
+NoDrainEviction == [][\A w \in Workloads : ~DrainOnQueueStop(w)]_vars
+
+\* The stop policy of the LocalQueue changes to None, and the queue
+\* manager pushes a Workload to the heap again.
+NoResumeRequeue ==
+    [][\A w \in Workloads :
+          ~(lqStop # "None" /\ lqStop' = "None" /\ queue[w] = "none" /\ queue'[w] = "heap")]_vars
+
 -----------------------------------------------------------------------------
 (* Liveness checks with less fairness                                      *)
 
@@ -300,12 +379,20 @@ FreeQuotaWrite(w) ==
 \*   the negation, not 2^4. CleanupFairness implies it, because
 \*   SF_v(A) /\ SF_v(B) => SF_v(A \/ B), and ReleaseDeleted is never
 \*   enabled without WorkloadDeletion.
+\* - SF_ ReleaseAfterEviction(w) and SF_ MarkFinished(w), only with the
+\*   tracked check states: a check controller can set Rejected again and
+\*   again, so the Workload reconciler sets DeactivationTarget again and
+\*   again. With a user who deactivates and reactivates w each time,
+\*   EvictInactive of the evicted w is the step of FreeQuotaWrite in each
+\*   round, and the release never happens
+\*   (MCControllers.check-states-two.cfg).
 ReleaseFairness(w) ==
     /\ WF_vars(HandleEvent(w))
     /\ WF_vars(StopJob(w))
     /\ WF_vars(PodStop(w))
     /\ JobStatusLag => WF_vars(SyncJobStatus(w))
     /\ SF_vars(FreeQuotaWrite(w))
+    /\ TracksChecks => SF_vars(ReleaseAfterEviction(w)) /\ SF_vars(MarkFinished(w))
 
 ContractEvictionCompletesIfFair ==
     \A w \in Workloads :
@@ -324,10 +411,55 @@ ContractDeletionFreesQuotaIfFair ==
     \A w \in Workloads :
         ReleaseFairness(w) => Contract!DeletionFreesQuotaFor(w)
 
+\* The Workload reconciler evicts w for a Retry check. It needs the event
+\* handler (the eviction is a strict write) and SF_ EvictOnRetry(w): a
+\* user or a check controller can make the copy stale again and again.
+\* After a Rejected check, the Workload reconciler deactivates w with
+\* DeactivationTarget first (SF_ DeactivateByTarget). ExtensionFairness
+\* implies these conditions.
+ContractRetryEvictsIfFair ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(EvictOnRetry(w))
+        /\ SF_vars(DeactivateByTarget(w))
+        => Contract!RetryEvictsFor(w)
+
+\* The Workload reconciler deactivates w for a Rejected check: it sets
+\* DeactivationTarget (TargetOnReject), then spec.active=false
+\* (DeactivateByTarget). Both are strict writes.
+ContractRejectedDeactivatesIfFair ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(TargetOnReject(w))
+        /\ SF_vars(DeactivateByTarget(w))
+        => Contract!RejectedDeactivatesFor(w)
+
 \* CacheReleasesQuota needs only the event handler: it removes the cache
 \* entry of w when it handles the write that removed the reservation.
 CacheReleasesQuotaIfFair ==
     \A w \in Workloads : WF_vars(HandleEvent(w)) => CacheReleasesQuotaFor(w)
+
+\* DrainEvicts needs the eviction for HoldAndDrain. It is a strict write,
+\* so the event handler must deliver the earlier writes, and the
+\* admission patch must complete.
+DrainEvictsIfFair ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(PatchDone(w))
+        /\ SF_vars(DrainOnQueueStop(w))
+        => DrainEvictsFor(w)
+
+\* StopReleases needs the release for a stopped queue. A Workload with
+\* DeactivationTarget gets the release only after the deactivation
+\* (DeactivateByTarget) and the eviction (EvictInactive).
+StopReleasesIfFair ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(PatchDone(w))
+        /\ SF_vars(UnreserveOnQueueStop(w))
+        /\ SF_vars(DeactivateByTarget(w))
+        /\ SF_vars(EvictInactive(w))
+        => StopReleasesFor(w)
 
 -----------------------------------------------------------------------------
 (* State constraints *)
@@ -361,7 +493,7 @@ ObjType ==
      finished: BOOLEAN,
      deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
-     dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
+     dt: IF DTPossible THEN BOOLEAN ELSE {FALSE},
      suspended: BOOLEAN,
      stopping: IF StopWaitsForPods THEN BOOLEAN ELSE {FALSE},
      running: 0..MaxCount,
@@ -369,7 +501,7 @@ ObjType ==
      terminating: IF TerminatingPods THEN 0..MaxCount ELSE {0},
      queue: QueueStates,
      cache: CacheStates, inflight: BOOLEAN,
-     copyDT: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
+     copyDT: IF DTPossible THEN BOOLEAN ELSE {FALSE},
      preemptExpected: BOOLEAN]
 
 \* The fields of a copy without count, admission and created. Without an
@@ -380,18 +512,23 @@ CopyStatusType ==
      finished: BOOLEAN,
      deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
-     dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+     dt: IF DTPossible THEN BOOLEAN ELSE {FALSE},
+     checks: [Checks -> CheckStates]]
 
 \* The copy c with the count, the admission and created of the record o.
 WithObjFields(c, o) ==
     [active |-> c.active, reserved |-> c.reserved, admitted |-> c.admitted,
      evicted |-> c.evicted, finished |-> c.finished, deleting |-> c.deleting,
      gone |-> c.gone, dt |-> c.dt, count |-> o.count,
-     admission |-> IF c.reserved THEN o.count ELSE 0, created |-> TRUE]
+     admission |-> IF c.reserved THEN o.count ELSE 0, created |-> TRUE,
+     checks |-> c.checks]
 
 \* The records of one Workload that satisfy the lemmas. TLC filters the
-\* records without the informer copy first (ObjInv), then adds each copy
-\* and filters again. A copy that is not stale is the object (a lemma of
+\* records without the check states and the informer copy first
+\* (ObjInv), then adds the check states (ChecksLemma), then each copy, and
+\* filters again. The steps keep each set below the limit of TLC
+\* (1,000,000 elements): with the tracked check states, the set of all
+\* typed records is larger. A copy that is not stale is the object (a lemma of
 \* CopyLemmas). This is much smaller than all typed states of all
 \* Workloads.
 \* The dummy argument stops TLC from computing the set at the start of each
@@ -400,11 +537,15 @@ WithObjFields(c, o) ==
 \* 20 seconds in each configuration of Controllers and ElasticJob. IndInit
 \* computes the set one time and gives it to PickLocal.
 LocalStates(unused) ==
-    {r \in {o @@ [seen |-> WithObjFields(c, o), stale |-> s] :
-               o \in {x \in ObjType : ObjInv(x)},
-               c \in CopyStatusType,
-               s \in BOOLEAN} :
-        CopyLemmas(r) /\ CacheLemma(r) /\ StartFilter(r)}
+    LET CheckFns == [Checks -> CheckStates]
+        objs == {o \in UNION {{x @@ [checks |-> ck, copyChecks |-> cc] :
+                                  ck \in CheckFns, cc \in CheckFns} :
+                              x \in {y \in ObjType : ObjInv(y)}} :
+                   ChecksLemma(o)}
+    IN  UNION {{r \in {o @@ [seen |-> WithObjFields(c, o), stale |-> s] :
+                          c \in CopyStatusType, s \in BOOLEAN} :
+                   CopyLemmas(r) /\ CacheLemma(r) /\ StartFilter(r)} :
+               o \in objs}
 
 \* Sets the variables from f, a function from Workloads to records.
 AssignLocal(f) ==
@@ -418,6 +559,7 @@ AssignLocal(f) ==
     /\ deleting     = [w \in Workloads |-> f[w].deleting]
     /\ gone         = [w \in Workloads |-> f[w].gone]
     /\ dt           = [w \in Workloads |-> f[w].dt]
+    /\ checks       = [w \in Workloads |-> f[w].checks]
     /\ created      = [w \in Workloads |-> TRUE]
     /\ replFor      = [w \in Workloads |-> NoSlice]
     /\ parallelism  = [w \in Workloads |-> f[w].count]
@@ -433,19 +575,24 @@ AssignLocal(f) ==
     /\ older        = [w \in Workloads |-> {}]
     /\ copyDT       = [w \in Workloads |-> f[w].copyDT]
     /\ copyCount    = [w \in Workloads |-> f[w].count]
+    /\ copyChecks   = [w \in Workloads |-> f[w].copyChecks]
     /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
     /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]
     /\ hist         = [w \in Workloads |-> <<>>]
-    \* Every set that satisfies BulkLemma.
-    /\ bulkMoved    \in SUBSET {Hash(f[v].seen, v) :
-                                 v \in {x \in Workloads :
-                                          (f[x].queue = "inadm" \/ f[x].deleting)
-                                          /\ f[x].cache = "none"}}
+    \* Every set that satisfies BulkLemma. With the stop policies, every
+    \* set of hashes (see BulkLemma).
+    /\ bulkMoved    \in IF TracksStop THEN SUBSET Hashes
+                       ELSE SUBSET {Hash(f[v].seen, v) :
+                                      v \in {x \in Workloads :
+                                               (f[x].queue = "inadm" \/ f[x].deleting)
+                                               /\ f[x].cache = "none"}}
     \* Without CQDeletion, only one value is possible (IndInvGlobal). The
     \* sets are small, so that TLC does not test the other values.
     /\ cqObj        \in IF CQDeletion THEN CQObjStates ELSE {"live"}
     /\ cqMem        \in IF CQDeletion THEN CQMemStates ELSE {"active"}
+    /\ lqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    /\ cqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
     \* TypeOK and the local lemmas hold by the construction of f.
     /\ IndInvGlobal
 

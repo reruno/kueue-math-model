@@ -254,7 +254,8 @@ Contract == INSTANCE Lifecycle WITH
     deleting         <- [p \in Parents |-> FALSE],
     created          <- [p \in Parents |-> TRUE],
     replFor          <- [p \in Parents |-> "none"],
-    parallelism      <- count
+    parallelism      <- count,
+    checks           <- [p \in Parents |-> [c \in {} |-> "Pending"]]
 
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)

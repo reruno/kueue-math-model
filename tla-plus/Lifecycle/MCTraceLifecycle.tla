@@ -36,7 +36,8 @@ TraceElasticSlices == <<>>
 VARIABLE line \* The index in TraceLog of the current state.
 
 \* The variables of Lifecycle take the values of TraceLog[i]. created and
-\* replFor have one value: there is no elastic Job.
+\* replFor have one value: there is no elastic Job. checks has one value:
+\* the trace check uses the abstract check states (CheckNames = {}).
 IsLine(i) ==
     /\ count        = TraceLog[i].count
     /\ active       = TraceLog[i].active
@@ -48,6 +49,7 @@ IsLine(i) ==
     /\ deleting     = TraceLog[i].deleting
     /\ created      = [w \in Workloads |-> TRUE]
     /\ replFor      = [w \in Workloads |-> NoSlice]
+    /\ checks       = [w \in Workloads |-> PendingChecks]
     /\ suspended    = TraceLog[i].suspended
     /\ running      = TraceLog[i].running
     /\ jobDone      = TraceLog[i].jobDone
@@ -66,6 +68,7 @@ IsNextLine(i) ==
     /\ deleting'    = TraceLog[i].deleting
     /\ created'     = [w \in Workloads |-> TRUE]
     /\ replFor'     = [w \in Workloads |-> NoSlice]
+    /\ checks'      = [w \in Workloads |-> PendingChecks]
     /\ suspended'   = TraceLog[i].suspended
     /\ running'     = TraceLog[i].running
     /\ jobDone'     = TraceLog[i].jobDone

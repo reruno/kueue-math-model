@@ -372,7 +372,10 @@ Contract == INSTANCE Lifecycle WITH
     deleting         <- [x \in Workloads |-> FALSE],
     created          <- [x \in Workloads |-> TRUE],
     replFor          <- [x \in Workloads |-> "none"],
-    parallelism      <- count
+    parallelism      <- count,
+    \* The spec does not track the AdmissionCheck states (the default
+    \* CheckNames = {} of Lifecycle): the checks are abstract.
+    checks           <- [x \in Workloads |-> [c \in {} |-> "Pending"]]
 
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)
