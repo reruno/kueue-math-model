@@ -189,7 +189,10 @@ With `FairSharing`, the search follows `fairPreemptionStrategy`
 
 All configurations use one ResourceFlavor, counts from 1 to the largest
 count, and the open finding S1 turned off (`ReserveFits <-
-ReserveFitsWithTargets`), except the finding configuration. The numbers
+ReserveFitsWithTargets`), except its finding configuration. The
+configurations without Fair Sharing set `FairSharing = FALSE`, so they
+keep their state counts. A Fair Sharing configuration with the default
+strategies does not check `PreemptionsStop` (open finding P1). The numbers
 are the TLC times from `make check-ci` on 2026-12-24 (GitHub Actions; a
 local run is about two times faster).
 
@@ -205,6 +208,15 @@ local run is about two times faster).
 | `MCPreemption.partial-three.cfg` | the same, nominal quota 3, counts 1..3 | 27,274 | 8 s | No error. |
 | `MCPreemption.partial-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, gate on, "w1" is elastic | 6,334 | 3 s | No error. |
 | `MCPreemption.inductive-partial.cfg` | the bounds of `MCPreemption.inductive.cfg`, gate on, "w1" is elastic | 266,412 | 34 s | No error: `IndInv` is inductive. |
+| `MCPreemption.fair.cfg` | Fair Sharing, 2 ClusterQueues (nominal quota 1 each), "w1" and "w3" in "a", "w2" in "b", weights 1, the default strategies, `reclaimWithinCohort: Any` | 5,741 | 4 s | No error: the properties of `MCPreemption.cfg` without `PreemptionsStop`, and `FairTargetsJustified`. |
+| `MCPreemption.fair-weights.cfg` | the same, the weight of "a" is 2 | 6,843 | 3 s | No error. |
+| `MCPreemption.fair-zero-weight.cfg` | the same, the weight of "b" is 0 | 6,869 | 4 s | No error. |
+| `MCPreemption.fair-lender.cfg` | Fair Sharing, "a" and "b" have no nominal quota, "c" lends 4, "w1" and "w2" in "a", "w3" in "b", counts 1..3 | 21,267 | 8 s | No error. |
+| `MCPreemption.fair-lender-final.cfg` | the same, `LessThanOrEqualToFinalShare` only | 16,569 | 6 s | No error: also `PreemptionsStop`. |
+| `MCPreemption.fair-three.cfg` | Fair Sharing, 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..2 | 148,585 | 28 s | No error: the safety properties, `ContractSpec`, `PreemptsPerPolicy`, `FairTargetsJustified`. |
+| `MCPreemption.inductive-fair.cfg` | the bounds of `MCPreemption.inductive.cfg`, Fair Sharing | 33,476 | 13 s | No error: `IndInv` is inductive. |
+| `MCPreemption.broken-fair-verify.cfg` | the bounds of `MCPreemption.fair-lender.cfg`, `FsVerify <- FsVerifyNone` | 755 | 4 s | Fails on `FairTargetsJustified`: without the final check, a target fails both strategies. |
+| `MCPreemption.broken-fair-strategy.cfg` | 2 Workloads, Fair Sharing, `StrategyPasses <- StrategyAny` | 498 | 3 s | Fails on `PreemptionsStop`: "w1" and "w2" preempt each other. |
 | `MCPreemption.broken-policy.cfg` | 1 ClusterQueue, 2 Workloads, `SatisfiesPolicy <- SatisfiesAny` | 70 | 3 s | Fails on `PreemptsPerPolicy`, as expected. |
 | `MCPreemption.broken-loop.cfg` | the same | 680 | 3 s | Fails on `PreemptionsStop`: two Workloads preempt each other. |
 | `MCPreemption.broken-inductive-lemma.cfg` | the same as the inductive check, `CycleLemma <- NoLemma` | 42,725 | 25 s | Fails on `IndInv`, as expected. |
@@ -212,10 +224,11 @@ local run is about two times faster).
 | `MCPreemption.broken-floor.cfg` | 2 Workloads, gate on, floor 2, `PlanFloor <- FloorBelow` | 177 | 2 s | Fails on `RetainedWithinFloor`, as expected. |
 | `MCPreemption.broken-release.cfg` | 2 Workloads, gate on, `ReleasedCount <- ReleasedToTarget` | 207 | 2 s | Fails on `ContractRunOnlyWithinAdmission`: the ungater releases the quota of running Pods. |
 | `MCPreemption.broken-ungate-cap.cfg` | 2 Workloads, gate on, `UngateWithinRetained <- UngateAny` | 337 | 3 s | Fails on `PartialPreemptionCompletesIfFair`: the Job creates the evicted Pods again, and they start. |
-| 9 witness configurations | 2 or 3 Workloads | 70 to 4,805 | 1 to 4 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish, a partial preemption, a reservation next to a shrunk Workload. |
+| 12 witness configurations | 2 or 3 Workloads | 18 to 4,805 | 1 to 5 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish, a partial preemption, a reservation next to a shrunk Workload. With Fair Sharing: a target in another ClusterQueue while the preemptor borrows (`witness-fair-preemption`), an entry before an entry of a higher priority (`witness-fair-order`), and a search whose targets the final check rejects (`witness-fair-rejected`). |
 | `MCPreemption.finding-fit-uses-preempted-quota.cfg` | the same as `MCPreemption.three.cfg`, without the override | 32,329 | 20 s | Fails on `ContractQuotaSafety`: open finding S1. |
+| `MCPreemption.finding-fair-share-loop.cfg` | the same as `MCPreemption.fair-lender.cfg` | 21,267 | 6 s | Fails on `PreemptionsStop`: open finding P1. |
 
-The correct configurations add about 3.5 minutes of TLC time to
+The correct configurations add about 4.5 minutes of TLC time to
 `make check` in one runner.
 
 ## The open finding S1
