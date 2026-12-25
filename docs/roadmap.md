@@ -12,7 +12,7 @@ the level below it.
 | Level | Spec | Question | State |
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
-| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 18 open findings, 9 model limits. |
+| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 21 open findings, 10 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 7 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
 | 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 3 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`), 8 model limits (`docs/preemption.md`). |
@@ -193,16 +193,58 @@ the liveness check slower.
   (`HoldAndDrain` evicts the admitted Workloads) and `StopReleasesIfFair`
   (a stopped queue releases the reservations of the Workloads that are
   not admitted), and `MCControllers.inductive-queue-stop.cfg` checks that
-  `IndInv` is inductive.
+  `IndInv` is inductive. `MCControllers.queue-stop-two-lq.cfg` and
+  `MCControllers.queue-stop-two-lq-liveness.cfg` use two LocalQueues of
+  the one ClusterQueue (`LocalQueues <- TwoLocalQueues`): a stop of one
+  LocalQueue changes only its own Workloads (finding 19).
+- `MaxRestarts` (an operator; the default 0 turns it off): the Kueue
+  manager restarts, or the leader changes (`Restart`). The new manager
+  lists all objects again: its cache charges the Workloads with a
+  reservation, and its queue holds the admissible Workloads
+  (`RestartCacheEntry`, `RestartQueueEntry`). The scheduler state in
+  memory is lost (the queue, the cache, the patches in flight, the
+  preemption expectations). The admission patches that the old manager
+  sent can still commit or fail at the API server (`orphan`,
+  `OrphanPatchCommits`, `OrphanPatchEnds`, finding 21). A warm follower
+  can take the lease with an informer that lags (`Restart(FALSE)`,
+  finding 20). The new property is `CacheMatchesAPI`: after the sync, the
+  cache charges a Workload exactly when the API server does.
+  `MCControllers.restart.cfg` checks the safety properties, `IndInv` and
+  `ContractSpec` across the restart, `MCControllers.restart-liveness.cfg`
+  checks that no Workload is lost from the queue
+  (`InadmissibleRetriedIfSchedulerFair`, with `QueueHoldsAdmissible`), and
+  `MCControllers.inductive-restart.cfg` checks that `IndInv` is
+  inductive.
+- `BackoffLimit` (an operator; the default 0 keeps the deactivation at the
+  first timeout): `requeuingStrategy.backoffLimitCount` of
+  `WaitForPodsReady`. A PodsReady timeout under the limit evicts the
+  Workload, adds 1 to `requeueState.count` and sets `requeueAt`
+  (`TimeoutEvict`). The release sets `Requeued=False`. The queue keeps
+  the Workload in the inadmissible list (`Parked`), and every move back to
+  the heap skips it, also the move of `RequeueOnPatchFailAlways`. After
+  the time passes `requeueAt`, the Workload reconciler clears it
+  (`ClearRequeueAt`), then sets `Requeued=True` (`BackoffFinished`), and
+  the event takes the Workload back to the heap. At the limit, the
+  timeout sets `DeactivationTarget`. The deactivation clears
+  `requeueState` (`EvictInactive`). The new properties are
+  `BackoffBlocksReservation` (no reservation before the backoff ends),
+  `RequeueCountBounded` (the loop of evictions and requeues ends),
+  `BackoffEndsIfFair` and `InadmissibleRetriedIfBackoffFair`.
+  `MCControllers.backoff.cfg`, `MCControllers.backoff-liveness.cfg`,
+  `MCControllers.backoff-liveness-contract.cfg` and
+  `MCControllers.inductive-backoff.cfg` check them with
+  `backoffLimitCount = 1`.
 
 The inductive checks use the default constants (all three extensions
-off), except `MCControllers.inductive-queue-stop.cfg` and
-`MCControllers.inductive-check-states.cfg`. The correct configurations of the extensions check `IndInv` as an
+off), except `MCControllers.inductive-queue-stop.cfg`,
+`MCControllers.inductive-check-states.cfg`,
+`MCControllers.inductive-restart.cfg` and
+`MCControllers.inductive-backoff.cfg`. The correct configurations of the extensions check `IndInv` as an
 invariant of the reachable states.
 
 #### Open findings
 
-The spec models the code. In 18 cases the code breaks the contract or
+The spec models the code. In 21 cases the code breaks the contract or
 a model requirement. The correct configurations turn each case off, with a
 contract override in `MCControllers.tla` or with a constant set to
 `FALSE`. Each case has a finding configuration that keeps the code
@@ -218,6 +260,10 @@ Cases 15 to 18 came from the tracked AdmissionCheck states (2026-12-25,
 model limit 4). They need the tracked check states (`CheckNames`), so
 only the configurations that track the states turn them off. They have TLC
 traces and a check against the code at the pin, but no envtest trace yet.
+Case 19 came from the second LocalQueue (2026-12-25, model limit 7), and
+cases 20 and 21 from the restart of the manager (2026-12-25, model limit
+10). They have TLC traces and a check against the code at the pin, but no
+envtest trace yet.
 
 | # | Finding | Code | Turned off by | Finding configuration | Rule that fails |
 |---|---|---|---|---|---|
@@ -230,7 +276,7 @@ traces and a check against the code at the pin, but no envtest trace yet.
 | 7 | `status.active` does not count terminating Pods. Kueue releases the quota while the Pods of an evicted Job terminate. | `Job.IsActive`, `pkg/controller/jobs/job/job_controller.go:168` | `TerminatingPods = FALSE` | `finding-terminating-pods` | `PodCapacitySafety` (model requirement) |
 | 8 | A user deletes a Workload. The job reconciler suspends the Job and removes the finalizer in the same reconcile, without a wait for the Pods. The delete event frees the quota in the cache, and the scheduler admits another Workload while the Pods run. The same shape: `ensureMatchingWorkload` for a Job that no Workload matches. | `reconcileDeletedWorkload`, `pkg/controller/jobframework/reconciler.go:695`; `ensureMatchingWorkload`, `reconciler.go:1507` and `:1513` | `StopWaitsForPods = TRUE` (with `WorkloadDeletion`; the finding needs Kubernetes before 1.36) | `finding-workload-deletion` | `CapacitySafety` |
 | 9 | The scheduler pops a Workload from the active ClusterQueue. The ClusterQueue reconciler sees an empty cache and removes the finalizer of the deleted ClusterQueue. The cache accepts the assumed Workload into the terminating ClusterQueue, and the admission patch commits a reservation in a ClusterQueue that is gone. | `assumeWorkload`, `pkg/scheduler/scheduler.go:1445`; `addOrUpdateWorkloadWithoutLock`, `pkg/cache/scheduler/cache.go:1001`; `Reconcile`, `pkg/controller/core/clusterqueue_controller.go:164` | `CQAcceptsAssumeIfActive` (with `CQDeletion`) | `finding-cq-deletion` | `NoReservationInDeletedCQ` (model rule) |
-| 10 | A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts the Workload from its older cache copy with a loose SSA of the same field manager, and the apply removes `DeactivationTarget`. The Workload stays active, and Kueue admits it again. The same apply also removes `requeueState` (the PodsReady backoff); the model does not track it. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:584`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:109`; `triggerDeactivation`, `pkg/controller/core/workload_controller.go:1619` | `PreemptKeepsDT` (with `WaitForPodsReady`) | `finding-stale-preemption` | `DeactivationTargetKept` (model rule) |
+| 10 | A PodsReady timeout sets `DeactivationTarget`. The preemptor evicts the Workload from its older cache copy with a loose SSA of the same field manager, and the apply removes `DeactivationTarget`. The Workload stays active, and Kueue admits it again. The same apply also removes `requeueState` (the PodsReady backoff); the step `Preempt` does not remove it (model limit 8). | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:584`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:109`; `triggerDeactivation`, `pkg/controller/core/workload_controller.go:1619` | `PreemptKeepsDT` (with `WaitForPodsReady`) | `finding-stale-preemption` | `DeactivationTargetKept` (model rule) |
 | 11 | The preemptor evicts an admitted Workload. Before the informer delivers the eviction, the job reconciler reads the older copy (admitted, not evicted) and starts the Job. The Job write is strict on the Job only, so the API server accepts it. The next event stops the Job again. | `reconcileSuspendedJob`, `pkg/controller/jobframework/reconciler.go:820`; `startJob`, `reconciler.go:822` | `JobReadsCurrent` | `finding-job-reads-stale-copy` | `ContractSpec` (`CanStart`) |
 | 12 | The job reconciler finishes a Workload (after a permanent start error, or after the Job completes). Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy. The loose SSA of the same field manager removes `Finished` and sets `Evicted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `Finish`, `pkg/workload/finish.go:46` | `PreemptAppliesIfNotFinished` | `finding-preempt-finished` | `ContractSpec` (`Finished` is final) |
 | 13 | With AdmissionChecks, the Workload reconciler admits a Workload after its checks are Ready. Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy (not admitted). The loose SSA of the same field manager removes `Admitted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `syncAdmittedCondition`, `pkg/controller/core/workload_controller.go:837` | `PreemptKeepsAdmitted` | `finding-preempt-drops-admitted` | `ContractSpec` (`Evict` keeps `Admitted`) |
@@ -239,6 +285,9 @@ traces and a check against the code at the pin, but no envtest trace yet.
 | 16 | With the tracked check states, a Workload with `Ready` checks loses its reservation for a stopped queue, and the checks stay `Ready`. The scheduler pops the copy. A user deactivates the Workload, the Workload reconciler evicts it and sets the checks to `Pending`, and the user reactivates it. The late admission patch writes the `Ready` checks of the copy again and sets `Admitted`. | `prepareWorkload`, `pkg/scheduler/scheduler.go:1427`; `patchWorkloadAdmission`, `scheduler.go:1372`; `admissionChecksStatusPatch`, `pkg/workload/patching/patching.go:141` | `PatchKeepsChecks` | `finding-patch-restores-ready` | `ContractSpec` (`ReserveAdmits`) |
 | 17 | With the tracked check states, the scheduler puts an evicted Workload with a `Retry` check in the inadmissible list. The Workload reconciler sets the check to `Pending`. Without `requeueAfterSeconds`, no other status field changes, and `PushOrUpdate` keeps the Workload in the inadmissible list while the quota is free. | `PushOrUpdate`, `pkg/cache/queue/cluster_queue.go:412`; `admissibilityStatusChanged`, `cluster_queue.go:447` | `InadmissibleLeavesOnCheckReset` | `finding-retry-stays-inadmissible` | `InadmissibleRetried` |
 | 18 | With the tracked check states, a check controller rejects an evicted Workload. After the release, the Workload reconciler sets `DeactivationTarget` (`reconcileBackoff`). Before the informer delivers the write, the scheduler pops the older copy and does not nominate it. Its loose SSA of the same field manager removes `DeactivationTarget`. | `reconcileBackoff`, `pkg/controller/core/workload_controller.go:1013`; `requeueAndUpdate`, `pkg/scheduler/scheduler.go:1596`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:123` | `NoFitKeepsDT` | `finding-nofit-removes-target` | `DeactivationTargetKept` (model rule) |
+| 19 | With two LocalQueues, a user stops one of them, and the queue manager removes it. A Workload of the stopped LocalQueue then frees quota (it finishes, is deactivated, is released or is deleted). The event handler asks for a requeue, but the queue manager returns early because it finds no LocalQueue for the Workload. The inadmissible Workloads of the other LocalQueue wait while the quota is free. The same root cause as the open upstream issue #16526 (there, for a deleted LocalQueue). | `QueueAssociatedInadmissibleWorkloadsAfter`, `pkg/cache/queue/manager.go:1043`; `LocalQueueReconciler.Update`, `pkg/controller/core/localqueue_controller.go:333` | `RequeueFindsCQAlways` (with `StopPolicies`) | `finding-requeue-after-lq-stop` | `InadmissibleRetried` |
+| 20 | The leader commits a reservation and stops. A warm follower takes the lease before its informer delivers the write. Its scheduler does not wait for a sync ("On a replica that was already running as a follower ... there is no wait"), so its cache does not charge the reservation, and it admits another Workload into the same quota. | `Scheduler.Start`, `pkg/scheduler/scheduler.go:269`; `Cache.WaitForInitialSync`, `pkg/cache/scheduler/initial_sync.go:46` | `TakeoverLagsNever` (with `MaxRestarts`) | `finding-takeover-lag` | `QuotaSafety` |
+| 21 | The scheduler sends an admission patch, and the manager restarts before the API server processes it. The new manager admits another Workload. The old patch then commits: it is a loose SSA without a resourceVersion and without a quota check. | `Scheduler.admit`, `pkg/scheduler/scheduler.go:1317`; `patchWorkloadAdmission`, `scheduler.go:1386` | `OrphanPatchesStayNever` (with `MaxRestarts`) | `finding-late-patch-after-restart` | `QuotaSafety` |
 
 The override of finding 6 has two parts. A fix that keeps the assumed
 entry of an inactive Workload until the patch result must also requeue the
@@ -377,7 +426,9 @@ a time, from the top:
      other integrations (JobSet, Pod groups).
    - The open PR https://github.com/kubernetes-sigs/kueue/pull/18005
      changes the order of the writes. When it merges, port it.
-7. Queues: one LocalQueue and one ClusterQueue, and the ClusterQueue is
+7. Queues: one ClusterQueue, and one LocalQueue by default (the
+   configurations `MCControllers.queue-stop-two-lq*.cfg` and
+   `finding-requeue-after-lq-stop` have two). The ClusterQueue is
    not created again after its deletion. By default, the stop policy
    (`Hold`, `HoldAndDrain`) is not a variable: the Workload reconciler
    can write a stop to a Workload at any time (`UnreserveOnQueueStop` for
@@ -398,21 +449,28 @@ a time, from the top:
      restart, Kueue sets `Requeued=True` on a Workload that `HoldAndDrain`
      evicted, and only then does the queue pop it.
    - No deletion of the LocalQueue, and no stop of a deleted ClusterQueue.
-   - One LocalQueue. Kueue does not move the inadmissible Workloads of the
-     other LocalQueues back to the heap when a Workload of a stopped
-     LocalQueue frees quota (`QueueAssociatedInadmissibleWorkloadsAfter`
-     finds no LocalQueue). This is the cause of the open upstream issue
-     https://github.com/kubernetes-sigs/kueue/issues/16526 (there, for a
-     deleted LocalQueue). To show it, the model needs a second
-     LocalQueue.
    - The configurations with the stop policies do not track the check
      states, and the inductive check uses one Workload.
-8. WaitForPodsReady: `backoffLimitCount = 0` only, so a PodsReady timeout
-   sets `DeactivationTarget` and never evicts. The model does not track
-   `PodsReady` (a timeout can happen at any time for an admitted
-   Workload), `requeueState`, the backoff, or `Requeued`. To add the
-   backoff, also make the override `RequeueOnPatchFailAlways` respect the
-   backoff gate.
+8. WaitForPodsReady: by default, `backoffLimitCount = 0`, so a PodsReady
+   timeout sets `DeactivationTarget` and never evicts. Since 2026-12-25,
+   the configurations `MCControllers.backoff*.cfg` set
+   `backoffLimitCount = 1` (`BackoffLimit`, see the list of extensions).
+   Still limits:
+   - The model does not track `PodsReady`: a timeout can happen at any
+     time for an admitted Workload.
+   - The model has no time: the end of a backoff is a step
+     (`ClearRequeueAt`). The backoff duration, the timestamp mode
+     `Creation`, a null `backoffLimitCount` (no limit), `recoveryTimeout`
+     and `maximumExecutionTimeSeconds` are not modeled.
+   - `Requeued=False` is tracked only after a PodsReady timeout. After the
+     other evictions that are not preemptions (for example for a check or
+     a stopped queue), Kueue also sets `Requeued=False`, and the model
+     requeues at once (errata draft
+     `2026-12-25-controllers-requeue-after-check-eviction`).
+   - The loose apply of the preemptor from an older copy does not remove
+     `requeueState` in the model (see finding 10).
+   - The backoff configurations have no AdmissionChecks, stop policies,
+     deletion or restart, and the inductive check uses one Workload.
 9. The informer (2026-12-24): with the constant `WatchHistory` above 0,
    the informer delivers each write of a Workload as its own update, as a
    watch without errors does (client-go `DeltaFIFO` and
@@ -432,6 +490,14 @@ a time, from the top:
      that the `DeltaFIFO` already holds.
    - The informer store and the handler change in one step: no
      controller reads a store that is newer than the last handled event.
+
+10. The restart of the manager (2026-12-25, `MaxRestarts`): at most one
+   restart in a run. Only the admission patches outlive the old manager
+   (`orphan`); its other writes are done before it stops. The new leader
+   of a change of the leader gets the copies of the old leader, as one
+   possible lag: the model does not have two separate informers. The
+   restart configurations have no stop policies, deletion,
+   WaitForPodsReady or tracked check states. `ElasticJob` has no restart.
 
 The informer copy removed four earlier limits: the handler handled each
 write before the next write; the reconcilers read the current state; the
