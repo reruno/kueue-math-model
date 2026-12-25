@@ -208,10 +208,7 @@
 (*      a stop of a deleted ClusterQueue, and a second LocalQueue (the     *)
 (*      requeue triggers of the Workloads of a stopped LocalQueue do not   *)
 (*      reach the other LocalQueues of the ClusterQueue). These            *)
-(*      configurations do not track the check states. Without the stop     *)
-(*      policies and the tracked check states, UnreserveOnQueueStop does   *)
-(*      not need the reconcile path of an active Workload without          *)
-(*      DeactivationTarget, or of an evicted one (QueueBlocks).            *)
+(*      configurations do not track the check states.                      *)
 (*   8. WaitForPodsReady: backoffLimitCount = 0 only, so a PodsReady       *)
 (*      timeout sets DeactivationTarget and never evicts. The model does   *)
 (*      not track PodsReady (a timeout can happen at any time for an       *)
@@ -255,8 +252,9 @@
 
 \* The Kueue code below writes a fact of this spec, and the spec has no
 \* step for it on purpose. The drift tool does not report these writers.
-\* @not-modeled: pkg/controller/core.WorkloadPriorityClassReconciler.Reconcile:
-\*       the model has no priorities.
+\* This spec has no priorities. The step UpdatePriority of the Preemption
+\* spec covers the writer of spec.priority
+\* (WorkloadPriorityClassReconciler.Reconcile), so it needs no field here.
 \* @not-modeled: pkg/controller/core.deviceClassHandler.reconcileWorkloads:
 \*       the model has no DRA.
 \* @not-modeled: pkg/controller/core.resourceUpdatesHandler.queueReconcileForPending:
@@ -1926,16 +1924,20 @@ DrainOnQueueStop(w) ==
 \* policy is not None, or the ClusterQueue is deleted. Without the stop
 \* policies (~TracksStop), a user can stop a queue at any time. The
 \* reconciler gets to the queue checks only for an active Workload
-\* without DeactivationTarget, or for an evicted one: for an inactive
-\* Workload that is not evicted, reconcileInactive evicts it first and
-\* sets its checks to Pending. The configurations without the stop
-\* policies and without the tracked check states do not have this
-\* guard, so that their state counts do not change (model limit 7). It
-\* is a separate operator, so that
+\* without DeactivationTarget, or for an evicted one: for an active
+\* Workload with DeactivationTarget, reconcileActive sets
+\* spec.active=false and returns; for an inactive Workload that is not
+\* evicted, reconcileInactive evicts it first and sets its checks to
+\* Pending. It is a separate operator, so that
 \* MCControllers.broken-stop-never-releases.cfg can replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.Reconcile
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileActive
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileInactive
+\* Note: Reconcile calls reconcileActive or reconcileInactive before
+\*       reconcileQuotaReserved.
 QueueBlocks(w) ==
     /\ ~TracksStop \/ QueueStopped \/ cqObj # "live"
-    /\ (~TracksStop /\ ~TracksChecks) \/ (~dt[w] /\ (active[w] \/ evicted[w]))
+    /\ ~dt[w] /\ (active[w] \/ evicted[w])
 
 \* The Workload reconciler examines only w when it removes the reservation
 \* of w for a stopped queue. It does not examine the other slots of an

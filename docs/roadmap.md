@@ -407,14 +407,6 @@ a time, from the top:
      LocalQueue.
    - The configurations with the stop policies do not track the check
      states, and the inductive check uses one Workload.
-   - Without the stop policies and without the tracked check states,
-     `UnreserveOnQueueStop` does not have the guard of the reconcile path
-     (an active Workload without `DeactivationTarget`, or an evicted one).
-     The step allows more traces than Kueue. It stays, so that the state
-     counts and open finding 14 do not change. With the tracked check
-     states, the step without the guard gave a false counterexample of
-     `InadmissibleRetried`: the release kept a `Rejected` check of an
-     inactive Workload that Kueue evicts first.
 8. WaitForPodsReady: `backoffLimitCount = 0` only, so a PodsReady timeout
    sets `DeactivationTarget` and never evicts. The model does not track
    `PodsReady` (a timeout can happen at any time for an admitted
