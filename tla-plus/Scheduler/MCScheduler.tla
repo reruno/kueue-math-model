@@ -44,11 +44,13 @@ SetupFlat ==
      count          |-> "w1" :> 2 @@ "w2" :> 2 @@ "w3" :> 1,
      minCount       |-> "w1" :> 1 @@ "w2" :> 2 @@ "w3" :> 1,
      priority       |-> "w1" :> 1 @@ "w2" :> 1 @@ "w3" :> 0,
+     rank           |-> "w1" :> 1 @@ "w2" :> 2 @@ "w3" :> 3,
      whenCanBorrow  |-> "cqA" :> "MayStopSearch" @@ "cqB" :> "TryNextFlavor",
      whenCanPreempt |-> "cqA" :> "TryNextFlavor" @@ "cqB" :> "MayStopSearch",
-     withinCQ       |-> "cqA" :> TRUE @@ "cqB" :> FALSE,
+     withinCQ       |-> "cqA" :> "LowerPriority" @@ "cqB" :> "Never",
      reclaim        |-> "cqA" :> "Any" @@ "cqB" :> "LowerPriority",
      borrowWithin   |-> "cqA" :> FALSE @@ "cqB" :> TRUE,
+     borrowThreshold |-> "cqA" :> {} @@ "cqB" :> {},
      scanState      |-> TRUE,
      evictions      |-> TRUE]
 
@@ -85,11 +87,13 @@ SetupThree ==
      count          |-> "x" :> 2 @@ "e1" :> 1 @@ "e0" :> 1 @@ "e2" :> 2,
      minCount       |-> "x" :> 2 @@ "e1" :> 1 @@ "e0" :> 1 @@ "e2" :> 2,
      priority       |-> "x" :> 0 @@ "e1" :> 2 @@ "e0" :> 1 @@ "e2" :> 1,
+     rank           |-> "x" :> 1 @@ "e0" :> 2 @@ "e1" :> 3 @@ "e2" :> 4,
      whenCanBorrow  |-> [c \in {"cqA", "cqB", "cqC"} |-> "MayStopSearch"],
      whenCanPreempt |-> [c \in {"cqA", "cqB", "cqC"} |-> "MayStopSearch"],
-     withinCQ       |-> "cqA" :> TRUE @@ "cqB" :> FALSE @@ "cqC" :> FALSE,
+     withinCQ       |-> "cqA" :> "LowerPriority" @@ "cqB" :> "Never" @@ "cqC" :> "Never",
      reclaim        |-> [c \in {"cqA", "cqB", "cqC"} |-> "Never"],
      borrowWithin   |-> [c \in {"cqA", "cqB", "cqC"} |-> FALSE],
+     borrowThreshold |-> [c \in {"cqA", "cqB", "cqC"} |-> {}],
      scanState      |-> FALSE,
      evictions      |-> TRUE]
 
@@ -120,11 +124,47 @@ SetupTree ==
      count          |-> "w1" :> 2 @@ "w2" :> 1 @@ "w3" :> 1,
      minCount       |-> "w1" :> 1 @@ "w2" :> 1 @@ "w3" :> 1,
      priority       |-> "w1" :> 1 @@ "w2" :> 0 @@ "w3" :> 0,
+     rank           |-> "w1" :> 1 @@ "w2" :> 2 @@ "w3" :> 3,
      whenCanBorrow  |-> "cqA" :> "MayStopSearch" @@ "cqB" :> "MayStopSearch",
      whenCanPreempt |-> "cqA" :> "MayStopSearch" @@ "cqB" :> "MayStopSearch",
-     withinCQ       |-> "cqA" :> TRUE @@ "cqB" :> FALSE,
+     withinCQ       |-> "cqA" :> "LowerPriority" @@ "cqB" :> "Never",
      reclaim        |-> "cqA" :> "Any" @@ "cqB" :> "LowerPriority",
      borrowWithin   |-> "cqA" :> FALSE @@ "cqB" :> FALSE,
+     borrowThreshold |-> "cqA" :> {} @@ "cqB" :> {},
+     scanState      |-> FALSE,
+     evictions      |-> TRUE]
+
+\* The preemption policies of the real API values: two ClusterQueues cqA
+\* and cqB in the Cohort co, one flavor f1, nominal 1 each. The total
+\* quota is 2.
+\*   - cqA: withinClusterQueue LowerOrNewerEqualPriority, no reclaim.
+\*   - cqB: no preemption in its queue; reclaimWithinCohort LowerPriority,
+\*     borrowWithinCohort LowerPriority with maxPriorityThreshold 0.
+\*   - w1 in cqA: count 1, priority 1, the oldest. w2 in cqA: count 2,
+\*     priority 1. w3 in cqB: count 2, priority 2.
+\* w1 can preempt w2 (the same priority, newer). w3 must borrow, and the
+\* threshold keeps w2 (priority 1 > 0) out of ReclaimWhileBorrowing.
+SetupPolicies ==
+    [workloads      |-> {"w1", "w2", "w3"},
+     maxCount       |-> 2,
+     cqs            |-> {"cqA", "cqB"},
+     cohorts        |-> {"co"},
+     flavors        |-> <<"f1">>,
+     parent         |-> "cqA" :> "co" @@ "cqB" :> "co" @@ "co" :> NoParent,
+     nominal        |-> "cqA" :> ("f1" :> 1) @@ "cqB" :> ("f1" :> 1) @@ "co" :> ("f1" :> 0),
+     borrowingLimit |-> [n \in {"cqA", "cqB", "co"} |-> ("f1" :> {})],
+     lendingLimit   |-> [n \in {"cqA", "cqB", "co"} |-> ("f1" :> {})],
+     queue          |-> "w1" :> "cqA" @@ "w2" :> "cqA" @@ "w3" :> "cqB",
+     count          |-> "w1" :> 1 @@ "w2" :> 2 @@ "w3" :> 2,
+     minCount       |-> "w1" :> 1 @@ "w2" :> 2 @@ "w3" :> 2,
+     priority       |-> "w1" :> 1 @@ "w2" :> 1 @@ "w3" :> 2,
+     rank           |-> "w1" :> 1 @@ "w2" :> 2 @@ "w3" :> 3,
+     whenCanBorrow  |-> "cqA" :> "MayStopSearch" @@ "cqB" :> "MayStopSearch",
+     whenCanPreempt |-> "cqA" :> "MayStopSearch" @@ "cqB" :> "MayStopSearch",
+     withinCQ       |-> "cqA" :> "LowerOrNewerEqualPriority" @@ "cqB" :> "Never",
+     reclaim        |-> "cqA" :> "Never" @@ "cqB" :> "LowerPriority",
+     borrowWithin   |-> "cqA" :> FALSE @@ "cqB" :> TRUE,
+     borrowThreshold |-> "cqA" :> {} @@ "cqB" :> {0},
      scanState      |-> FALSE,
      evictions      |-> TRUE]
 
@@ -196,6 +236,26 @@ NoHierarchyTarget ==
 \* One cycle admits two Workloads. It is an action property.
 NoTwoAdmissionsInOneCycle ==
     [][Cardinality({w \in W : grant[w] = 0 /\ grant'[w] > 0}) <= 1]_vars
+
+\* The oracle selects a target of the same ClusterQueue with the same
+\* priority: the policy LowerOrNewerEqualPriority, and the target is newer
+\* than the preemptor.
+NoNewerEqualTarget ==
+    ~\E w \in W :
+        /\ Queued(w)
+        /\ \E a \in Nominations(w) :
+               \E t \in a.targets : QueueOf(t) = QueueOf(w) /\ Prio(t) = Prio(w)
+
+\* A candidate of another ClusterQueue with a lower priority than the
+\* preemptor is ReclaimWithoutBorrowing only because of the
+\* maxPriorityThreshold of borrowWithinCohort: the preemptor must borrow,
+\* and its ClusterQueue allows the preemption while it borrows.
+NoThresholdBlock ==
+    ~\E w \in W, f \in Flavors, t \in W :
+        /\ Queued(w) /\ InCache(t) /\ flavor[t] = f
+        /\ QueueOf(t) # QueueOf(w) /\ Prio(t) < Prio(w)
+        /\ Setup.borrowWithin[QueueOf(w)]
+        /\ Classic!Variant([w |-> w, f |-> f, n |-> CountOf(w)], t, Snap0) = "ReclaimWithoutBorrowing"
 
 -----------------------------------------------------------------------------
 (* Inductive check *)

@@ -64,11 +64,14 @@
 (*      (PreemptionTargets): the hierarchical classes of the ClusterQueues *)
 (*      (collectHierarchicalReclaimCQs), the candidate order, the attempts *)
 (*      with and without borrowing, the bucket checks and the fill-back.   *)
-(*      The model has no timestamps, so every order of the candidates with *)
-(*      the same key is possible. Not modeled: fair sharing, the           *)
-(*      maxPriorityThreshold of borrowWithinCohort, the policy             *)
-(*      LowerOrNewerEqualPriority, partial preemption and priority         *)
-(*      changes (the Preemption spec has them for one Cohort level). The   *)
+(*      The policies come from Setup: withinClusterQueue (also             *)
+(*      LowerOrNewerEqualPriority, with the creation order Setup.rank as   *)
+(*      the queue order timestamp), reclaimWithinCohort, and               *)
+(*      borrowWithinCohort with its maxPriorityThreshold. The candidate    *)
+(*      order has no timestamps, so every order of the candidates with the *)
+(*      same key is possible. Not modeled: fair sharing, partial           *)
+(*      preemption and priority changes (the Preemption spec has them for  *)
+(*      one Cohort level). The                                             *)
 (*      oracle and the final targets of an entry use the same order. The   *)
 (*      scheduler issues the evictions; this spec has the generic Evict    *)
 (*      step of the contract instead.                                      *)
@@ -132,14 +135,20 @@ CONSTANT
     \*   count[w], minCount[w]: spec.podSets[0].count and minCount. Without
     \*     a minCount, minCount[w] = count[w].
     \*   priority[w]: the priority of w.
+    \*   rank[w]: the creation order of w (a lower rank is older). It is the
+    \*     queue order timestamp (GetQueueOrderTimestamp): the spec has no
+    \*     eviction by a PodsReady timeout or an AdmissionCheck, which
+    \*     changes it.
     \*   whenCanBorrow[c], whenCanPreempt[c]: the flavor fungibility of c,
     \*     "MayStopSearch" or "TryNextFlavor".
-    \*   withinCQ[c]: preemption.withinClusterQueue is LowerPriority (TRUE)
-    \*     or Never (FALSE).
+    \*   withinCQ[c]: preemption.withinClusterQueue: "Never",
+    \*     "LowerPriority" or "LowerOrNewerEqualPriority".
     \*   reclaim[c]: preemption.reclaimWithinCohort: "Never",
     \*     "LowerPriority" or "Any".
     \*   borrowWithin[c]: preemption.borrowWithinCohort.policy is
     \*     LowerPriority (TRUE) or Never (FALSE).
+    \*   borrowThreshold[c]: preemption.borrowWithinCohort.
+    \*     maxPriorityThreshold: {} if not set, else {k}.
     \*   scanState: TRUE if a flavor scan can resume from a saved state
     \*     (model limit 4). FALSE: each scan starts at the first flavor.
     \*   evictions: TRUE if a component can evict a Workload (Evict).
@@ -165,6 +174,11 @@ ASSUME
                     /\ Setup.count[w] \in 1..MaxCount
                     /\ Setup.minCount[w] \in 1..Setup.count[w]
     /\ \A n \in Nodes : Setup.parent[n] \in Cohorts \cup {NoParent}
+    /\ \A v, w \in W : v # w => Setup.rank[v] # Setup.rank[w]
+    /\ \A c \in CQs :
+           /\ Setup.withinCQ[c] \in {"Never", "LowerPriority", "LowerOrNewerEqualPriority"}
+           /\ Setup.reclaim[c] \in {"Never", "LowerPriority", "Any"}
+           /\ Setup.borrowThreshold[c] \subseteq Int /\ Cardinality(Setup.borrowThreshold[c]) <= 1
 
 Parent(n)  == Setup.parent[n]
 Children(n) == {m \in Nodes : Parent(m) = n}
@@ -452,17 +466,22 @@ QuotaFitsIn(e, p, S, b) ==
     /\ p.n <= Available(S.u, c, p.f)
 
 \* The search of the classical algorithm with the rules of this spec. The
-\* preemption policies come from Setup. Setup has no maxPriorityThreshold
-\* and no LowerOrNewerEqualPriority policy, so the ranks do not matter.
+\* preemption policies, the maxPriorityThreshold of borrowWithinCohort and
+\* the queue order timestamps (for LowerOrNewerEqualPriority) come from
+\* Setup.
+\* @code: pkg/scheduler/preemption/policy.SatisfiesPreemptionPolicy
+\* @code: pkg/scheduler/preemption/classical.isAboveBorrowingThreshold
+\* @code: pkg/scheduler/preemption/classical.IsBorrowingWithinCohortForbidden
+\* @code: pkg/workload.Ordering.GetQueueOrderTimestamp
 Classic == INSTANCE PreemptionTargets WITH
     Workloads         <- W,
     Preemptor         <- LAMBDA p : p.w,
     CQOf              <- QueueOf,
-    RankOf            <- LAMBDA w : 0,
-    WithinCQPolicyOf  <- LAMBDA c : IF Setup.withinCQ[c] THEN "LowerPriority" ELSE "Never",
+    RankOf            <- LAMBDA w : Setup.rank[w],
+    WithinCQPolicyOf  <- LAMBDA c : Setup.withinCQ[c],
     ReclaimPolicyOf   <- LAMBDA c : Setup.reclaim[c],
     BorrowPolicyOf    <- LAMBDA c : IF Setup.borrowWithin[c] THEN "LowerPriority" ELSE "Never",
-    BorrowThresholdOf <- LAMBDA c : {},
+    BorrowThresholdOf <- LAMBDA c : Setup.borrowThreshold[c],
     PrioOf            <- LAMBDA e, w : Prio(w),
     IsEvicted         <- LAMBDA e, w : e.evicted[w],
     InSnap            <- LAMBDA e, p, t, S : e.grant[t] > 0 /\ t \notin S.gone /\ e.flavor[t] = p.f,
@@ -523,7 +542,7 @@ FlavorResults(sn, w, f, n) ==
         ELSE IF n <= Available(sn.u, c, f) THEN {Asg(w, f, n, FitM, hb[1], {})}
         ELSE IF Setup.nominal[c][f] >= n \/ hb[2] \/ Setup.borrowWithin[c]
              THEN Oracle(sn, w, f, n, FALSE)
-        ELSE IF Setup.withinCQ[c] THEN Oracle(sn, w, f, n, TRUE)
+        ELSE IF Setup.withinCQ[c] # "Never" THEN Oracle(sn, w, f, n, TRUE)
         ELSE {Asg(w, f, n, NoFitM, hb[1], {})}
 
 \* The scan goes on to the next flavor (shouldTryNextFlavor).
