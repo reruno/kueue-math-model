@@ -675,6 +675,8 @@ What the spec has:
   job reconciler reads an informer copy of the Pods, the write kinds of
   the Pod writes, and the store `finalizedPods` of the expectations
   (`PendingOps`).
+- Fast admission (the constant `FastGroups`): the job reconciler creates
+  the Workload with the first runnable Pod.
 - The properties `UngatedWithinCount`, `UngateOnlyWhenAdmitted`,
   `FinalizersReleased`, `WorkloadCreated`, `DeletedSingleNotRequeued`,
   `StoppedSingleFinishes` and `PodCapacitySafety`, and all contract
@@ -687,7 +689,9 @@ Not done yet:
 
 - The user deletes a single Pod. It needs a contract step for the
   deletion of a Job (an open question in `docs/pod-group.md`).
-- Serving groups, fast admission, unretriable groups, several roles.
+- Serving groups, several roles.
+- Unretriable groups. They need a contract step for a Job that is done
+  without a running Pod (an open question in `docs/pod-group.md`).
 - ReclaimablePods. It needs a change of the contract: the charge becomes
   `admission - reclaimable` (an open question in `docs/pod-group.md`).
 - The grace period of a terminating Pod (`PodActivity`). It needs a

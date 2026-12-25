@@ -28,7 +28,8 @@ These are the steps, in the order of a normal run:
 2. When the group has the total count of runnable Pods, the job
    reconciler creates the Workload (`CreateWorkload`). Before that, it
    removes the finalizer of the inactive Pods (`FinalizeBeforeCreate`) and
-   deletes the excess Pods (`RemoveExcessBeforeCreate`).
+   deletes the excess Pods (`RemoveExcessBeforeCreate`). A group with fast
+   admission (below) needs only one runnable Pod.
 3. The scheduler reserves quota (`Reserve`). The Workload reconciler sets
    `Admitted` (`AdmitAfterChecks`, only with AdmissionChecks).
 4. The job reconciler removes the gate of each Pod that it keeps for the
@@ -57,6 +58,19 @@ The disruptions and their cleanup:
 - All Pods of a group without a Workload are deleting: the job reconciler
   removes their finalizer (`FinalizeTerminatingGroup`,
   `FinalizeTerminatingPodGroups`).
+
+### Fast admission
+
+The annotation `kueue.x-k8s.io/pod-group-fast-admission: "true"` on the
+Pods of a group (the constant `FastGroups`) changes one guard. The job
+reconciler creates the Workload when the group has one runnable Pod
+(`NeededPods`, `HasNeededPods`): `validatePodGroupMetadata` does not
+check the count of Pods. `constructGroupPodSetsFast` gives the PodSet
+the total count, so the Workload reserves the quota for all Pods. The
+Pods that the user creates later get the gate removed after the
+admission, as other Pods do. The condition
+`WaitingForReplacementPods` (`countAbsentPods`) is not a fact of the
+model.
 
 ### Single Pods
 
@@ -214,7 +228,7 @@ a bad annotation.
 | `UngatedWithinCount` | invariant | The ungated Pods of a group that can run, run or succeeded are at most the total count. | `broken-ungate-excess` (`BrokenKept`) |
 | `UngateOnlyWhenAdmitted` | step property | Kueue removes the gate only for an admitted Workload that is not evicted, not finished and not deleted. | `broken-ungate-unadmitted` (`BrokenCanUngate`) |
 | `FinalizersReleased` | liveness (`FairSpec`) | After the Workload is finished or deleted, no Pod of the group keeps the finalizer. | `broken-no-finalize` (`BrokenFinalizesFinished`) |
-| `WorkloadCreated` | liveness (`FairSpec`) | A group that keeps the total count of Pods gets a Workload. | `broken-no-workload` (`BrokenHasAllPods`) |
+| `WorkloadCreated` | liveness (`FairSpec`) | A group that keeps the total count of Pods (one Pod with fast admission) gets a Workload. | `broken-no-workload` (`BrokenExcessGone`), `broken-fast-waits` (`BrokenHasNeededPods`) |
 | `Progress` | liveness (`ProgressSpec`) | Without disruptions, every group finishes, also when the groups compete for quota. | none (a model assumption) |
 | `DeletedSingleNotRequeued` | invariant | The scheduler does not reserve quota again for the Workload of a single Pod that Kueue stopped (Origin: the comment of `clearAdmissionAfterEviction`). | `broken-single-requeue` (`BrokenInQueue`) |
 | `StoppedSingleFinishes` | liveness (`FairSpec`) | A parked Workload of a single Pod becomes finished or gone. Without it, the Workload stays parked for ever. | `broken-single-orphan` (`BrokenCanFinishOrphan`) |
@@ -237,12 +251,16 @@ of the earlier admission keeps the finalizer), `witness-workload-removed`
 Pod with `OwnerNotFound`), `witness-single-failed` (a Failed single Pod
 finishes its Workload), `witness-pending-ops` (the store `finalizedPods`
 stops the reconcile of a group) and `witness-stale-stop` (the job
-reconciler deletes a Running Pod that the list has as Pending).
+reconciler deletes a Running Pod that the list has as Pending) and
+`witness-fast-partial` (a group with fast admission runs a Pod while it
+has fewer Pods than its total count).
 
 The configurations `single`, `mixed`, `single-liveness` and
 `inductive-single` check the single Pods. `mixed` has a group and a single
 Pod together. `progress` has two groups and one single Pod. The configurations `lag`
-and `lag-liveness` check the informer lag (`PodLag = TRUE`).
+and `lag-liveness` check the informer lag (`PodLag = TRUE`). The
+configurations `fast`, `fast-liveness` and `inductive-fast` check a
+group with fast admission.
 
 ## The open findings
 
@@ -291,9 +309,14 @@ for Pod groups and says that a fix is a separate change. The correct
 The header of `PodGroup.tla` lists the model limits. The most important
 ones:
 
-1. Batch groups with one role only. No serving groups, no fast admission,
-   no unretriable groups, no partial admission, no TAS, no prebuilt
-   Workload, no owner (StatefulSet, LeaderWorkerSet).
+1. Batch groups with one role only. No serving groups, no unretriable
+   groups (open question 5), no partial admission, no TAS, no prebuilt
+   Workload, no owner (StatefulSet, LeaderWorkerSet). A serving group
+   (`kueue.x-k8s.io/pod-group-serving: "true"`) changes three code paths:
+   `Pod.Finished` is always false, a deleting Pod that is Succeeded or
+   Failed is not active (`IsPodRunnableOrSucceeded`), and `Pod.Stop`
+   removes the finalizer of such a Pod for an eviction
+   (`shouldFinalizeNow`). The spec does not model them yet.
 2. Single Pods: the user does not delete a single Pod, because the
    contract has no Job deletion (open question 4). A parked Workload stays
    parked after a reactivation. No prebuilt Workload and no Deployment or
@@ -340,3 +363,13 @@ ones:
    the spec map the finish directly, and also allow the user to delete a
    single Pod. `Lifecycle` belongs to another track, so this spec does not
    change it.
+5. A contract change for the groups with
+   `kueue.x-k8s.io/retriable-in-group: "false"`: `Pod.Finished` finishes
+   such a group when no Pod in the list is active (`!IsTerminated`), also
+   when no Pod succeeded. The last Pod that is not terminated can leave
+   without a run: the user deletes a Pending Pod, and Kueue removes its
+   finalizer. Then no Pod runs, but `JobComplete` of `Lifecycle` needs
+   `running > 0` ("Pods ran", an approximation). The spec cannot map
+   this finish to the contract. A step `JobFailed` in `Lifecycle` (the
+   Job is done without a running Pod) would allow it. `Lifecycle` belongs
+   to another track, so this spec does not model unretriable groups.
