@@ -160,6 +160,11 @@ OrphanPatchesStayNever == FALSE
 \* One restart of the Kueue manager in a run (MaxRestarts <- OneRestart).
 OneRestart == 1
 
+\* requeuingStrategy.backoffLimitCount = 1 (BackoffLimit <- OneBackoff):
+\* the first PodsReady timeout evicts and requeues the Workload, the
+\* second one deactivates it.
+OneBackoff == 1
+
 \* Two LocalQueues of the one ClusterQueue (LocalQueues <- TwoLocalQueues,
 \* LQOf <- LQOfTwo). One Workload uses lq1, and the other Workloads use
 \* lq2. The configurations with two LocalQueues have no symmetry of the
@@ -218,6 +223,23 @@ RestartCacheNone(c) == "none"
 \* MCControllers.broken-restart-drops-queue.cfg: QueueHoldsAdmissible must
 \* fail.
 RestartQueueNone(w, c) == "none"
+
+\* The queue ignores the backoff: it moves a Workload back to the heap
+\* before its backoff ends.
+\* MCControllers.broken-backoff-ignored.cfg: BackoffBlocksReservation
+\* must fail.
+ParkedNever(c) == FALSE
+
+\* The Workload reconciler never ends a backoff.
+\* MCControllers.broken-backoff-never-ends.cfg: BackoffEndsIfFair must
+\* fail.
+BackoffActsNever(w) == FALSE
+
+\* The Workload reconciler never deactivates for the requeue limit: each
+\* PodsReady timeout evicts and requeues the Workload.
+\* MCControllers.broken-no-backoff-limit.cfg: RequeueCountBounded must
+\* fail.
+AtBackoffLimitNever(w) == FALSE
 
 \* The scheduler skips the quota check.
 \* MCControllers.broken-snapshot-quota.cfg: SnapshotQuotaSafety must fail.
@@ -288,6 +310,12 @@ NoCacheLemma(r) == TRUE
 \* must fail.
 NoStoppingLemma(r) == TRUE
 
+\* IndInv without BackoffLemma. From a state where a Workload in its
+\* backoff has an admission patch in flight, the patch reserves quota.
+\* MCControllers.broken-inductive-backoff-lemma.cfg: the inductive check
+\* must fail.
+NoBackoffLemma(r) == TRUE
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -338,6 +366,20 @@ NoRestartWithReservation ==
 \* The manager restarts while an admission patch is in flight.
 NoRestartDuringPatch ==
     [][restarts' = restarts \/ ~\E w \in Workloads : inflight[w]]_vars
+
+\* A Workload waits for its backoff in the inadmissible list, while the
+\* quota is free for it.
+NoBackoffWait ==
+    ~\E w \in Workloads : queue[w] = "inadm" /\ Parked(seen[w]) /\ FitsSnapshot(w)
+
+\* A Workload gets a reservation again after its backoff.
+NoReadmissionAfterBackoff ==
+    ~\E w \in Workloads : reserved[w] /\ ~evicted[w] /\ rqCount[w] > 0
+
+\* The second PodsReady timeout of a Workload (at backoffLimitCount)
+\* sets DeactivationTarget.
+NoDeactivationAtLimit ==
+    ~\E w \in Workloads : dt[w] /\ rqCount[w] = BackoffLimit /\ BackoffLimit > 0
 
 \* A deleted Workload still has a reservation while the Pods of its
 \* suspended Job stop. With StopWaitsForPods, the quota stays charged
@@ -488,6 +530,17 @@ ContractRejectedDeactivatesIfFair ==
 CacheReleasesQuotaIfFair ==
     \A w \in Workloads : WF_vars(HandleEvent(w)) => CacheReleasesQuotaFor(w)
 
+\* The backoff of w ends after the Workload reconciler clears requeueAt
+\* and sets Requeued=True. Both are strict writes, so the event handler
+\* must deliver the earlier writes. A user can make the copy stale again
+\* and again, so the writes need SF_.
+BackoffEndsIfFair ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(ClearRequeueAt(w))
+        /\ SF_vars(BackoffFinished(w))
+        => BackoffEndsFor(w)
+
 \* DrainEvicts needs the eviction for HoldAndDrain. It is a strict write,
 \* so the event handler must deliver the earlier writes, and the
 \* admission patch must complete.
@@ -551,7 +604,9 @@ ObjType ==
      queue: QueueStates,
      cache: CacheStates, inflight: BOOLEAN,
      copyDT: IF DTPossible THEN BOOLEAN ELSE {FALSE},
-     preemptExpected: BOOLEAN]
+     preemptExpected: BOOLEAN,
+     bo: IF TracksBackoff THEN BackoffStates ELSE {"none"},
+     rqCount: IF TracksBackoff THEN 0..BackoffLimit ELSE {0}]
 
 \* The fields of a copy without count, admission and created. Without an
 \* elastic Job, these three have one value for each record (CopyLemmas),
@@ -562,7 +617,8 @@ CopyStatusType ==
      deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      dt: IF DTPossible THEN BOOLEAN ELSE {FALSE},
-     checks: [Checks -> CheckStates]]
+     checks: [Checks -> CheckStates],
+     bo: IF TracksBackoff THEN BackoffStates ELSE {"none"}]
 
 \* The copy c with the count, the admission and created of the record o.
 WithObjFields(c, o) ==
@@ -570,7 +626,7 @@ WithObjFields(c, o) ==
      evicted |-> c.evicted, finished |-> c.finished, deleting |-> c.deleting,
      gone |-> c.gone, dt |-> c.dt, count |-> o.count,
      admission |-> IF c.reserved THEN o.count ELSE 0, created |-> TRUE,
-     checks |-> c.checks]
+     checks |-> c.checks, bo |-> c.bo]
 
 \* The records of one Workload that satisfy the lemmas. TLC filters the
 \* records without the check states and the informer copy first
@@ -593,7 +649,7 @@ LocalStates(unused) ==
                    ChecksLemma(o)}
     IN  UNION {{r \in {o @@ [seen |-> WithObjFields(c, o), stale |-> s] :
                           c \in CopyStatusType, s \in BOOLEAN} :
-                   CopyLemmas(r) /\ CacheLemma(r) /\ StartFilter(r)} :
+                   CopyLemmas(r) /\ CacheLemma(r) /\ BackoffLemma(r) /\ StartFilter(r)} :
                o \in objs}
 
 \* Sets the variables from f, a function from Workloads to records.
@@ -646,6 +702,8 @@ AssignLocal(f) ==
     \* restarts = 0, so one value is enough.
     /\ restarts     = 0
     /\ orphan       = [w \in Workloads |-> {}]
+    /\ bo           = [w \in Workloads |-> f[w].bo]
+    /\ rqCount      = [w \in Workloads |-> f[w].rqCount]
     \* TypeOK and the local lemmas hold by the construction of f.
     /\ IndInvGlobal
 
