@@ -16,12 +16,33 @@ EXTENDS PodGroup, TLC, Sequences
 \* No elastic Job. A .cfg file has no tuples.
 NoElasticSlices == <<>>
 
+\* The configurations MCPodGroup.two-<k>.cfg split 2 groups of counts
+\* 1..2 by the start counts (README.md, "The time of a CI job"): the part
+\* k has k groups of count 2. Init chooses count, and no step changes it,
+\* so the reachable states of two different count vectors are disjoint. With
+\* MaxCount = 2, InitTwos(0) to InitTwos(2) check together exactly the
+\* states of Init for 2 groups. Each set of start states is closed under
+\* the permutations of the groups, so SYMMETRY Symmetry stays sound.
+InitTwos(k) == Init /\ Cardinality({g \in Workloads : count[g] = 2}) = k
+InitTwos0 == InitTwos(0)
+InitTwos1 == InitTwos(1)
+InitTwos2 == InitTwos(2)
+
 -----------------------------------------------------------------------------
 (* Contract overrides *)
 
 \* Open finding PG1 off: the job reconciler removes the finalizer of a
 \* deleted Workload only when no Pod of the group runs.
 NoRunningPods(g) == ~IsActive(g)
+
+\* Open finding PG3 off: the release after eviction reads the current
+\* Pods: no ungated Pod that does not end is left, no Pod of the group
+\* runs, and the group is not finished. The history guard ~started
+\* orders it after StopDone.
+ReleaseReadsCurrent(g) ==
+    /\ ~started[g] /\ Num(g, LiveUngated) = 0
+    /\ IsSingle(g) \/ Num(g, Running) = 0
+    /\ ~GroupFinished(g)
 
 -----------------------------------------------------------------------------
 (* Broken variants: each one breaks one guard (one property must fail)    *)
@@ -88,6 +109,15 @@ NoOrphanFinish == ~\E g \in Singles : finished[g] /\ ~groupDone[g]
 \* Kueue finishes the Workload of a single Pod that failed.
 NoFailedSingleFinish == ~\E g \in Singles : finished[g] /\ Num(g, Failed) > 0
 
+\* The store finalizedPods stops a reconcile of a group with a Workload:
+\* FindMatchingWorkloads returns errPendingOps.
+NoPendingOps == \A g \in Workloads : ~PendingOps(g)
+
+\* The job reconciler deletes a Pod from an old copy: the Pod runs in the
+\* API server, and the list has it as Pending.
+NoStaleStop ==
+    ~\E g \in Workloads : \E x \in DOMAIN lag[g] : x[1] = "Rd" /\ x[2] = "P"
+
 -----------------------------------------------------------------------------
 (* Inductive start states                                                  *)
 
@@ -117,6 +147,7 @@ IndInit ==
     /\ groupDone \in [Workloads -> BOOLEAN]
     /\ finished  \in [Workloads -> BOOLEAN]
     /\ pods      \in [Workloads -> AllBags(0)]
+    /\ lag       = [g \in Workloads |-> NoLag]
     /\ UngatedWithinCount
     /\ \A g \in Workloads : PodLemma(g)
     /\ parked    \in [Workloads -> BOOLEAN]
@@ -133,7 +164,9 @@ IndInit ==
 
 \* The groups are symmetric, and the single Pods are symmetric: no step
 \* depends on the name of a group or of a single Pod. Only the
-\* configurations without a liveness property use it.
-Symmetry == Permutations(Workloads \ Singles) \cup Permutations(Singles)
+\* configurations without a liveness property use it, and only with
+\* Singles = {} or Singles = Workloads. (TLC does not apply a SYMMETRY
+\* with IF or LET: the state count doubles without an error.)
+Symmetry == Permutations(Workloads)
 
 =============================================================================
