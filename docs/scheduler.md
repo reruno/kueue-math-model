@@ -175,10 +175,18 @@ The header of `Scheduler.tla` lists them. In short:
 3. The heads are any set with at most one Workload for each ClusterQueue.
    The FIFO timestamps are free.
 4. The flavor scan state is free (a superset of the code).
-5. Not modeled: fair sharing and AFS, TAS, DRA, second passes, Concurrent
+5. Not modeled: fair sharing, TAS, DRA, second passes, Concurrent
    Admission, elastic jobs, AdmissionChecks, deactivation, Workload
    deletion, WaitForPodsReady, preemption limits, the refill pass, and a
-   failed admission patch.
+   failed admission patch. With fair sharing, Kueue orders the entries by
+   the DRS with the hierarchical tournament (`fairSharingIterator`). This
+   spec has only the classical order (`Orders`). `Preemption` models the
+   tournament for one Cohort level (`NextIdx`, `docs/preemption.md`).
+   The tournament of a hierarchical Cohort compares the DRS of a subtree
+   at each level, with the lendable quota of that level, so the model
+   needs a rational DRS for each node of the tree. Admission Fair Sharing
+   changes only the order of the queue of a ClusterQueue, and limit 3
+   covers it.
 6. A Job cannot fail to start, and the LocalQueue is never stopped.
 
 ## Operators that other specs can share

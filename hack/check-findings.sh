@@ -22,8 +22,10 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
     /^INVARIANTS/ { inv = 1; next }
-    /^[A-Z]/ { inv = 0 }
+    /^PROPERTIES/ { prop = 1; next }
+    /^[A-Z]/ { inv = 0; prop = 0 }
     inv && $1 == "PodCapacitySafety" { podcap = 1 }
+    prop && $1 == "PreemptionsStop" { stop = 1 }
     END {
       # The findings of Scheduler (S1). The other findings are not in its
       # configurations.
@@ -33,10 +35,13 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         exit
       }
       # The findings of Preemption: S1 of Scheduler, in the operator
-      # ReserveFits. Preemption does not extend Controllers, so it has none
-      # of the other findings.
+      # ReserveFits, and P1. Preemption does not extend Controllers, so it
+      # has none of the other findings. P1 is a preemption loop: it breaks
+      # only PreemptionsStop, and only with Fair Sharing and the strategy
+      # LessThanInitialShare.
       if (FILENAME ~ /MCPreemption/) {
         if (ov["ReserveFits"] != "ReserveFitsWithTargets") f = f " S1"
+        if (c["FairSharing"] == "TRUE" && ov["FsStrategies"] != "StrategiesFinal" && stop) f = f " P1"
         print f
         exit
       }

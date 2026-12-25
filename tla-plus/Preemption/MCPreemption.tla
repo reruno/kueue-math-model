@@ -42,6 +42,24 @@ NominalOne(c) == 1
 NominalThree(c) == IF c = "a" THEN 2 ELSE 1
 NominalThreeAll(c) == 3
 
+\* A lender: "c" has a nominal quota of 4 and no Workloads; "a" and "b"
+\* have no nominal quota, so each Workload of "a" or "b" borrows.
+NominalLender(c) == IF c = "c" THEN 4 ELSE 0
+
+\* Two ClusterQueues "a" and "b" that borrow, and the lender "c": "w1"
+\* and "w2" are in "a", "w3" is in "b".
+CQOfLender(w) == IF w = "w3" THEN "b" ELSE "a"
+
+\* The fair-sharing weights of the ClusterQueues.
+WeightOne(c) == 1
+WeightTwoA(c) == IF c = "a" THEN 2 ELSE 1
+WeightZeroB(c) == IF c = "b" THEN 0 ELSE 1
+
+\* The fair-sharing strategies: the default (both, in this order), or
+\* LessThanOrEqualToFinalShare only.
+StrategiesDefault == <<"LessThanOrEqualToFinalShare", "LessThanInitialShare">>
+StrategiesFinal   == <<"LessThanOrEqualToFinalShare">>
+
 -----------------------------------------------------------------------------
 (* Contract overrides: each one turns an open finding off *)
 
@@ -80,6 +98,16 @@ ReleasedToTarget(w) == retained[w]
 \* must fail: the Job controller creates the evicted Pods again, and they
 \* run.
 UngateAny(w) == TRUE
+
+\* The final check of the fair-sharing targets is off (gate
+\* FairSharingVerifyFinalTargets off).
+\* MCPreemption.broken-fair-verify.cfg: FairTargetsJustified must fail.
+FsVerifyNone(p, S0, F, rs) == TRUE
+
+\* Each fair-sharing strategy passes, whatever the shares.
+\* MCPreemption.broken-fair-strategy.cfg: PreemptionsStop must fail (two
+\* ClusterQueues that borrow preempt each other).
+StrategyAny(st, pNew, tOld, tNew) == TRUE
 
 -----------------------------------------------------------------------------
 (* Witnesses: each property is FALSE in a scenario that must be reachable *)
@@ -120,7 +148,31 @@ NoReclaimWhileBorrowing ==
 \* The targets of the next entry overlap, and the entry fits after the
 \* preemptions of an earlier entry of the cycle
 \* (deferUntilPreemptionsComplete).
-NoDeferredEntry == ~(EntryReady /\ Overlaps(Head(cycle)) /\ RecomputeFits(Head(cycle)))
+NoDeferredEntry ==
+    ~\E i \in NextIdx : EntryReady /\ Overlaps(cycle[i]) /\ RecomputeFits(cycle[i])
+
+\* With Fair Sharing, a nomination selects a target of another
+\* ClusterQueue, and the preemptor still borrows after the preemption:
+\* only the share comparison allows the target.
+NoFairCrossTarget ==
+    ~\E i \in DOMAIN cycle :
+        \E t \in DOMAIN cycle[i].targets :
+            /\ CQOf(t) # CQOf(cycle[i].w)
+            /\ PBorrowing(cycle[i].w, Without(ChargeFn, DOMAIN cycle[i].targets))
+
+\* With Fair Sharing, the scheduler processes an entry before an entry of
+\* a higher priority in another ClusterQueue (the tournament order).
+NoFairReorder ==
+    ~\E i \in NextIdx, k \in DOMAIN cycle :
+        EntryReady /\ k # i /\ Prio(cycle[k].w) > Prio(cycle[i].w)
+
+\* With Fair Sharing, the final check rejects the targets of a search, and
+\* the nomination has no targets.
+NoRejectedTargets ==
+    ~\E i \in DOMAIN cycle :
+        /\ ~cycle[i].fit /\ cycle[i].targets = NoTargets
+        /\ \E s \in FsOrders(cycle[i].w, ChargeFn) :
+               FsSearch(cycle[i].w, s, ChargeFn, Candidates(cycle[i].w, ChargeFn)).rejected
 
 \* The scheduler skips the eviction write of a target that finished.
 NoSkippedEviction == ~\E t \in DOMAIN issuing : issuing[t] = 0 /\ finished[t]

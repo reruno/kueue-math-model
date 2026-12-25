@@ -22,6 +22,10 @@ questions:
    stay charged until the Pods above the retained count stop (the
    contract invariants), and does a shrink complete
    (`PartialPreemptionCompletesIfFair`)?
+5. With Fair Sharing (`fairSharing` in the Kueue configuration): does
+   each preemption in another ClusterQueue follow a configured strategy
+   or the rule of the nominal quota (`FairTargetsJustified`), and do the
+   Fair Sharing preemptions stop (`PreemptionsStop`)?
 
 ## The level of detail
 
@@ -59,6 +63,9 @@ The constants give the bounds: the Workloads, the ClusterQueues
 (`Rank`), the largest count, and the three preemption policies of the
 ClusterQueues (`WithinCQPolicy`, `ReclaimPolicy`, `BorrowPolicy` and
 `BorrowMaxPriority`). All ClusterQueues have the same policies. Three
+constants are for Fair Sharing: `FairSharing` (on or off), the weight of
+each ClusterQueue (`Weight`, `fairSharing.weight`), and the strategies
+(`FsStrategies`, `fairSharing.preemptionStrategies`). Three
 constants are for partial preemption: the gate (`PartialPreemption`), the
 elastic Workload that opts in (`Elastic`, or `"none"`), and its floor
 (`MinRetained`, `minRetainedCount`).
@@ -71,7 +78,7 @@ facts `count` and `parallelism` stay equal, as for the other Jobs.
 
 | Step | Kueue event | Code |
 |---|---|---|
-| `StartCycle` | The scheduler takes at most one head of each ClusterQueue (always the pending preemptor of a ClusterQueue), nominates each head (the flavor assigner, then the target search for a head that does not fit), and orders the entries. | `Scheduler.schedule`, `Scheduler.nominate`, `compareEntries` |
+| `StartCycle` | The scheduler takes at most one head of each ClusterQueue (always the pending preemptor of a ClusterQueue), nominates each head (the flavor assigner, then the target search for a head that does not fit), and orders the entries. With Fair Sharing, the entries keep the queue order, and each step below takes the winner of the tournament (`NextIdx`). | `Scheduler.schedule`, `Scheduler.nominate`, `compareEntries`, `fairSharingIterator.pop` |
 | `ReserveEntry` | An entry that fits gets its quota reservation. | `Scheduler.admit` |
 | `PreemptEntry` | An entry with targets books its usage, and the queue keeps it as the preemptor. If its targets overlap the targets of an earlier entry, the scheduler searches again without those targets. | `processEntry`, `updateAssignmentIfNeeded`, `issuePreemptions` |
 | `DeferEntry` | The targets overlap, and the entry fits after the earlier preemptions. It books its usage and waits. | `deferUntilPreemptionsComplete` |
@@ -126,6 +133,45 @@ the cache iterator (`ClassicalPreemptionCandidateOrderCache`, Beta, on).
      `Reduced` copy). The fit check of the entry (`checkFits`) uses the
      `Reduced` copy.
 
+## The target search with Fair Sharing
+
+With `FairSharing`, the search follows `fairPreemptionStrategy`
+(`FsTargets`). All Fair Sharing gates of Beta are on.
+
+1. The candidates are the same as in the classical search (`Variant`),
+   with borrowing allowed. `FsOrders` gives every order of
+   `CandidatesOrdering`: the evicted Workloads first, then the other
+   ClusterQueues, then the lower priority. TLC checks every order of the
+   candidates with the same key.
+2. The DRS of a ClusterQueue (`Share`, `CompareDRS`) is its borrowed
+   quota divided by its weight. A weight of 0 with borrowed quota is
+   larger than all other shares. A ClusterQueue that does not borrow has
+   the share 0. The model compares the shares exactly: one resource, and
+   the same lendable quota for all ClusterQueues.
+3. The first pass (`FsFirst`) takes the ClusterQueue with the highest
+   share (`FsNextCQ`) and its first candidate. A candidate of the
+   ClusterQueue of the preemptor is always a target. If the preemptor
+   fits in its nominal quota, the target is allowed too
+   (`FairSharingPreemptWithinNominal`). Else the first strategy must
+   pass with the share of the target ClusterQueue after the removal
+   (`StrategyPasses`). A candidate that fails waits for the second pass.
+4. If the first pass yielded a target of the ClusterQueue of the
+   preemptor, the first pass runs again
+   (`FairSharingReevaluatePreemptionCandidates`). The second pass
+   (`FsSecond`) tries `LessThanInitialShare` with one candidate for each
+   ClusterQueue.
+5. The search takes the targets in this order until the preemptor fits
+   (`FirstFit`), then does the fill-back (`FillBackFrom`).
+6. The final check (`FsVerify`, `FairSharingVerifyFinalTargets`) checks
+   each target of another ClusterQueue again, with all targets removed.
+   If a target fails, the search has no targets. Then the search tries
+   only the candidates of the ClusterQueue of the preemptor
+   (`FairSharingPreemptWithinClusterQueueFallback`).
+7. The entry order of the cycle (`NextIdx`, `EntryLess`): an entry whose
+   ClusterQueue does not borrow first, then the lower share with the
+   usage that the earlier entries booked, then the higher priority, then
+   the earlier creation.
+
 ## The properties
 
 | Property | Kind | Rule | Origin |
@@ -136,6 +182,7 @@ the cache iterator (`ClassicalPreemptionCandidateOrderCache`, Beta, on).
 | `ContractSpec` and the contract invariants | refinement | Every step is a step of `Lifecycle`. | the three-level plan |
 | `RetainedWithinFloor` | invariant | A retained count is never below `minRetainedCount`. | upstream intent (the Workload webhook, KEP-975) |
 | `PartialPreemptionCompletesIfFair` | liveness | Under the fairness of `ReclaimPod`, `ReleaseReclaimedQuota` and the cleanup steps, a pending shrink frees the quota above the retained count, or the Workload is evicted or finishes. | upstream intent (`partiallyPreempt`, the integration test of PR #14590) |
+| `FairTargetsJustified` | step property | With Fair Sharing, each target of another ClusterQueue of a new cycle has a reason: the preemptor stays in its nominal quota, or a configured strategy passes with all targets removed. The property restates KEP-1714 and does not use `FsTargets`. | upstream intent (KEP-1714 rules S2-a and S2-b, PR #16343) |
 | `IndInv` | inductive invariant | `TypeOK`, the lemmas of the contract, the lemmas of the scheduler (`BookedLemma`, `CycleLemma`, `IssuingLemma`, `StickyLemma`), `ElasticLemma` (the Job of a pending elastic Workload is not done), and `RetainedWithinFloor`. | model |
 
 ## The configurations
@@ -184,13 +231,38 @@ the same finding (S1), with a Go unit test that fails at the pinned ref.
 "w2" (count 3) from "a", needs 2, and "w1" in "a" takes the last unit
 before "w2" stops.
 
+## The open finding P1
+
+With Fair Sharing and the default strategies
+(`LessThanOrEqualToFinalShare`, then `LessThanInitialShare`), the
+preemptions can go on without an end. TLC found the loop in the setup of
+`MCPreemption.fair-lender.cfg`: "c" lends 4, "w1" (count 2, priority 1)
+and "w2" (count 3, priority 2) are in "a", and "w3" (count 3, priority 3)
+is in "b".
+
+1. "w1" preempts "w3" by `LessThanInitialShare`: "a" with "w1" has the
+   DRS 500, and "b" has 750.
+2. "w2" preempts "w1" in "a" by priority. Kueue does not compare shares
+   for this preemption.
+3. "w2" and "w3" both fit in the next cycle. Both ClusterQueues have the
+   DRS 0, so "w3" goes first by priority and gets the quota.
+4. Step 1 repeats.
+
+This is the open upstream issue #21486 (setup 2, one Cohort). The
+correct configurations with the default strategies do not check
+`PreemptionsStop`. `MCPreemption.fair-lender-final.cfg` checks it with
+`LessThanOrEqualToFinalShare` only, the workaround of the issue.
+`MCPreemption.finding-fair-share-loop.cfg` keeps the default strategies
+and must fail. The draft report is
+`findings/2026-12-25-preemption-fair-share-loop.md`.
+
 ## Model limits
 
 Each limit removes behaviors, so TLC can miss an issue. Limits 3 and 6
 also add behaviors: a release can count earlier than in Kueue.
 
 1. One Cohort with one level, no borrowing limit, no lending limit, no
-   Fair Sharing, no Admission Fair Sharing, no configurable preemption
+   Admission Fair Sharing, no configurable preemption
    (`ConfigurablePreemptions`, Alpha, off), no TAS, no
    `PrioritizePreemptorWorkloads` (Alpha, off).
 2. The evictions come only from preemption. No deactivation, no deletion,
@@ -210,6 +282,37 @@ also add behaviors: a release can count earlier than in Kueue.
 6. A Pod that Kueue evicts leaves `running` at once, as in the contract.
    The ungater counts a terminating Pod until it is terminated, so the
    model can release the quota of a partial target earlier than Kueue.
+7. Fair Sharing: one resource and one Cohort level, so the DRS is the
+   borrowed quota divided by the weight. The weights are 0, 1, 2 or 4,
+   so the exact comparison of the model gives the float64 order of
+   Kueue. The `FairSharing*` gates of Beta are on only. No
+   `FairSharingRefill` (Alpha, off) and no Fair Sharing together with
+   partial preemption (the plan of PR #18851 is not merged).
+
+## Admission Fair Sharing: design note
+
+Admission Fair Sharing (`AdmissionFairSharing`, Beta, on;
+`admissionFairSharing` in the Kueue configuration) is not in the model.
+It changes two orders:
+
+1. The order of the queue of a ClusterQueue: the LocalQueue with the
+   lower past usage first (`pkg/cache/queue/afs`). The model already
+   takes any pending Workload as the head of a ClusterQueue
+   (`HeadSets`), so it already covers this order.
+2. The candidate order of the preemption in the ClusterQueue of the
+   preemptor (`CandidatesOrdering`, step 2): the Workload of the
+   LocalQueue with the higher usage first, before the priority. The
+   candidates of each ClusterQueue are sorted, then merged
+   (`sortPerClusterQueue`).
+
+The past usage decays with time, so the model cannot track it. A sound
+abstraction for item 2: a constant `LocalQueueOf(w)`, and in each search,
+any order of the LocalQueues (`\E u \in [LocalQueues -> 1..N]`). Then
+`Orders` and `FsOrders` compare the priority only for two Workloads of
+the same LocalQueue. This adds behaviors and keeps the state space small.
+The open question is whether the merge of `sortPerClusterQueue` (a
+comparator that is not transitive across ClusterQueues) gives orders
+that this abstraction does not cover.
 
 ## Partial preemption
 
