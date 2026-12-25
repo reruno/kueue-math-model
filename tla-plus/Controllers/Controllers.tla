@@ -2663,11 +2663,15 @@ RestartQueueEntry(w, c) ==
 \* @code: pkg/cache/scheduler.Cache.WaitForInitialSync
 TakeoverLags == TRUE
 
-\* The admission patches that the manager sent before the restart stay in
-\* flight at the API server (orphan): the HTTP request does not end with
-\* the process or with the lease. The goroutine of the patch
-\* (admissionRoutineWrapper.Run) uses the context of the scheduling cycle,
-\* and the manager does not wait for it before it releases the lease.
+\* The admission patches that the manager sent before the restart can stay
+\* pending (orphan) only after an environment fault. A normal stop cancels
+\* the context of the scheduling cycle, and the API server aborts the
+\* request before the lease moves. A kill closes the connection. The patch
+\* commits after the restart if the old leader paused after Assume and
+\* sends the patch when it continues (client-go leader election does not
+\* fence writes), or if the API server holds the request (a slow webhook,
+\* a priority-and-fairness queue) during a network partition that is
+\* longer than the lease duration.
 \* Open finding 21: after the restart, the new scheduler admits another
 \* Workload into the free quota, and then a patch of the old manager
 \* commits a reservation without a quota check. It breaks QuotaSafety.
