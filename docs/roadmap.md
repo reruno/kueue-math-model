@@ -527,7 +527,9 @@ Not done yet:
 - More than one resource and more than one PodSet (model limit 1).
 - The real candidate rules of the preemption (from the Preemption spec)
   in place of the superset of `Candidate` (model limit 2).
-- Fair sharing, the refill pass and the preemption limits.
+- The fair sharing order of the entries (the hierarchical tournament;
+  `Preemption` has it for one Cohort level), the refill pass and the
+  preemption limits.
 - A configuration that combines `Scheduler` with `Controllers` (the
   informer lag and the patch errors).
 
@@ -590,8 +592,14 @@ Not done yet:
 - Partial preemption with more than one opted-in Workload, the re-growth
   through a scale-up slice, a floor of 0 (a second PodSet), and the Fair
   Sharing plan (PR #18851). The model limits are in `docs/preemption.md`.
-- Fair Sharing preemption, the preemption limits, and a hierarchical
-  Cohort.
+- Fair Sharing: done for one Cohort level and one resource (the target
+  search of `fairPreemptionStrategy`, the final check, the fallback, and
+  the entry order of the fair sharing iterator). TLC found the open
+  finding P1 (upstream issue #21486). Not done: a hierarchical Cohort,
+  more than one resource, `FairSharingRefill`, Fair Sharing together
+  with partial preemption, and Admission Fair Sharing (the design note
+  is in `docs/preemption.md`).
+- The preemption limits and a hierarchical Cohort.
 - The real target rules in `Scheduler` (model limit 2 of `Scheduler`):
   move the operators of the target search to a shared module when
   `Scheduler` uses them (rule 4).

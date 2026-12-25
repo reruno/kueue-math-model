@@ -21,6 +21,14 @@
 (*     of the search (partialPlan) shrinks an opted-in elastic Workload to *)
 (*     its floor before it evicts a Workload. The shrink pass, the         *)
 (*     eviction pass and the fill-back of the plan (PlanTargets).          *)
+(*   - Fair Sharing (constant FairSharing): the target search of           *)
+(*     fairPreemptionStrategy. It walks the ClusterQueues by the highest   *)
+(*     Dominant Resource Share (DRS) with weights, takes the candidates    *)
+(*     that the strategies LessThanOrEqualToFinalShare and                 *)
+(*     LessThanInitialShare allow, does the fill-back, and verifies the    *)
+(*     final targets (FsTargets). The entries of the cycle come in the     *)
+(*     order of the fair sharing iterator: lowest DRS first, computed      *)
+(*     again after each entry (NextIdx).                                   *)
 (*   - The eviction write of each target (IssueEviction), the write of the *)
 (*     retained count of a partial target (IssuePartial), and the          *)
 (*     preemptor that stays at the head of its ClusterQueue (sticky).      *)
@@ -84,11 +92,21 @@
 (*       finding-fit-uses-preempted-quota. It is the same code behavior    *)
 (*       as finding S1 of Scheduler, so it has the same name; here the     *)
 (*       preemptor reclaims quota in the Cohort.                           *)
+(*   P1. FsStrategies: with Fair Sharing and the default strategies      *)
+(*       (LessThanOrEqualToFinalShare, then LessThanInitialShare), the     *)
+(*       preemptions can go on without an end. A Workload of a low         *)
+(*       priority preempts a Workload of another ClusterQueue by           *)
+(*       LessThanInitialShare, a Workload of a higher priority in its own  *)
+(*       ClusterQueue preempts it, and the first target gets the free      *)
+(*       quota again. It breaks PreemptionsStop. It is the open upstream   *)
+(*       issue #21486 (setup 2). Override: FsStrategies <- StrategiesFinal *)
+(*       (the workaround of the issue), or no PreemptionsStop.             *)
+(*       Configuration: finding-fair-share-loop.                           *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors; 3 and 6 also add some):       *)
 (*   1. One Cohort with one level, no borrowing limit, no lending limit,   *)
-(*      no Fair Sharing, no Admission Fair Sharing, no configurable        *)
-(*      preemption (ConfigurablePreemptions, Alpha, off), no TAS, no       *)
+(*      no Admission Fair Sharing, no configurable preemption              *)
+(*      (ConfigurablePreemptions, Alpha, off), no TAS, no                  *)
 (*      PrioritizePreemptorWorkloads (Alpha, off).                         *)
 (*   2. The evictions come only from preemption. No deactivation, no       *)
 (*      deletion, no stop of a queue, no failed start of a Job.            *)
@@ -109,6 +127,18 @@
 (*      contract (terminating Pods are out of its scope). The ungater      *)
 (*      counts a terminating Pod until it is terminated, so the model can  *)
 (*      release the quota of a partial target earlier than Kueue.         *)
+(*   7. Fair Sharing: one resource, so the DRS is the borrowed quota       *)
+(*      divided by the weight (the lendable quota of the Cohort is the     *)
+(*      same for all ClusterQueues). The weights are 0, 1, 2 or 4, so the  *)
+(*      exact comparison of the model gives the float64 order of Kueue.    *)
+(*      The gates FairSharingPreemptWithinNominal,                         *)
+(*      FairSharingPrioritizeNonBorrowing,                                 *)
+(*      FairSharingReevaluatePreemptionCandidates,                         *)
+(*      FairSharingVerifyFinalTargets and                                  *)
+(*      FairSharingPreemptWithinClusterQueueFallback are on only (Beta,    *)
+(*      on). No FairSharingRefill (Alpha, off), no Fair Sharing together   *)
+(*      with partial preemption. The candidates have no reservation time   *)
+(*      and no UID: TLC checks every order with the same key (FsOrders).   *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
@@ -120,6 +150,9 @@
 (* ElasticJobsViaWorkloadSlices (Beta, on): the elastic Workload.          *)
 (* PartialPreemption (Alpha, off): the constant PartialPreemption; the     *)
 (* configurations check both values.                                       *)
+(* Fair Sharing (fairSharing in the Kueue configuration): the constant     *)
+(* FairSharing; the configurations check both values. The FairSharing*     *)
+(* gates of model limit 7 (Beta, on) are on.                               *)
 (* Wiki (background; the code is the truth):                               *)
 (*   https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/preemption.md *)
 (*                                                                         *)
@@ -138,13 +171,11 @@
 \*       Admission.
 \* @not-modeled: pkg/scheduler/preemption/config: no configurable
 \*       preemption (model limit 1).
-\* @not-modeled: pkg/scheduler/preemption/fairsharing: no Fair Sharing
-\*       (model limit 1).
 \* @not-modeled: pkg/controller/core.WorkloadReconciler.reconcileScaleDown:
 \*       it writes only the condition PartiallyPreempted, which the model
 \*       derives (see the abstraction in the header).
 
-EXTENDS Naturals, FiniteSets, Sequences, KueueUtils
+EXTENDS Integers, FiniteSets, Sequences, KueueUtils
 
 CONSTANTS
     Workloads,        \* The Workloads. Each one belongs to its own Job.
@@ -176,8 +207,17 @@ CONSTANTS
                       \* It opts in to partial preemption (the annotation
                       \* kueue.x-k8s.io/partial-preemption, copied to the
                       \* Workload). Its Job has one WorkloadSlice.
-    MinRetained       \* spec.podSets[0].partialPreemption.minRetainedCount
+    MinRetained,      \* spec.podSets[0].partialPreemption.minRetainedCount
                       \* of Elastic: the floor of a partial preemption.
+    FairSharing,      \* The Kueue Configuration has a fairSharing section
+                      \* (fairsharing.Enabled): Fair Sharing preemption and
+                      \* the fair-sharing entry order.
+    Weight(_),        \* Weight(c): spec.fairSharing.weight of the
+                      \* ClusterQueue c (default 1).
+    FsStrategies      \* fairSharing.preemptionStrategies of the
+                      \* Configuration, as a sequence of
+                      \* "LessThanOrEqualToFinalShare" and
+                      \* "LessThanInitialShare" (parseStrategies).
 
 ASSUME
     /\ Workloads # {} /\ CQs # {}
@@ -192,6 +232,11 @@ ASSUME
     /\ BorrowMaxPriority \in Nat
     /\ PartialPreemption \in BOOLEAN
     /\ MinRetained \in 1..MaxCount
+    /\ FairSharing \in BOOLEAN
+    /\ \A c \in CQs : Weight(c) \in {0, 1, 2, 4}
+    /\ FsStrategies \in {<<"LessThanOrEqualToFinalShare", "LessThanInitialShare">>,
+                         <<"LessThanOrEqualToFinalShare">>, <<"LessThanInitialShare">>}
+    /\ ~(FairSharing /\ PartialPreemption)
 
 \* The value of issuer, of sticky[c] and of Elastic when they name no
 \* Workload.
@@ -683,9 +728,274 @@ SearchFrom(p, s, S0, bs, i) ==
     ELSE LET T == AttemptTargets(p, s, bs[i], S0)
          IN  IF T # NoTargets THEN T ELSE SearchFrom(p, s, S0, bs, i + 1)
 
+-----------------------------------------------------------------------------
+(* Fair Sharing (the Configuration has a fairSharing section). The target  *)
+(* search of fairPreemptionStrategy, and the share of a ClusterQueue.      *)
+(* One resource and one Cohort level: all ClusterQueues have the same      *)
+(* parent, so the lendable capacity of the parent is the same in each      *)
+(* share. A share is a record: b is what the ClusterQueue borrows (usage   *)
+(* above its nominal quota), and w is its weight. The model compares       *)
+(* b / w exactly. With the weights 0, 1, 2 and 4 (ASSUME), the float64     *)
+(* values of the code give the same order.                                 *)
+
+\* The share of the ClusterQueue c in the snapshot S, with add more usage
+\* (SimulateUsageAddition). A ClusterQueue without a Cohort has no share.
+\* @code: pkg/cache/scheduler.dominantResourceShare
+\* @code: pkg/cache/scheduler.ClusterQueueSnapshot.DominantResourceShare
+Share(c, S, add) ==
+    [b |-> IF HasParent THEN Max(0, SimCQUsage(c, S) + add - Nominal(c)) ELSE 0,
+     w |-> Weight(c)]
+
+\* The share is +Inf: the weight is 0, and the ClusterQueue borrows.
+\* @code: pkg/cache/scheduler.DRS.ZeroWeightBorrows
+ZeroWeightBorrows(d) == d.w = 0 /\ d.b > 0
+
+\* -1, 0 or 1, as cmp.Compare.
+Cmp(x, y) == IF x < y THEN -1 ELSE IF x > y THEN 1 ELSE 0
+
+\* The order of two shares. A share without borrowing is 0, whatever the
+\* weight. Two shares of +Inf compare by what they borrow.
+\* @code: pkg/cache/scheduler.CompareDRS
+CompareDRS(x, y) ==
+    CASE ZeroWeightBorrows(x) /\ ZeroWeightBorrows(y) -> Cmp(x.b, y.b)
+      [] ZeroWeightBorrows(x) -> 1
+      [] ZeroWeightBorrows(y) -> -1
+      [] x.b = 0 /\ y.b = 0   -> 0
+      [] x.b = 0              -> -1
+      [] y.b = 0              -> 1
+      [] OTHER                -> Cmp(x.b * y.w, y.b * x.w)
+
+\* The strategy st passes for the share of the preemptor with its
+\* Workload (pNew), the share of the target ClusterQueue with the target
+\* (tOld), and without the target (tNew).
+\* @code: pkg/scheduler/preemption/fairsharing.LessThanOrEqualToFinalShare
+\* @code: pkg/scheduler/preemption/fairsharing.LessThanInitialShare
+StrategyPasses(st, pNew, tOld, tNew) ==
+    IF st = "LessThanOrEqualToFinalShare" THEN CompareDRS(pNew, tNew) <= 0
+    ELSE CompareDRS(pNew, tOld) < 0
+
+\* No candidate of the target ClusterQueue can pass a strategy: the share
+\* of the preemptor is +Inf, and the share of the target is not.
+\* @code: pkg/scheduler/preemption.fsStrategyUnsatisfiable
+FsUnsatisfiable(pNew, tOld) == ZeroWeightBorrows(pNew) /\ ~ZeroWeightBorrows(tOld)
+
+\* The ClusterQueue of the preemptor p borrows in the snapshot S, with the
+\* usage of p (the search simulates it). This is also the nominal claim
+\* (FairSharingPreemptWithinNominal, Beta, on): with one Cohort level, the
+\* AlmostLCA of the preemptor is its ClusterQueue.
+\* @code: pkg/scheduler/preemption/fairsharing.PreemptorWithinNominal
+PBorrowing(p, S) == SimCQUsage(CQOf(p), S) + count[p] > Nominal(CQOf(p))
+
+\* The ClusterQueue c borrows in the snapshot of the search (the
+\* preemptor ClusterQueue with the usage of p).
+\* @code: pkg/cache/scheduler.ClusterQueueSnapshot.Borrowing
+FsBorrowing(p, c, S) ==
+    IF c = CQOf(p) THEN HasParent /\ PBorrowing(p, S) ELSE BorrowingCQ(c, S)
+
+\* The candidates in the set R of the ClusterQueue c.
+InCQ(R, c) == {t \in R : CQOf(t) = c}
+
+\* The first Workload of the order s in the set X (X is not empty).
+FirstIn(s, X) ==
+    s[CHOOSE i \in DOMAIN s : s[i] \in X /\ \A j \in 1..(i - 1) : s[j] \notin X]
+
+\* The sort key of a candidate in the fair-sharing search: the evicted
+\* Workloads first, then the Workloads of other ClusterQueues, then the
+\* lower priority. The model has no reservation time and no UID, so TLC
+\* checks every order of the candidates with the same key.
+\* @code: pkg/scheduler/preemption/policy.CandidatesOrdering
+FsKey(p, t) ==
+    <<IF evicted[t] THEN 0 ELSE 1, IF CQOf(t) = CQOf(p) THEN 1 ELSE 0, Prio(t)>>
+
+FsKeyLeq(a, b) ==
+    \/ a[1] < b[1]
+    \/ a[1] = b[1] /\ a[2] < b[2]
+    \/ a[1] = b[1] /\ a[2] = b[2] /\ a[3] <= b[3]
+
+\* The orders of the candidates of p. The lists of each ClusterQueue and
+\* the choice between the heads of ClusterQueues with the same share
+\* (bestTargetOf) both follow this one order.
+FsOrders(p, S0) ==
+    LET C == Candidates(p, S0) IN
+    {s \in Perms(C) : \A i \in 1..(Len(s) - 1) : FsKeyLeq(FsKey(p, s[i]), FsKey(p, s[i + 1]))}
+
+\* The state of the walk over the candidates: R, the candidates still in
+\* the lists of the ordering; P, the pruned ClusterQueues; Y, the yielded
+\* targets with their reasons, in order; retry, the candidates for the
+\* next strategy; S, the snapshot without the yielded targets.
+
+\* The ClusterQueues that nextTarget prunes: a ClusterQueue that does not
+\* borrow (except the preemptor ClusterQueue), or that has no candidate
+\* left (hasWorkload drops the candidates of a ClusterQueue that does not
+\* borrow).
+\* @code: pkg/scheduler/preemption/fairsharing.TargetClusterQueueOrdering.nextTarget
+\* @code: pkg/scheduler/preemption/fairsharing.TargetClusterQueueOrdering.hasWorkload
+FsPrune(p, G) ==
+    G.P \cup {c \in CQs \ G.P :
+                 \/ c # CQOf(p) /\ ~FsBorrowing(p, c, G.S)
+                 \/ InCQ(G.R, c) = {}}
+
+\* The next target ClusterQueue among the ClusterQueues L that are not
+\* pruned: the highest share; for equal shares, the ClusterQueue whose
+\* next candidate comes first in the order s.
+\* @code: pkg/scheduler/preemption/fairsharing.TargetClusterQueueOrdering.bestTargetOf
+FsNextCQ(p, s, G, L) ==
+    LET sh(c) == Share(c, G.S, IF c = CQOf(p) THEN count[p] ELSE 0)
+        H     == {c \in L : \A d \in L : CompareDRS(sh(c), sh(d)) >= 0}
+        hd    == FirstIn(s, {t \in G.R : CQOf(t) \in H})
+    IN  CQOf(hd)
+
+\* The walk yields the target h with the reason r: the snapshot no longer
+\* has h (YieldFromSnapshot).
+\* @code: pkg/scheduler/preemption/policy.YieldFromSnapshot
+FsYield(G, P2, h, r) ==
+    [G EXCEPT !.P = P2, !.R = @ \ {h}, !.Y = Append(@, <<h, r>>), !.S = Without(@, {h})]
+
+RECURSIVE FsInner(_, _, _, _, _, _, _)
+\* The candidates of the target ClusterQueue c, in the order s: the first
+\* one that passes the strategy st is yielded, and the walk selects a
+\* ClusterQueue again. The others go to retry.
+FsInner(p, s, st, c, pNew, tOld, G) ==
+    IF InCQ(G.R, c) = {} THEN G
+    ELSE LET h    == FirstIn(s, InCQ(G.R, c))
+             tNew == Share(c, Without(G.S, {h}), 0)
+         IN  IF StrategyPasses(st, pNew, tOld, tNew)
+             THEN FsYield(G, G.P, h, "InCohortFairSharing")
+             ELSE FsInner(p, s, st, c, pNew, tOld,
+                          [G EXCEPT !.R = @ \ {h}, !.retry = @ \cup {h}])
+
+RECURSIVE FsFirst(_, _, _, _)
+\* The walk with the first strategy st. A candidate of the preemptor
+\* ClusterQueue is yielded at once. A candidate of another ClusterQueue
+\* is yielded at once if the preemptor does not borrow (the nominal
+\* claim), else if it passes st. The walk ends when all ClusterQueues are
+\* pruned (the root Cohort is pruned).
+\* @code: pkg/scheduler/preemption.iterateWithFirstFsStrategy
+\* @code: pkg/scheduler/preemption/fairsharing.TargetClusterQueueOrdering.Iter
+\* @code: pkg/scheduler/preemption/fairsharing.TargetClusterQueue.ComputeShares
+\* @code: pkg/scheduler/preemption/fairsharing.TargetClusterQueue.ComputeTargetShareAfterRemoval
+FsFirst(p, s, st, G) ==
+    LET P2 == FsPrune(p, G)
+        L  == CQs \ P2
+    IN  IF L = {} THEN [G EXCEPT !.P = P2]
+        ELSE LET c    == FsNextCQ(p, s, G, L)
+                 h    == FirstIn(s, InCQ(G.R, c))
+                 pNew == Share(CQOf(p), G.S, count[p])
+                 tOld == Share(c, G.S, 0)
+             IN  IF c = CQOf(p)
+                 THEN FsFirst(p, s, st, FsYield(G, P2, h, "InClusterQueue"))
+                 ELSE IF ~PBorrowing(p, G.S)
+                 THEN FsFirst(p, s, st, FsYield(G, P2, h, "InCohortReclamation"))
+                 ELSE IF FsUnsatisfiable(pNew, tOld)
+                 THEN FsFirst(p, s, st, [G EXCEPT !.P = P2, !.R = @ \ InCQ(@, c),
+                                                  !.retry = @ \cup InCQ(G.R, c)])
+                 ELSE FsFirst(p, s, st, FsInner(p, s, st, c, pNew, tOld, [G EXCEPT !.P = P2]))
+
+RECURSIVE FsSecond(_, _, _)
+\* The walk with LessThanInitialShare over the retry candidates: it
+\* offers at most one candidate of each ClusterQueue (DropQueue).
+\* @code: pkg/scheduler/preemption.iterateWithSecondFsStrategy
+\* @code: pkg/scheduler/preemption/fairsharing.TargetClusterQueueOrdering.DropQueue
+FsSecond(p, s, G) ==
+    LET P2 == FsPrune(p, G)
+        L  == CQs \ P2
+    IN  IF L = {} THEN [G EXCEPT !.P = P2]
+        ELSE LET c    == FsNextCQ(p, s, G, L)
+                 h    == FirstIn(s, InCQ(G.R, c))
+                 pNew == Share(CQOf(p), G.S, count[p])
+                 tOld == Share(c, G.S, 0)
+                 G2   == IF CompareDRS(pNew, tOld) < 0
+                         THEN FsYield(G, P2, h, "InCohortFairSharing")
+                         ELSE [G EXCEPT !.P = P2, !.R = @ \ {h}]
+             IN  FsSecond(p, s, [G2 EXCEPT !.P = @ \cup {c}])
+
+\* The targets that the walks yield for the candidates C, in order, with
+\* their reasons: the first strategy; again over the retry candidates if
+\* it yielded a candidate of the preemptor ClusterQueue
+\* (FairSharingReevaluatePreemptionCandidates, Beta, on); then the second
+\* strategy over the retry candidates. The search stops at the first
+\* target after which p fits, so the yields after it do not matter.
+\* @code: pkg/scheduler/preemption.fairPreemptionStrategy
+FsYields(p, s, S0, C) ==
+    LET st1 == FsStrategies[1]
+        G0  == [R |-> C, P |-> {}, Y |-> <<>>, retry |-> {}, S |-> S0]
+        G1  == FsFirst(p, s, st1, G0)
+        own == \E i \in DOMAIN G1.Y : CQOf(G1.Y[i][1]) = CQOf(p)
+        G2  == IF own THEN FsFirst(p, s, st1, [G1 EXCEPT !.R = G1.retry, !.P = {}, !.retry = {}])
+               ELSE G1
+        G3  == IF Len(FsStrategies) > 1
+               THEN FsSecond(p, s, [G2 EXCEPT !.R = G2.retry, !.P = {}, !.retry = {}])
+               ELSE G2
+    IN  G3.Y
+
+RECURSIVE FirstFit(_, _, _, _)
+\* The smallest k such that p fits without the first k targets of Y; 0
+\* if p never fits.
+\* @code: pkg/scheduler/preemption.PreemptionStrategy.searchTargets
+FirstFit(p, S0, Y, k) ==
+    IF k > Len(Y) THEN 0
+    ELSE IF QuotaFits(p, Without(S0, {Y[i][1] : i \in 1..k}), TRUE) THEN k
+    ELSE FirstFit(p, S0, Y, k + 1)
+
+\* The final check of one target t with the reason r, in the snapshot S
+\* with all targets removed and the usage of p added: a target of the
+\* preemptor ClusterQueue passes; a reclaim passes if p does not borrow;
+\* else one strategy must pass.
+\* @code: pkg/scheduler/preemption.verifyFairSharingTarget
+FsVerifyTarget(p, S0, S, t, r) ==
+    \/ r = "InClusterQueue"
+    \/ r = "InCohortReclamation" /\ ~PBorrowing(p, S)
+    \/ LET pNew == Share(CQOf(p), S, count[p])
+           tNew == Share(CQOf(t), S, 0)
+           tOld == Share(CQOf(t), S, S0[t])
+       IN  \E i \in DOMAIN FsStrategies : StrategyPasses(FsStrategies[i], pNew, tOld, tNew)
+
+\* The final check of the targets F (FairSharingVerifyFinalTargets, Beta,
+\* on). rs gives the reason of each target. The correct configurations
+\* keep it; MCPreemption.broken-fair-verify.cfg turns it off.
+\* @code: pkg/scheduler/preemption.verifyFairSharingTargets
+\* @code: pkg/scheduler/preemption.PreemptionStrategy.accepts
+FsVerify(p, S0, F, rs) ==
+    \A t \in F : FsVerifyTarget(p, S0, Without(S0, F), t, rs[t])
+
+\* One fair-sharing search over the candidates C: the walks, the first
+\* fit, the fill-back, and the final check. The result: ok and the
+\* targets T, or rejected (the final check failed), or neither (p never
+\* fits).
+FsSearch(p, s, S0, C) ==
+    LET Y == FsYields(p, s, S0, C)
+        k == FirstFit(p, S0, Y, 1)
+    IN  IF k = 0 THEN [ok |-> FALSE, rejected |-> FALSE, T |-> {}]
+        ELSE LET tg == [i \in 1..k |-> Y[i][1]]
+                 F  == FillBackFrom(p, TRUE, S0, tg, k - 1, Range(tg))
+                 rs == [t \in F |-> Y[CHOOSE i \in 1..k : Y[i][1] = t][2]]
+             IN  IF FsVerify(p, S0, F, rs) THEN [ok |-> TRUE, rejected |-> FALSE, T |-> F]
+                 ELSE [ok |-> FALSE, rejected |-> TRUE, T |-> {}]
+
+\* The target map of the fair-sharing search: one attempt that allows
+\* borrowing. If the final check rejects its targets, the same search runs
+\* over the candidates of the preemptor ClusterQueue only, if the eviction
+\* of all of them makes p fit
+\* (FairSharingPreemptWithinClusterQueueFallback, Beta, on).
+\* @code: pkg/scheduler/preemption.Preemptor.findCandidates
+FsTargets(p, s, S0) ==
+    LET C   == Candidates(p, S0)
+        r1  == FsSearch(p, s, S0, C)
+        own == InCQ(C, CQOf(p))
+        r2  == FsSearch(p, s, S0, own)
+    IN  IF r1.ok THEN Evictions(r1.T)
+        ELSE IF r1.rejected /\ own # {} /\ QuotaFits(p, Without(S0, own), TRUE) /\ r2.ok
+        THEN Evictions(r2.T)
+        ELSE NoTargets
+
+\* The candidate orders of the search.
+CandOrders(p, S0) == IF FairSharing THEN FsOrders(p, S0) ELSE Orders(p, S0)
+
 \* The target map of p for the candidate order s; NoTargets if there are
 \* none.
-Targets(p, s, S0) == SearchFrom(p, s, S0, Attempts(p, S0), 1)
+Targets(p, s, S0) ==
+    IF FairSharing THEN FsTargets(p, s, S0)
+    ELSE SearchFrom(p, s, S0, Attempts(p, S0), 1)
 
 -----------------------------------------------------------------------------
 (* The scheduling cycle                                                    *)
@@ -728,7 +1038,7 @@ Nominations(p) ==
     IF QuotaFits(p, ChargeFn, TRUE)
     THEN {[w |-> p, fit |-> TRUE, targets |-> NoTargets]}
     ELSE {[w |-> p, fit |-> FALSE, targets |-> T] :
-              T \in {Targets(p, s, ChargeFn) : s \in Orders(p, ChargeFn)}}
+              T \in {Targets(p, s, ChargeFn) : s \in CandOrders(p, ChargeFn)}}
 
 \* The entry key "borrows" of the entry e (compareEntries, step 2): w does
 \* not fit in the nominal quota of its ClusterQueue after the targets of
@@ -750,12 +1060,50 @@ EntryLeq(a, b, bk) ==
     \/ bk[a] = bk[b] /\ Prio(a.w) > Prio(b.w)
     \/ bk[a] = bk[b] /\ Prio(a.w) = Prio(b.w) /\ Rank(a.w) <= Rank(b.w)
 
-\* The orders of the set E of entries of one cycle.
+\* The orders of the set E of entries of one cycle. With Fair Sharing,
+\* the order of the cycle does not matter: the scheduler selects the next
+\* entry when it pops it (NextIdx). The cycle then lists the entries by
+\* their rank, so that each set of entries gives one state.
 EntryOrders(E) ==
-    {s \in Perms(E) :
-        \E bk \in [E -> BOOLEAN] :
-            /\ \A e \in E : bk[e] \in BorrowKeys(e)
-            /\ \A i \in 1..(Len(s) - 1) : EntryLeq(s[i], s[i + 1], bk)}
+    IF FairSharing
+    THEN {s \in Perms(E) : \A i \in 1..(Len(s) - 1) : Rank(s[i].w) < Rank(s[i + 1].w)}
+    ELSE {s \in Perms(E) :
+              \E bk \in [E -> BOOLEAN] :
+                  /\ \A e \in E : bk[e] \in BorrowKeys(e)
+                  /\ \A i \in 1..(Len(s) - 1) : EntryLeq(s[i], s[i + 1], bk)}
+
+\* The share of the ClusterQueue of the entry e after the admission of e,
+\* in the snapshot with the usage that the earlier entries booked.
+\* @code: pkg/scheduler.entryComparer.computeDRS
+EntryShare(e) == Share(CQOf(e.w), ChargeFn, count[e.w])
+
+\* The entry a wins over the entry b in the tournament of the Cohort: the
+\* entry whose ClusterQueue does not borrow after its admission first
+\* (FairSharingPrioritizeNonBorrowing, Beta, on), then the lower share,
+\* then the higher priority (PrioritySortingWithinCohort, Beta, on), then
+\* the older queue order timestamp. With one Cohort level, the tournament
+\* has one round.
+\* @code: pkg/scheduler.entryComparer.less
+\* @code: pkg/scheduler.runTournament
+EntryLess(a, b) ==
+    LET da == EntryShare(a)
+        db == EntryShare(b)
+    IN  \/ da.b = 0 /\ db.b > 0
+        \/ /\ (da.b = 0) = (db.b = 0)
+           /\ \/ CompareDRS(da, db) < 0
+              \/ CompareDRS(da, db) = 0 /\ Prio(a.w) > Prio(b.w)
+              \/ CompareDRS(da, db) = 0 /\ Prio(a.w) = Prio(b.w) /\ Rank(a.w) < Rank(b.w)
+
+\* The positions in the cycle of the entry that the scheduler processes
+\* next. Without Fair Sharing, the cycle is in the entry order, so it is
+\* the first one. With Fair Sharing, it is the winner of the tournament in
+\* the current state (fairSharingIterator.pop computes the shares again
+\* for each entry). The ranks differ, so there is one winner.
+\* @code: pkg/scheduler.fairSharingIterator.pop
+NextIdx ==
+    IF FairSharing
+    THEN {i \in DOMAIN cycle : \A k \in DOMAIN cycle : k # i => ~EntryLess(cycle[k], cycle[i])}
+    ELSE IF cycle = <<>> THEN {} ELSE {1}
 
 \* The sets of entries for the heads H: one nomination for each head.
 EntrySets(H) ==
@@ -774,12 +1122,16 @@ StartCycle ==
     /\ UNCHANGED <<wlVars, retained, jobVars, booked, cyclePreempted, issuing,
                    issuer, sticky>>
 
-\* The end of the entry: the next entry, and the bookkeeping of the cycle.
-\* B and P are the booked entries and the target map after this entry.
-AdvanceCycle(B, P) ==
-    /\ cycle' = Tail(cycle)
-    /\ booked' = IF Tail(cycle) = <<>> THEN {} ELSE B
-    /\ cyclePreempted' = IF Tail(cycle) = <<>> THEN NoTargets ELSE P
+\* The cycle without the entry at the position i.
+Rest(i) == SubSeq(cycle, 1, i - 1) \o SubSeq(cycle, i + 1, Len(cycle))
+
+\* The end of the entry at the position i: the next entry, and the
+\* bookkeeping of the cycle. B and P are the booked entries and the
+\* target map after this entry.
+AdvanceCycle(i, B, P) ==
+    /\ cycle' = Rest(i)
+    /\ booked' = IF Rest(i) = <<>> THEN {} ELSE B
+    /\ cyclePreempted' = IF Rest(i) = <<>> THEN NoTargets ELSE P
 
 \* The queue forgets p as the preemptor of its ClusterQueue.
 ClearSticky(p) ==
@@ -815,7 +1167,7 @@ RecomputeFits(e) == QuotaFits(e.w, RecomputeSnap, TRUE)
 
 \* The target maps of the recompute after an overlap: the search in the
 \* snapshot of the recompute.
-RecomputedTargets(p) == {Targets(p, s, RecomputeSnap) : s \in Orders(p, RecomputeSnap)}
+RecomputedTargets(p) == {Targets(p, s, RecomputeSnap) : s \in CandOrders(p, RecomputeSnap)}
 
 \* The check of the scheduler before it reserves quota for an entry in the
 \* mode Fit: the entry fits in the snapshot with the targets of the
@@ -841,12 +1193,12 @@ ReserveFits(e) == EntryFits(e, NoTargets)
 \* @code: pkg/scheduler.Scheduler.assumeWorkload
 \* @code: pkg/cache/queue.ClusterQueue.delete
 ReserveEntry ==
-    LET e == Head(cycle) IN
+    \E i \in NextIdx : LET e == cycle[i] IN
     /\ EntryReady
     /\ e.fit /\ ReserveFits(e)
     /\ Contract!SetReservation(e.w, count[e.w])
     /\ UNCHANGED <<count, finished, retained, jobVars>>
-    /\ AdvanceCycle(booked, cyclePreempted)
+    /\ AdvanceCycle(i, booked, cyclePreempted)
     /\ sticky' = ClearSticky(e.w)
     /\ UNCHANGED <<issuing, issuer>>
 
@@ -867,11 +1219,11 @@ NeedsWrite(t, k) ==
 \* @code: pkg/scheduler.Scheduler.issuePreemptions
 \* @code: pkg/scheduler.bookUsage
 \* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
-IssueTargets(p, T) ==
+IssueTargets(i, p, T) ==
     LET W == {t \in DOMAIN T : NeedsWrite(t, T[t])} IN
     /\ issuing' = [t \in W |-> T[t]]
     /\ issuer' = IF W = {} THEN None ELSE p
-    /\ AdvanceCycle(booked \cup {p}, Merge(cyclePreempted, T))
+    /\ AdvanceCycle(i, booked \cup {p}, Merge(cyclePreempted, T))
     /\ sticky' = [sticky EXCEPT ![CQOf(p)] = p]
     /\ UNCHANGED <<wlVars, retained, jobVars>>
 
@@ -880,14 +1232,14 @@ IssueTargets(p, T) ==
 \* snapshot of the recompute; the entry issues the new targets if it fits
 \* with them (skipOverlappingOrNoLongerFits).
 PreemptEntry ==
-    LET e == Head(cycle) IN
+    \E i \in NextIdx : LET e == cycle[i] IN
     /\ EntryReady
     /\ ~e.fit /\ e.targets # NoTargets
     /\ IF ~Overlaps(e)
-       THEN EntryFits(e, e.targets) /\ IssueTargets(e.w, e.targets)
+       THEN EntryFits(e, e.targets) /\ IssueTargets(i, e.w, e.targets)
        ELSE /\ ~RecomputeFits(e)
             /\ \E T \in RecomputedTargets(e.w) :
-                   T # NoTargets /\ EntryFits(e, T) /\ IssueTargets(e.w, T)
+                   T # NoTargets /\ EntryFits(e, T) /\ IssueTargets(i, e.w, T)
 
 \* The targets of the entry overlap, and the entry fits after the
 \* preemptions of the earlier entries (DeferredFit). It books its usage
@@ -896,10 +1248,10 @@ PreemptEntry ==
 \* @code: pkg/scheduler.deferUntilPreemptionsComplete
 \* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
 DeferEntry ==
-    LET e == Head(cycle) IN
+    \E i \in NextIdx : LET e == cycle[i] IN
     /\ EntryReady
     /\ Overlaps(e) /\ RecomputeFits(e)
-    /\ AdvanceCycle(booked \cup {e.w}, cyclePreempted)
+    /\ AdvanceCycle(i, booked \cup {e.w}, cyclePreempted)
     /\ sticky' = [sticky EXCEPT ![CQOf(e.w)] = e.w]
     /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer>>
 
@@ -914,14 +1266,14 @@ DeferEntry ==
 \* @code: pkg/scheduler.Scheduler.requeueAndUpdate
 \* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
 RequeueEntry ==
-    LET e == Head(cycle) IN
+    \E i \in NextIdx : LET e == cycle[i] IN
     /\ EntryReady
     /\ \/ e.fit /\ ~ReserveFits(e)
        \/ ~e.fit /\ e.targets = NoTargets
        \/ ~e.fit /\ e.targets # NoTargets /\ ~Overlaps(e) /\ ~EntryFits(e, e.targets)
        \/ /\ Overlaps(e) /\ ~RecomputeFits(e)
           /\ \E T \in RecomputedTargets(e.w) : T = NoTargets \/ ~EntryFits(e, T)
-    /\ AdvanceCycle(booked, cyclePreempted)
+    /\ AdvanceCycle(i, booked, cyclePreempted)
     /\ sticky' = ClearSticky(e.w)
     /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer>>
 
@@ -1164,6 +1516,39 @@ PreemptsPerPolicy ==
     [][\A t \in Workloads :
           (~evicted[t] /\ evicted'[t]) \/ NewShrink(t) =>
               issuer # None /\ PolicyAllows(issuer, t)]_vars
+
+\* With Fair Sharing, the scheduler nominates a Workload of another
+\* ClusterQueue as a target only if the rule of fair sharing allows it in
+\* the state after the preemption: the target set removed and the
+\* preemptor admitted. The ClusterQueue of the preemptor does not borrow
+\* then, or one configured strategy passes: LessThanOrEqualToFinalShare
+\* (the share of the preemptor ClusterQueue is not above the share of the
+\* target ClusterQueue without the target), or LessThanInitialShare (it
+\* is below the share of the target ClusterQueue with the target). The
+\* property checks the nominations of each cycle in the state where the
+\* cycle starts; it does not check the targets of a recompute after an
+\* overlap.
+\* Origin: upstream intent: KEP-1714 (keps/1714-fair-sharing, rules S2-a
+\* and S2-b, "choosing workloads from ClusterQueues for preemption"), and
+\* the final check of PR #16343
+\* (https://github.com/kubernetes-sigs/kueue/pull/16343, issue #14543:
+\* "checks every surviving cross-CQ target against the final state").
+FairJustified(e) ==
+    LET p    == e.w
+        c    == CQOf(p)
+        S    == Without(ChargeFn, DOMAIN e.targets)
+        pNew == Share(c, S, count[p])
+    IN  \A t \in DOMAIN e.targets :
+            CQOf(t) # c =>
+                \/ SimCQUsage(c, S) + count[p] <= Nominal(c)
+                \/ \E i \in DOMAIN FsStrategies :
+                       IF FsStrategies[i] = "LessThanOrEqualToFinalShare"
+                       THEN CompareDRS(pNew, Share(CQOf(t), S, 0)) <= 0
+                       ELSE CompareDRS(pNew, Share(CQOf(t), S, ChargeFn[t])) < 0
+
+FairTargetsJustified ==
+    [][FairSharing /\ cycle = <<>> /\ cycle' # <<>> =>
+          \A i \in DOMAIN cycle' : FairJustified(cycle'[i])]_vars
 
 \* A partial preemption never asks a Workload to shrink below its floor.
 \* Origin: upstream intent: the Workload webhook rejects a retainedCount
