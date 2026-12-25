@@ -1080,15 +1080,16 @@ RequeueOnPatchFail(w) == FALSE
 \* @code: pkg/cache/queue.queueInadmissibleWorkloadsWithRetry
 \* Note: queueInadmissibleWorkloadsWithRetry skips a Workload if
 \*       !backoffWaitingTimeExpired.
-MoveBack(v, x) == IF x = "inadm" /\ ~Parked(seen[v]) THEN "heap" ELSE x
+MoveBack(c, x) == IF x = "inadm" /\ ~Parked(c) THEN "heap" ELSE x
 
 \* The queue after a step of w: q for w. If move, the queue moves the
 \* inadmissible Workloads back to the heap, also w if q is "inadm" (the
-\* worker runs after the step of w).
-QueueMove(w, q, move) ==
+\* worker runs after the step of w). The queue holds the copy c of w
+\* after the step (the copy of the event in HandleEvent).
+QueueMove(w, c, q, move) ==
     [v \in Workloads |->
         LET x == IF v = w THEN q ELSE queue[v]
-        IN  IF move THEN MoveBack(v, x) ELSE x]
+        IN  IF move THEN MoveBack(IF v = w THEN c ELSE seen[v], x) ELSE x]
 
 \* The bulk-move map after a step: a move back to the heap clears it.
 \* @code: pkg/cache/queue.queueInadmissibleWorkloadsWithRetry
@@ -1100,7 +1101,7 @@ BulkAfter(move) == IF move THEN {} ELSE bulkMoved
 \* Workloads move back if RequeueOnPatchFail(w) and the scheduler removes
 \* the assumed entry of w.
 QueueAfterFail(w, q) ==
-    QueueMove(w, q, RequeueOnPatchFail(w) /\ cache[w] = "assumed")
+    QueueMove(w, seen[w], q, RequeueOnPatchFail(w) /\ cache[w] = "assumed")
 
 \* The bulk-move map after a failed patch of w (see QueueAfterFail).
 BulkAfterFail(w) == BulkAfter(RequeueOnPatchFail(w) /\ cache[w] = "assumed")
@@ -1861,7 +1862,7 @@ HandleEvent(w) ==
     /\ hist'  = [hist  EXCEPT ![w] = IF @ = <<>> THEN @ ELSE Tail(@)]
     /\ stale' = [stale EXCEPT ![w] = hist[w] # <<>>]
     /\ cache' = [cache EXCEPT ![w] = CacheAfterEvent(w)]
-    /\ queue' = QueueMove(w, QueueAfterEvent(w), RequeuesInadmissible(w))
+    /\ queue' = QueueMove(w, Delivered(w), QueueAfterEvent(w), RequeuesInadmissible(w))
     /\ bulkMoved' = BulkAfter(RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
@@ -1919,7 +1920,7 @@ WatchRelist(w) ==
 RetryInadmissible ==
     /\ cqMem # "none"
     /\ (\E v \in Workloads : queue[v] = "inadm") \/ bulkMoved # {}
-    /\ queue' = [v \in Workloads |-> MoveBack(v, queue[v])]
+    /\ queue' = [v \in Workloads |-> MoveBack(seen[v], queue[v])]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
                    seen, stale, hist, cqVars>>
@@ -1991,7 +1992,7 @@ SetCQStop(p) ==
     /\ cqObj = "live"
     /\ p \in StopPolicies /\ p # cqStop
     /\ cqStop' = p
-    /\ queue' = [v \in Workloads |-> MoveBack(v, queue[v])]
+    /\ queue' = [v \in Workloads |-> MoveBack(seen[v], queue[v])]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
                    seen, stale, hist, cqObj, cqMem, lqStop, mgrVars, boVars>>
@@ -3136,13 +3137,28 @@ LocalLemmas(r) ==
 \* the inadmissible list until its backoff ends: no move takes a copy
 \* with a backoff back to the heap (Parked). Only the admission patch
 \* sets Evicted=False. It is a separate operator, so that
-\* MCControllers.broken-inductive-backoff-lemma.cfg can remove it.
+\* MCControllers.broken-inductive-backoff-lemma.cfg can remove it. It does
+\* not read seen, so ObjInv has it.
 BackoffLemma(r) ==
     /\ TracksBackoff \/ (r.bo = "none" /\ r.rqCount = 0)
     /\ r.rqCount <= BackoffLimit
     /\ r.bo = "wait" => r.rqCount > 0
     /\ r.bo # "none" => r.evicted
     /\ r.queue \in {"heap", "nom", "out"} \/ r.cache = "assumed" \/ r.inflight => r.bo = "none"
+
+\* One step of the backoff of a Workload, or no step.
+BackoffStep(a, b) ==
+    \/ a = b
+    \/ a = "none" /\ b = "wait"
+    \/ a = "wait" /\ b = "off"
+    \/ a = "off" /\ b = "none"
+
+\* The lemmas about the backoff in the informer copy. Only strict writes
+\* change the backoff, so the copy is at most one step behind the
+\* object. The queue holds the copy, so a Workload with a backoff in the
+\* inadmissible list has a copy with a backoff.
+BackoffCopyLemma(r) ==
+    /\ BackoffStep(r.seen.bo, r.bo)
     /\ r.queue = "inadm" /\ r.bo # "none" => Parked(r.seen)
 
 \* The lemmas about the informer copy seen of one Workload. r is a record
@@ -3201,8 +3217,8 @@ ChecksLemma(r) == ~r.inflight /\ r.queue # "nom" => r.copyChecks = PendingChecks
 \* All lemmas about one Workload.
 \* ObjInv(r) does not read seen, stale and the check states, so that MCControllers.tla can
 \* filter the records before it adds the copy.
-ObjInv(r)   == LocalLemmas(r) /\ StoppingLemma(r)
-LocalInv(r) == ObjInv(r) /\ ChecksLemma(r) /\ CopyLemmas(r) /\ CacheLemma(r) /\ BackoffLemma(r)
+ObjInv(r)   == LocalLemmas(r) /\ StoppingLemma(r) /\ BackoffLemma(r)
+LocalInv(r) == ObjInv(r) /\ ChecksLemma(r) /\ CopyLemmas(r) /\ CacheLemma(r) /\ BackoffCopyLemma(r)
 
 \* The Workloads that keep a hash in the bulk-move map: a Workload with no
 \* cache entry that is in the inadmissible list or deleted. A NoFit adds

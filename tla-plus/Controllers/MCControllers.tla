@@ -649,7 +649,7 @@ LocalStates(unused) ==
                    ChecksLemma(o)}
     IN  UNION {{r \in {o @@ [seen |-> WithObjFields(c, o), stale |-> s] :
                           c \in CopyStatusType, s \in BOOLEAN} :
-                   CopyLemmas(r) /\ CacheLemma(r) /\ BackoffLemma(r) /\ StartFilter(r)} :
+                   CopyLemmas(r) /\ CacheLemma(r) /\ BackoffCopyLemma(r) /\ StartFilter(r)} :
                o \in objs}
 
 \* Sets the variables from f, a function from Workloads to records.
