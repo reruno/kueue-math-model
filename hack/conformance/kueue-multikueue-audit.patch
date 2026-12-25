@@ -1,0 +1,42 @@
+diff --git a/test/integration/framework/framework.go b/test/integration/framework/framework.go
+--- a/test/integration/framework/framework.go
++++ b/test/integration/framework/framework.go
+@@ -85,6 +85,7 @@
+ }
+
+ type Framework struct {
++	AuditName string // The name of this API server in the audit log file.
+ 	// DepCRDs supplements DepCRDPaths with definitions that envtest copies before installation.
+ 	DepCRDs                   []*apiextensionsv1.CustomResourceDefinition
+ 	DepCRDPaths               []string
+@@ -189,7 +190,11 @@
+ 	// set, the API server writes an audit log there, one file for each
+ 	// control plane. KUEUE_AUDIT_POLICY names the audit policy file.
+ 	if dir := os.Getenv("KUEUE_AUDIT_DIR"); dir != "" {
+-		logPath := filepath.Join(dir, fmt.Sprintf("audit-%d-%d.log", os.Getpid(), time.Now().UnixNano()))
++		name := f.AuditName
++		if name == "" {
++			name = fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
++		}
++		logPath := filepath.Join(dir, "audit-"+name+".log")
+ 		testEnv.ControlPlane.GetAPIServer().Configure().
+ 			Append("audit-policy-file", os.Getenv("KUEUE_AUDIT_POLICY")).
+ 			Append("audit-log-path", logPath).
+diff --git a/test/integration/multikueue/suite_test.go b/test/integration/multikueue/suite_test.go
+--- a/test/integration/multikueue/suite_test.go
++++ b/test/integration/multikueue/suite_test.go
+@@ -150,6 +150,14 @@
+ 		APIServerFeatureGates:     apiFeatureGates,
+ 		APIServerAdmissionPlugins: []string{"MutatingAdmissionPolicy"},
+ 	}
++	switch c {
++	case &managerTestCluster:
++		c.fwk.AuditName = "manager"
++	case &worker1TestCluster:
++		c.fwk.AuditName = "worker1"
++	case &worker2TestCluster:
++		c.fwk.AuditName = "worker2"
++	}
+ 	if depCRDPaths == nil {
+ 		// envtest deep-copies these definitions before setting cluster-specific
+ 		// conversion webhook addresses and installing the CRDs.

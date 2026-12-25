@@ -127,7 +127,7 @@ func matchKnown(detail []string, known []*regexp.Regexp) string {
 	return ""
 }
 
-// checkOne runs TLC on MCTraceLifecycle with the data of one trace.
+// checkOne runs TLC with the data of one trace.
 func checkOne(t Trace, model, jar, heap, work string) (result, error) {
 	dir, err := filepath.Abs(filepath.Join(work, t.Header.Trace))
 	if err != nil {
@@ -143,8 +143,17 @@ func checkOne(t Trace, model, jar, heap, work string) (result, error) {
 	if err != nil {
 		return result{}, err
 	}
-	spec := filepath.Join(model, "tla-plus", "Lifecycle")
-	for _, name := range []string{"MCTraceLifecycle.tla", "TraceLifecycle.cfg"} {
+	name := t.Header.Spec
+	switch name {
+	case "":
+		name = "Lifecycle"
+	case "Lifecycle", "PodGroup", "MultiKueue":
+	default:
+		return result{}, fmt.Errorf("unknown trace spec %q", name)
+	}
+	spec := filepath.Join(model, "tla-plus", name)
+	module, config := "MCTrace"+name+".tla", "Trace"+name+".cfg"
+	for _, name := range []string{module, config} {
 		data, err := os.ReadFile(filepath.Join(spec, name))
 		if err != nil {
 			return result{}, err
@@ -153,17 +162,22 @@ func checkOne(t Trace, model, jar, heap, work string) (result, error) {
 			return result{}, err
 		}
 	}
+	library := strings.Join([]string{filepath.Join(model, "tla-plus"), filepath.Join(model, "tla-plus", "Lifecycle"), spec}, string(os.PathListSeparator))
 	cmd := exec.Command("java", "-Xmx"+heap, "-XX:+UseSerialGC",
-		"-DTLA-Library="+filepath.Join(model, "tla-plus")+":"+spec,
+		"-DTLA-Library="+library,
 		"-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup",
 		"-metadir", filepath.Join(dir, "states"),
-		"-config", "TraceLifecycle.cfg", "MCTraceLifecycle.tla")
+		"-config", config, module)
 	cmd.Dir = dir
 	out, _ := cmd.CombinedOutput()
 	if err := os.WriteFile(filepath.Join(dir, "tlc.out"), out, 0o644); err != nil {
 		return result{}, err
 	}
-	return interpret(t, string(out), filepath.Join(dir, "tlc.out")), nil
+	outPath := filepath.Join(dir, "tlc.out")
+	if name != "Lifecycle" {
+		return interpretWitness(t, string(out), outPath), nil
+	}
+	return interpret(t, string(out), outPath), nil
 }
 
 // interpret reads the TLC output of one trace check.
@@ -229,3 +243,34 @@ func summary(results []result) string {
 	}
 	return b.String()
 }
+
+// A partial trace passes if TLC finds a path through every observation.
+// One hidden state can reach a dead end while another matches the trace.
+func interpretWitness(t Trace, out, outPath string) result {
+	r := result{trace: t}
+	switch {
+	case strings.Contains(out, "Error: Invariant TraceIncomplete is violated"):
+		r.ok = true
+	case strings.Contains(out, "Model checking completed. No error has been found."):
+		last := 1
+		for _, m := range traceProgressRe.FindAllStringSubmatch(out, -1) {
+			n, err := strconv.Atoi(m[1])
+			if err == nil && n <= len(t.Lines) && n > last {
+				last = n
+			}
+		}
+		if t.Header.Spec == "MultiKueue" {
+			r.detail = []string{fmt.Sprintf("no path of MultiKueue matches all observations (%d of %d matched); see %s", last-1, len(t.Lines)-1, outPath)}
+		} else if last < len(t.Lines) {
+			l := t.Lines[last]
+			r.detail = []string{fmt.Sprintf("no path of %s explains write %d: %s (rv %d)", t.Header.Spec, last, l.Write, l.RV)}
+		} else {
+			r.detail = []string{"TLC could not confirm the end of the trace; see " + outPath}
+		}
+	default:
+		r.detail = []string{"TLC did not finish; see " + outPath}
+	}
+	return r
+}
+
+var traceProgressRe = regexp.MustCompile(`<<\s*"trace matched"\s*,\s*(\d+)\s*>>`)

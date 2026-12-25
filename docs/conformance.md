@@ -71,8 +71,8 @@ This is a signal to update the spec.
 
 ### Layer 3: trace validation (nightly)
 
-Status: built for `Lifecycle` (2026-12-24). The results are in "Results
-of layers 3 and 4" below. The nightly job is in "The nightly job".
+The nightly job checks `Lifecycle`. See "Results of layers 3 and 4".
+Use `TRACE_SPEC=PodGroup` or `TRACE_SPEC=MultiKueue` for the focused checks below.
 
 The check has four parts:
 
@@ -263,11 +263,95 @@ the drift report of the same night.
 - The check examines the states, not the writer. A test that writes a
   Workload status itself (for example a quota reservation without the
   scheduler) counts like a write of Kueue.
-- The check covers only `Lifecycle`. `Controllers` has hidden variables
-  (the cache, the queue). For it, TLC must infer the hidden values from a
-  partial trace (see the MongoDB section).
+- `Controllers` still needs a partial trace check. Its cache and queue
+  are hidden.
 - The elastic Job is not covered yet: its slices need `ElasticSlices`, the
   annotation `replacement-for` and the gated Pods in the projection.
+
+#### Pod groups
+
+Run the Pod integration tests with the scheduler. Then check their logs
+against `PodGroup`.
+
+```sh
+make trace-run TRACE_OUT="$PWD/states/podgroups" \
+  TRACE_PKG=./test/integration/singlecluster/controller/jobs/pod \
+  TRACE_FOCUS='Should schedule pod groups as they fit|shouldn.t re-admit workload with WaitingForReplacementPods=True and fast admission'
+make trace-check TRACE_SPEC=PodGroup TRACE_OUT="$PWD/states/podgroups"
+```
+
+The converter uses one trace per group. It identifies the group by its
+namespace and group name. The annotation takes precedence over the label
+with the default feature gates. The group Workload has the same name
+and has the group Workload annotation. The trace tracks the Workload
+conditions and each Pod's phase, admission gate and Kueue finalizer.
+It sums the counts of the PodSets. The check covers group totals only.
+The quota bound is the total count of the group.
+
+The trace starts with an empty group. It covers creation, reservation,
+ungating, completion and finalizer removal. It can also record a Pod
+failure or replacement without an eviction. The header records the
+reason when the converter cuts the trace. The converter cuts at
+deletion, eviction, deactivation, AdmissionChecks and other behavior
+outside this scope. It skips groups without a Workload creation in the
+trace. It does not cover standalone Pods or prebuilt Workloads.
+
+TLC searches for a path of `PodGroup` through the projected API writes.
+It can deliver informer events between those writes. One path through
+all observations passes the check. The audit log does not show which
+informer copy the controller used. If a test writes a terminal Pod phase
+directly from ungated Pending, the converter adds the model's `Bind`
+step before that write. The audit log does not show a real Pod bind in
+this case.
+
+Tests that set a reservation directly can produce a mismatch. For
+example, two unscheduled Pod integration tests write `QuotaReserved`
+before `Admitted` despite the absence of an AdmissionCheck. The check
+reports these writes.
+
+#### MultiKueue dispatch
+
+This check covers one managed batch/v1 Job with one Pod. It uses two
+connected workers and the `AllAtOnce` dispatcher. Each API server needs
+its own log. The file names identify the manager and the workers
+independently of the Workload status.
+
+Create a separate tree at the pin. Apply the optional patch to name the
+three audit logs. Install the external CRDs for the MultiKueue suite.
+
+```sh
+run_dir=$(mktemp -d)
+make trace-tree TRACE_TREE="$run_dir/kueue"
+git -C "$run_dir/kueue" apply "$PWD/hack/conformance/kueue-multikueue-audit.patch"
+make -C "$run_dir/kueue" dep-crds
+make trace-run TRACE_TREE="$run_dir/kueue" TRACE_OUT="$run_dir/trace" \
+  TRACE_PKG=./test/integration/multikueue \
+  TRACE_FOCUS='MultiKueue Job admission and cleanup.*Should run a job on worker if admitted \(ManagedBy\)'
+make trace-check TRACE_SPEC=MultiKueue TRACE_OUT="$run_dir/trace"
+```
+
+The converter pairs the manager Job and Workload by owner UID. It pairs
+each worker Workload by namespace, name and origin label. The prebuilt
+Workload identifier pairs the worker Job with its Workload. The check
+covers nomination, remote Workload and Job creation, the choice of
+worker, the check state, the Job status copy and remote cleanup. It
+represents a worker Workload as reserved when both `QuotaReserved` and
+`Admitted` are true. This lets the test write a reservation before the
+worker reconciler sets `Admitted`.
+
+TLC searches for a path of `MultiKueue` through the three logs.
+The converter keeps each log in local `resourceVersion` order.
+A synchronous delete can return a UID without a version. The converter
+places it by response time and matches it by UID. All servers in this
+envtest run share a clock. A response before another server's request
+gives an order. TLC can try different orders for requests that overlap.
+
+The check uses worker Job `status.active` as the count of running Pods.
+It cannot see orphan Pods or the manager's connection state. It assumes
+the workers stay connected. It skips evictions, retries, object
+recreation and asynchronous deletion. It checks one Job at a time
+and does not verify quota across Jobs. It does not check dispatch modes
+other than `AllAtOnce`.
 
 ### Layer 4: test generation (weekly)
 
@@ -495,9 +579,8 @@ errata report or a finding.
 
 ## Manual audits
 
-Layer 3 checks only the behaviors that the tests do, and only for
-`Lifecycle`. For all other parts, an audit by reviewers (people or agents)
-is the check. Each reviewer gets one area of the model, reads the code at
+Layer 3 covers only the behaviors that the tests exercise within the
+trace scope. Reviewers audit the other behavior. Each reviewer gets one area of the model, reads the code at
 `upstream/main`, and writes an errata report for each mismatch.
 
 ## Open decisions

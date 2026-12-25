@@ -13,9 +13,11 @@ import (
 // event is the part of an audit event (audit.k8s.io/v1) that the converter
 // reads.
 type event struct {
-	Stage     string `json:"stage"`
-	Verb      string `json:"verb"`
-	ObjectRef struct {
+	Stage                    string `json:"stage"`
+	StageTimestamp           string `json:"stageTimestamp"`
+	RequestReceivedTimestamp string `json:"requestReceivedTimestamp"`
+	Verb                     string `json:"verb"`
+	ObjectRef                struct {
 		Resource    string `json:"resource"`
 		Namespace   string `json:"namespace"`
 		Name        string `json:"name"`
@@ -27,7 +29,8 @@ type event struct {
 	} `json:"responseStatus"`
 	ResponseObject json.RawMessage `json:"responseObject"`
 
-	rv uint64
+	rv         uint64
+	deletedUID string
 }
 
 type objectMeta struct {
@@ -37,6 +40,7 @@ type objectMeta struct {
 	ResourceVersion   string            `json:"resourceVersion"`
 	DeletionTimestamp *string           `json:"deletionTimestamp"`
 	Finalizers        []string          `json:"finalizers"`
+	Labels            map[string]string `json:"labels"`
 	Annotations       map[string]string `json:"annotations"`
 	OwnerReferences   []struct {
 		APIVersion string `json:"apiVersion"`
@@ -67,6 +71,11 @@ type container struct {
 	} `json:"resources"`
 }
 
+type admissionCheckState struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
 type workloadObj struct {
 	Metadata objectMeta `json:"metadata"`
 	Spec     struct {
@@ -83,8 +92,11 @@ type workloadObj struct {
 		} `json:"podSets"`
 	} `json:"spec"`
 	Status struct {
-		Conditions []condition `json:"conditions"`
-		Admission  *struct {
+		Conditions        []condition           `json:"conditions"`
+		AdmissionChecks   []admissionCheckState `json:"admissionChecks"`
+		ClusterName       string                `json:"clusterName"`
+		NominatedClusters []string              `json:"nominatedClusterNames"`
+		Admission         *struct {
 			ClusterQueue      string `json:"clusterQueue"`
 			PodSetAssignments []struct {
 				Count *int `json:"count"`
@@ -96,8 +108,9 @@ type workloadObj struct {
 type jobObj struct {
 	Metadata objectMeta `json:"metadata"`
 	Spec     struct {
-		Parallelism *int  `json:"parallelism"`
-		Suspend     *bool `json:"suspend"`
+		ManagedBy   string `json:"managedBy"`
+		Parallelism *int   `json:"parallelism"`
+		Suspend     *bool  `json:"suspend"`
 	} `json:"spec"`
 	Status struct {
 		Active     int         `json:"active"`
@@ -142,17 +155,21 @@ type clusterQueueObj struct {
 // response) in resourceVersion order. A write that changes nothing gives
 // back the old resourceVersion, so the converter keeps only the first
 // event of each resourceVersion: it is the commit.
-func readAudit(path string) ([]event, error) {
+func readAudit(path string, withDeletes bool) ([]event, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return parseAudit(f)
+	return parseAuditLog(f, withDeletes)
 }
 
 func parseAudit(r io.Reader) ([]event, error) {
-	var events []event
+	return parseAuditLog(r, false)
+}
+
+func parseAuditLog(r io.Reader, withDeletes bool) ([]event, error) {
+	var events, deletes []event
 	seen := map[uint64]bool{}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
@@ -175,8 +192,22 @@ func parseAudit(r io.Reader) ([]event, error) {
 		var m struct {
 			Kind     string     `json:"kind"`
 			Metadata objectMeta `json:"metadata"`
+			Details  struct {
+				UID string `json:"uid"`
+			} `json:"details"`
 		}
-		if err := json.Unmarshal(e.ResponseObject, &m); err != nil || m.Kind == "Status" {
+		if err := json.Unmarshal(e.ResponseObject, &m); err != nil {
+			continue
+		}
+		if m.Kind == "Status" {
+			// A synchronous DELETE can return Status with the deleted UID
+			// and no resourceVersion.
+			if withDeletes && e.Verb == "delete" && e.ResponseStatus != nil &&
+				e.ResponseStatus.Code == 200 &&
+				m.Details.UID != "" && e.StageTimestamp != "" {
+				e.deletedUID = m.Details.UID
+				deletes = append(deletes, e)
+			}
 			continue
 		}
 		rv, err := strconv.ParseUint(m.Metadata.ResourceVersion, 10, 64)
@@ -191,5 +222,21 @@ func parseAudit(r io.Reader) ([]event, error) {
 		return nil, err
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].rv < events[j].rv })
-	return events, nil
+	if len(deletes) == 0 {
+		return events, nil
+	}
+	// The audit format uses UTC with a fixed precision. Use the response
+	// time to place a DELETE with no version within this server's log.
+	sort.SliceStable(deletes, func(i, j int) bool {
+		return deletes[i].StageTimestamp < deletes[j].StageTimestamp
+	})
+	merged := make([]event, 0, len(events)+len(deletes))
+	for _, e := range events {
+		for len(deletes) > 0 && deletes[0].StageTimestamp < e.StageTimestamp {
+			merged = append(merged, deletes[0])
+			deletes = deletes[1:]
+		}
+		merged = append(merged, e)
+	}
+	return append(merged, deletes...), nil
 }

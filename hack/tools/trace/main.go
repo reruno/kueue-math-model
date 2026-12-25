@@ -48,36 +48,53 @@ func cmdConvert(args []string) error {
 	fs := flag.NewFlagSet("convert", flag.ExitOnError)
 	audit := fs.String("audit", "", "a directory with audit logs (audit-*.log), one for each API server")
 	out := fs.String("out", "", "the output directory for the trace files")
+	spec := fs.String("spec", "Lifecycle", "the spec to check: Lifecycle, PodGroup or MultiKueue")
 	fs.Parse(args)
+	convert := Convert
+	switch *spec {
+	case "Lifecycle":
+	case "PodGroup":
+		convert = convertPodGroups
+	case "MultiKueue":
+		return convertDispatchLogs(*audit, *out)
+	default:
+		return fmt.Errorf("unknown trace spec %q", *spec)
+	}
 
 	logs, err := filepath.Glob(filepath.Join(*audit, "audit-*.log"))
 	if err != nil || len(logs) == 0 {
 		return fmt.Errorf("no audit-*.log in %q", *audit)
 	}
 	sort.Strings(logs)
-	if err := os.MkdirAll(*out, 0o755); err != nil {
+	var traces []Trace
+	for i, log := range logs {
+		events, err := readAudit(log, *spec == "PodGroup")
+		if err != nil {
+			return fmt.Errorf("%s: %w", log, err)
+		}
+		traces = append(traces, convert(fmt.Sprintf("a%d", i+1), events)...)
+	}
+	return writeTraces(*out, traces)
+}
+
+func writeTraces(out string, traces []Trace) error {
+	if err := os.MkdirAll(out, 0o755); err != nil {
 		return err
 	}
 	var skipped []string
 	n := 0
-	for i, log := range logs {
-		events, err := readAudit(log)
-		if err != nil {
-			return fmt.Errorf("%s: %w", log, err)
+	for _, t := range traces {
+		if t.Skip != "" {
+			skipped = append(skipped, fmt.Sprintf("%s: %s", t.Header.Trace, t.Skip))
+			continue
 		}
-		for _, t := range Convert(fmt.Sprintf("a%d", i+1), events) {
-			if t.Skip != "" {
-				skipped = append(skipped, fmt.Sprintf("%s: %s", t.Header.Trace, t.Skip))
-				continue
-			}
-			if err := writeTrace(filepath.Join(*out, t.Header.Trace+".ndjson"), t); err != nil {
-				return err
-			}
-			n++
+		if err := writeTrace(filepath.Join(out, t.Header.Trace+".ndjson"), t); err != nil {
+			return err
 		}
+		n++
 	}
-	fmt.Printf("%d traces in %s, %d traces out of scope\n", n, *out, len(skipped))
-	return os.WriteFile(filepath.Join(*out, "skipped.txt"), []byte(strings.Join(append(skipped, ""), "\n")), 0o644)
+	fmt.Printf("%d traces in %s, %d traces out of scope\n", n, out, len(skipped))
+	return os.WriteFile(filepath.Join(out, "skipped.txt"), []byte(strings.Join(append(skipped, ""), "\n")), 0o644)
 }
 
 // writeTrace writes the header, then one JSON line for each state.

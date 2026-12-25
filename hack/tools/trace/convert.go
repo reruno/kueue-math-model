@@ -52,12 +52,22 @@ type Line struct {
 	// Write tells the write: "<verb> <Kind>[/<subresource>] <namespace>/<name>".
 	Write string `json:"write"`
 	// State maps the model name of each Workload (w1, w2, ...) to its state.
-	State map[string]wlState `json:"state"`
+	State       map[string]wlState `json:"state"`
+	Pods        map[string]int     `json:"pods,omitempty"`
+	Exists      bool               `json:"exists,omitempty"`
+	Site        string             `json:"site,omitempty"`
+	Dispatch    *dispatchState     `json:"dispatch,omitempty"`
+	ReceivedAt  string             `json:"receivedAt,omitempty"`
+	CompletedAt string             `json:"completedAt,omitempty"`
 }
 
 // Header is the first line of a trace file: the constants of Lifecycle.
 type Header struct {
 	Trace           string   `json:"trace"`
+	Spec            string   `json:"spec,omitempty"`
+	PodBudget       int      `json:"podBudget,omitempty"`
+	FastGroup       bool     `json:"fastGroup,omitempty"`
+	Workers         []string `json:"workers,omitempty"`
 	Workloads       []string `json:"workloads"`
 	Quota           int      `json:"quota"`
 	MaxCount        int      `json:"maxCount"`
