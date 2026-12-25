@@ -96,6 +96,17 @@ Undisrupted == \A w \in Workloads : ~evicted[w] /\ active[w]
 \* its depth (20 states) took more than 30 minutes without the constraint.
 UndisruptedShortRun == ShortRun /\ Undisrupted
 
+\* Action constraint of MCElasticJob.two-jobs-progress.cfg: the user scales
+\* a Job up only while the Job has a slot that Kueue did not create yet.
+\* The slots of a Job are finite (model limit 1 of ElasticJob). After a
+\* scale-up of a Job with a reservation and without a free slot, the job
+\* reconciler can create no new slot, and the Job never starts: a deadlock
+\* of the model, not of Kueue (Kueue creates a new slot). With ScaleBudget
+\* = 1, this removes only the scale-up of the Job t of TwoJobs.
+ScaleUpWithFreeSlot ==
+    \A j \in ElasticJobs :
+        parallelism'[j] > parallelism[j] => \E w \in SlicesOf(j) : ~created[w]
+
 -----------------------------------------------------------------------------
 (* Contract overrides *)
 
