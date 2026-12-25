@@ -280,7 +280,11 @@ Stopped == [g \in Workloads |-> ~started[g]]
 
 Contract == INSTANCE Lifecycle
                 WITH running <- RunCount, suspended <- Stopped,
-                     jobDone <- groupDone, parallelism <- count
+                     jobDone <- groupDone, parallelism <- count,
+                     \* The spec does not track the AdmissionCheck states
+                     \* (the default CheckNames = {} of Lifecycle): the
+                     \* checks are abstract.
+                     checks <- [w \in Workloads |-> [c \in {} |-> "Pending"]]
 
 -----------------------------------------------------------------------------
 (* The Pods that the job reconciler keeps                                  *)
