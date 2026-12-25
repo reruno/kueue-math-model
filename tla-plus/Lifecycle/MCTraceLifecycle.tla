@@ -38,6 +38,7 @@ VARIABLE line \* The index in TraceLog of the current state.
 \* The variables of Lifecycle take the values of TraceLog[i]. created and
 \* replFor have one value: there is no elastic Job. checks has one value:
 \* the trace check uses the abstract check states (CheckNames = {}).
+\* nominalQuota has one value: the traces do not change the quota.
 IsLine(i) ==
     /\ count        = TraceLog[i].count
     /\ active       = TraceLog[i].active
@@ -54,6 +55,7 @@ IsLine(i) ==
     /\ running      = TraceLog[i].running
     /\ jobDone      = TraceLog[i].jobDone
     /\ parallelism  = TraceLog[i].parallelism
+    /\ nominalQuota = Quota
 
 \* The same for the next state. TLC does not assign the variables in a
 \* primed operator application (IsLine(i)'), so the primes are explicit.
@@ -73,6 +75,7 @@ IsNextLine(i) ==
     /\ running'     = TraceLog[i].running
     /\ jobDone'     = TraceLog[i].jobDone
     /\ parallelism' = TraceLog[i].parallelism
+    /\ nominalQuota' = Quota
 
 TraceInit == line = 1 /\ IsLine(1)
 

@@ -42,6 +42,12 @@ TwoChecks == {"ac1", "ac2"}
 \* These configurations name the Workloads with strings.
 OneExternal == {"w1"}
 
+\* The configurations with quota changes replace QuotaValues with one of
+\* these: a user or a DynamicQuotaOrchestrator can set each value at any
+\* time (ChangeQuota).
+QuotaOneToTwo   == {1, 2}
+QuotaOneToThree == {1, 2, 3}
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -154,6 +160,14 @@ ExternalDrainedAlways(w) == TRUE
 \* MCLifecycle.broken-external-rise.cfg: RunOnlyWithinAdmission must fail.
 PodMayStartUnbounded(j) == ~suspended[j] \/ j \in ExternalJobs
 
+\* The scheduler checks the fit against the quota at the start, not
+\* against the current quota.
+\* MCLifecycle.broken-reserve-above-quota.cfg: ReserveWithinQuota must
+\* fail.
+FitsInitialQuota(w, n) ==
+    LET jc == JobCharge(JobOf(w))
+    IN  Usage - jc + Max(jc, Min(n, count[w])) <= Quota
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -259,6 +273,10 @@ NoCompleteWithoutRunning ==
 \* The status.active of a suspended Job rises: the copy of a remote Job that
 \* runs before the admission, or that keeps its Pods after a stop
 \* (ExternalJobs, PodMayStart).
+\* The running Pods exceed the current nominal quota: Kueue does not evict
+\* the admitted Workloads after a decrease of the quota (ChangeQuota).
+NoPodsAboveQuota == RunningPods <= nominalQuota
+
 NoRiseWhileSuspended ==
     [][\A j \in Jobs : ~(suspended[j] /\ suspended'[j] /\ running'[j] > running[j])]_vars
 

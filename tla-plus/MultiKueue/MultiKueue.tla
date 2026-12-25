@@ -271,6 +271,7 @@ vars       == <<mgrVars, mkVars, jobVars, remoteVars, podVars, conn>>
 \* The contract. The manager Workloads and Jobs are the Workloads and Jobs
 \* of Lifecycle. running is status.active of the manager Job.
 Contract == INSTANCE Lifecycle WITH
+    nominalQuota     <- Quota,
     AdmissionChecks  <- TRUE,
     WorkloadDeletion <- FALSE,
     ElasticSlices    <- <<>>,

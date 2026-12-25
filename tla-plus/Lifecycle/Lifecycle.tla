@@ -20,8 +20,10 @@
 (* (MinCount), a reservation can have an admission from MinCount to the    *)
 (* count, and the Job runs with parallelism set to the admission. A Pod    *)
 (* can fail at any time (PodFail), and the Job controller creates a new    *)
-(* Pod. The Job does not count the failures (no backoffLimit). Out of      *)
-(* scope: Job deletion,                                                    *)
+(* Pod. The Job does not count the failures (no backoffLimit). A user or  *)
+(* a DynamicQuotaOrchestrator can change the nominal quota (QuotaValues,   *)
+(* ChangeQuota); Kueue does not evict when the quota goes below the usage. *)
+(* Out of scope: Job deletion,                                             *)
 (* preemption policy (an eviction can happen at any time),                 *)
 (* requeue backoff (a delay, so the interleavings cover it), terminating   *)
 (* Pods (Kueue releases the quota when status.active is 0, and the Job     *)
@@ -77,7 +79,9 @@ EXTENDS Naturals, FiniteSets, Sequences, KueueUtils
 CONSTANTS
     Workloads,       \* The Workloads. Each one belongs to its own Job, except
                      \* the slots of the elastic Job (ElasticSlices).
-    Quota,           \* The nominal quota of the ClusterQueue, in Pods.
+    Quota,           \* The nominal quota of the ClusterQueue at the start,
+                     \* in Pods. The quota can change later (QuotaValues,
+                     \* nominalQuota).
     MaxCount,        \* The largest Pod count of one Workload.
     AdmissionChecks, \* TRUE if the ClusterQueue has AdmissionChecks. Their
                      \* names are CheckNames. With CheckNames = {}, the
@@ -171,6 +175,16 @@ PendingChecks == [c \in Checks |-> "Pending"]
 \* (ExternalJobs <- [Lifecycle] ManagerJobs).
 ExternalJobs == {}
 
+\* The values of the nominal quota that a user or a DynamicQuotaOrchestrator
+\* can set (ChangeQuota). By default, {Quota}: the quota does not change.
+\* A configuration with quota changes replaces this operator
+\* (QuotaValues <- QuotaOneToThree). The lower-level and feature specs
+\* keep the quota constant (nominalQuota <- Quota).
+QuotaValues == {Quota}
+
+\* The nominal quota can change.
+QuotaChanges == QuotaValues # {Quota}
+
 VARIABLES
     \* The Workload object.
     count,      \* count[w]: spec.podSets[0].count.
@@ -207,14 +221,20 @@ VARIABLES
                 \* Job with an external controller (ExternalJobs), it is
                 \* status.active, the copy of the remote Job.
     jobDone,    \* jobDone[j]: the Job has a terminal condition.
-    parallelism \* parallelism[j]: spec.parallelism of the Job. For a Job
+    parallelism,\* parallelism[j]: spec.parallelism of the Job. For a Job
                 \* that is not elastic, it is always the count of its
                 \* Workload.
+    \* The ClusterQueue.
+    nominalQuota \* The nominal quota of the ClusterQueue now, in Pods:
+                 \* spec.resourceGroups, or status.effectiveQuotas when a
+                 \* DynamicQuotaOrchestrator writes it (gate
+                 \* DynamicQuotaOrchestration). Always Quota without quota
+                 \* changes (QuotaValues).
 
 wlVars  == <<count, active, reserved, admission, admitted, evicted, finished,
             deleting, created, replFor, checks>>
 jobVars == <<suspended, running, jobDone, parallelism>>
-vars    == <<wlVars, jobVars>>
+vars    == <<wlVars, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)
@@ -301,11 +321,12 @@ RunningPods == SumOver(running, Jobs)
 Pending(w) == ~reserved[w] /\ ~finished[w]
 
 \* The free quota covers a reservation of n Pods for w: the usage after the
-\* reservation is at most the quota. For a slot of the elastic Job, the
-\* reservation replaces the charge of the Job only if it is larger.
+\* reservation is at most the current nominal quota. For a slot of the
+\* elastic Job, the reservation replaces the charge of the Job only if it
+\* is larger.
 Fits(w, n) ==
     LET jc == JobCharge(JobOf(w))
-    IN  Usage - jc + Max(jc, Min(n, count[w])) <= Quota
+    IN  Usage - jc + Max(jc, Min(n, count[w])) <= nominalQuota
 
 \* The smallest Pod count that the scheduler can admit for w, a Workload
 \* that is not a slot: spec.podSets[0].minCount with the gate
@@ -521,6 +542,7 @@ Init ==
     /\ running   = [j \in Jobs |-> 0]
     /\ jobDone   = [j \in Jobs |-> FALSE]
     /\ parallelism = [j \in Jobs |-> count[j]]
+    /\ nominalQuota = Quota
 
 -----------------------------------------------------------------------------
 (* The status writes of a reservation and of a release. They are parts of  *)
@@ -557,7 +579,8 @@ Reserve(w) ==
     /\ \E n \in ReserveCounts(w) :
            /\ Fits(w, n)
            /\ SetReservation(w, n)
-    /\ UNCHANGED <<count, active, finished, deleting, created, replFor, checks, jobVars>>
+    /\ UNCHANGED <<count, active, finished, deleting, created, replFor,
+                   checks, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors                  *)
@@ -573,7 +596,7 @@ AdmitAfterChecks(w) ==
     /\ reserved[w] /\ ~admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ admitted' = [admitted EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, evicted, finished,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 \* A component evicts a reserved w for any reason: preemption, PodsReady
 \* timeout, a Retry check, or a stopped queue with HoldAndDrain (only for
@@ -592,7 +615,7 @@ Evict(w) ==
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, jobVars, nominalQuota>>
 
 \* The Workload reconciler evicts an inactive Workload that is not
 \* evicted. It does not examine the reservation: it also sets Evicted on
@@ -604,7 +627,7 @@ EvictInactive(w) ==
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
-                   deleting, created, replFor, jobVars>>
+                   deleting, created, replFor, jobVars, nominalQuota>>
 
 \* The Workload reconciler sets the checks of an inactive Workload that is
 \* already evicted to Pending. It does this when it removes
@@ -616,7 +639,8 @@ ResetChecksOfInactive(w) ==
     /\ checks[w] # PendingChecks
     /\ checks' = [checks EXCEPT ![w] = PendingChecks]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, created, replFor, jobVars>>
+                   finished, deleting, created, replFor, jobVars,
+                   nominalQuota>>
 
 
 \* The Workload reconciler removes the reservation of a w that is not
@@ -632,7 +656,7 @@ UnreserveOnQueueStop(w) ==
     /\ CanUnreserve(w)
     /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
-                   replFor, checks, jobVars>>
+                   replFor, checks, jobVars, nominalQuota>>
 
 \* A user, or Kueue for a DeactivationTarget, sets spec.active=false. A
 \* user can also do it for a finished Workload. Then Kueue does nothing,
@@ -641,14 +665,14 @@ Deactivate(w) ==
     /\ active[w] /\ created[w]
     /\ active' = [active EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<count, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 \* A user sets spec.active=true again, also for a finished Workload.
 Reactivate(w) ==
     /\ ~active[w] /\ created[w]
     /\ active' = [active EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* The AdmissionCheck states                                               *)
@@ -664,7 +688,8 @@ SetCheckState(w, c, s) ==
     /\ reserved[w] /\ ~finished[w]
     /\ checks' = [checks EXCEPT ![w][c] = s]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, created, replFor, jobVars>>
+                   finished, deleting, created, replFor, jobVars,
+                   nominalQuota>>
 
 \* A check of w becomes Ready: the step of SetCheckState without a
 \* disruption.
@@ -685,7 +710,8 @@ ResetRetryChecks(w) ==
     /\ ~reserved[w] /\ evicted[w] /\ ~finished[w]
     /\ checks' = [checks EXCEPT ![w] = PendingChecks]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, created, replFor, jobVars>>
+                   finished, deleting, created, replFor, jobVars,
+                   nominalQuota>>
 
 \* The Workload reconciler deactivates w, because a check of w is in the
 \* state Rejected (RejectDeactivates). In Kueue, it first sets
@@ -716,7 +742,7 @@ StartJob(w) ==
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = FALSE]
     /\ parallelism' = [parallelism EXCEPT ![JobOf(w)] =
                           IF IsSlice(w) THEN @ ELSE admission[w]]
-    /\ UNCHANGED <<wlVars, running, jobDone>>
+    /\ UNCHANGED <<wlVars, running, jobDone, nominalQuota>>
 
 \* The Job cannot start because of a permanent error: a conflict in
 \* podset.Merge, or the API server rejects the Job as Invalid. The job
@@ -732,7 +758,7 @@ FailToStart(w) ==
     /\ ExternalDrained(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 \* The job reconciler stops the Job of an evicted, not admitted, or deleted
 \* Workload. It does not stop the elastic Job for a slot that is not
@@ -760,7 +786,7 @@ StopJob(w) ==
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = TRUE]
     /\ parallelism' = [parallelism EXCEPT ![JobOf(w)] =
                           IF IsSlice(w) THEN @ ELSE count[w]]
-    /\ UNCHANGED <<wlVars, running, jobDone>>
+    /\ UNCHANGED <<wlVars, running, jobDone, nominalQuota>>
 
 \* The job reconciler releases the quota of an evicted Workload after the
 \* Job stops. The Workload goes back to the queue. Evicted stays True until
@@ -770,8 +796,9 @@ ReleaseAfterEviction(w) ==
     /\ evicted[w] /\ reserved[w] /\ ~finished[w] /\ JobNotDone(w)
     /\ CanRelease(w)
     /\ ClearReservation(w)
-    /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor, checks,
-                   jobVars>>
+    /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
+                   replFor, checks,
+                   jobVars, nominalQuota>>
 
 \* The job reconciler sets Finished on the Workload of a done Job. The
 \* conditions QuotaReserved and Admitted stay. The cache drops the
@@ -781,7 +808,7 @@ MarkFinished(w) ==
     /\ jobDone[JobOf(w)] /\ created[w] /\ ~finished[w]
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 \* A user deletes the Workload. The finalizer keeps the object, so the API
 \* server only sets deletionTimestamp. The Job stays.
@@ -790,7 +817,7 @@ DeleteWorkload(w) ==
     /\ created[w] /\ ~deleting[w] /\ ~finished[w]
     /\ deleting' = [deleting EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, created, replFor, checks, jobVars>>
+                   finished, created, replFor, checks, jobVars, nominalQuota>>
 
 \* The job reconciler removes the finalizer of a deleted Workload with a
 \* reservation, and the API server removes the object. The quota is free.
@@ -800,8 +827,9 @@ ReleaseDeleted(w) ==
     /\ deleting[w] /\ reserved[w] /\ ~finished[w]
     /\ CanRemove(w)
     /\ ClearReservation(w)
-    /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor, checks,
-                   jobVars>>
+    /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
+                   replFor, checks,
+                   jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Kubernetes Job controller and the kubelet                *)
@@ -820,7 +848,7 @@ PodStart(j) ==
     /\ PodMayStart(j) /\ ~jobDone[j]
     /\ running[j] < PodLimit(j)
     /\ running' = [running EXCEPT ![j] = @ + 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, nominalQuota>>
 
 \* The Job controller deletes a Pod of a suspended Job, or a Pod above
 \* spec.parallelism after a scale-down. The Pod leaves status.active when
@@ -830,7 +858,7 @@ PodStop(j) ==
     /\ running[j] > 0
     /\ suspended[j] \/ running[j] > parallelism[j]
     /\ running' = [running EXCEPT ![j] = @ - 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, nominalQuota>>
 
 \* A Pod of the Job j fails, or an actor deletes it: the kubelet, the
 \* taint manager after a node failure, or Kueue, which evicts the Pods
@@ -842,7 +870,7 @@ PodFail(j) ==
     /\ j \in Jobs
     /\ running[j] > 0
     /\ running' = [running EXCEPT ![j] = @ - 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, nominalQuota>>
 
 \* The Pods of the Job complete, and the Job gets a terminal condition.
 \* The Job controller can also complete a suspended Job: it deletes the
@@ -857,7 +885,7 @@ JobComplete(j) ==
     /\ ~jobDone[j] /\ CanComplete(j)
     /\ jobDone' = [jobDone EXCEPT ![j] = TRUE]
     /\ running' = [running EXCEPT ![j] = 0]
-    /\ UNCHANGED <<wlVars, suspended, parallelism>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* The steps of the elastic Job                                            *)
@@ -867,7 +895,7 @@ Scale(j) ==
     /\ j \in Jobs /\ IsSlice(j) /\ ~jobDone[j]
     /\ \E n \in (1..MaxCount) \ {parallelism[j]} :
            parallelism' = [parallelism EXCEPT ![j] = n]
-    /\ UNCHANGED <<wlVars, suspended, running, jobDone>>
+    /\ UNCHANGED <<wlVars, suspended, running, jobDone, nominalQuota>>
 
 \* The slots that a new slot w can replace: a created slot of the Job, or
 \* no slot.
@@ -885,7 +913,7 @@ CreateSlice(w) ==
     /\ count'   = [count   EXCEPT ![w] = parallelism[j]]
     /\ \E r \in ReplacementTargets(w) : replFor' = [replFor EXCEPT ![w] = r]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, checks, jobVars>>
+                   deleting, checks, jobVars, nominalQuota>>
 
 \* Kueue changes the count of the slot w in place to spec.parallelism of
 \* its Job (CanResize).
@@ -896,7 +924,7 @@ ResizeSlice(w) ==
     /\ CanResize(w)
     /\ count' = [count EXCEPT ![w] = parallelism[j]]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 \* After a partial preemption, Kueue lowers the admitted count of the
 \* admitted slot w to n, once the running Pods of the Job are within n.
@@ -916,7 +944,7 @@ ShrinkAdmission(w, n) ==
     /\ running[JobOf(w)] <= n
     /\ admission' = [admission EXCEPT ![w] = n]
     /\ UNCHANGED <<count, active, reserved, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 \* Kueue finishes the slot w, because another slot of the Job took over
 \* (CanRetire). The cache drops the finished slot.
@@ -925,7 +953,24 @@ RetireSlice(w) ==
     /\ CanRetire(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, checks, jobVars>>
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+
+-----------------------------------------------------------------------------
+(* The quota of the ClusterQueue                                           *)
+
+\* A user changes the nominal quota in spec.resourceGroups, or a
+\* DynamicQuotaOrchestrator writes a new status.effectiveQuotas (gate
+\* DynamicQuotaOrchestration, Alpha). Kueue uses the new value for the
+\* next reservations (the ClusterQueue event handler updates the scheduler
+\* cache), and it moves the inadmissible Workloads back to the queue. It
+\* does not evict an admitted Workload when the quota goes below the
+\* usage: the ClusterQueue stays above its nominal quota until Workloads
+\* finish or are evicted for another reason, for example a preemption by
+\* a later Workload. The contract has no queue, so the requeue is not a
+\* step: Reserve is enabled at once.
+ChangeQuota ==
+    /\ \E q \in QuotaValues \ {nominalQuota} : nominalQuota' = q
+    /\ UNCHANGED <<wlVars, jobVars>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -959,6 +1004,7 @@ SliceStep(w) ==
 
 Next ==
     \/ \E w \in Workloads : ProgressStep(w) \/ DisruptionStep(w) \/ SliceStep(w)
+    \/ ChangeQuota
     \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -1052,6 +1098,7 @@ TypeOK ==
     /\ suspended \in [Jobs -> BOOLEAN]
     /\ running   \in [Jobs -> 0..MaxCount]
     /\ jobDone   \in [Jobs -> BOOLEAN]
+    /\ nominalQuota \in QuotaValues
 
 \* The charged quota never exceeds the nominal quota.
 \* Origin: upstream intent for the charge at reservation: there is no
@@ -1062,7 +1109,11 @@ TypeOK ==
 \* purpose (Cache.addOrUpdateWorkloadWithoutLock: "Finished or deactivated
 \* workloads should not keep ClusterQueues in-use"), and issue #7480 calls deactivation a
 \* quota release. See the Controllers finding deactivation-frees-cache.
-QuotaSafety == Usage <= Quota
+\* With quota changes (QuotaValues), this rule does not hold: Kueue does
+\* not evict an admitted Workload when the quota goes below the usage
+\* (ChangeQuota). Then ReserveWithinQuota is the rule, and
+\* MCLifecycle.witness-over-quota.cfg shows the violation of QuotaSafety.
+QuotaSafety == Usage <= nominalQuota
 
 \* The running Pods never exceed the nominal quota, plus the quota that a
 \* scale-down of the elastic Job freed while its extra Pods still run
@@ -1081,8 +1132,24 @@ QuotaSafety == Usage <= Quota
 \* "One running Job pod is terminated"; PR #6395, issue #6384: the
 \* inadmissible Workloads move back to the heap at the scale-down, so that
 \* they can use the freed quota at once).
+\* After a decrease of the quota below the usage, the running Pods can
+\* exceed the new quota, but not the charged quota (Usage): the Pods
+\* above the quota belong to reservations from before the decrease.
+\* Without quota changes, Usage <= nominalQuota (QuotaSafety), so the
+\* second disjunct adds nothing. TLC evaluates the first disjunct first,
+\* so it computes Usage only when the first one is FALSE.
+\* Origin for the decrease: upstream intent: the integration test "Should
+\* reclaim quota only through preemption after nominal quota is reduced
+\* below usage" (PR #15620) reduces the nominal quota of a ClusterQueue
+\* from 4 to 1 CPU with 3 CPU in use, and checks that Kueue evicts no
+\* admitted Workload. PR #14598 (issue #13716) adds the same checks for
+\* other paths. The ClusterQueue event handler only updates the cache and
+\* requeues the inadmissible Workloads (ClusterQueueReconciler.Update).
+\* Issue #2678 calls this over-admission after a quota change.
 CapacitySafety ==
-    RunningPods <= Quota + SumOver([j \in Jobs |-> ScaleDownFreed(j)], Jobs)
+    LET freed == SumOver([j \in Jobs |-> ScaleDownFreed(j)], Jobs) IN
+    \/ RunningPods <= nominalQuota + freed
+    \/ RunningPods <= Usage + freed
 
 \* Pods run only while the quota of their Workload is charged, and only up
 \* to the admitted count. For a Job that is not elastic, the admitted
@@ -1187,6 +1254,12 @@ ElasticJobLemma(j) ==
     /\ \A i, k \in DOMAIN ElasticSlices :
            i < k /\ created[ElasticSlices[k]] => created[ElasticSlices[i]]
 
+\* The bound of the usage in IndInv: QuotaSafety, or with quota changes,
+\* the largest value of the quota. A reservation fits the current quota
+\* (Fits), and no other step raises the usage.
+UsageBound ==
+    IF QuotaChanges THEN Usage <= MaxOf(QuotaValues) ELSE QuotaSafety
+
 \* The part of IndInv after TypeOK. The extra conjuncts are lemmas that
 \* the proof needs. A deleted Workload without a reservation can have a
 \* done Job: Kueue removes the finalizer before it examines the Job
@@ -1199,7 +1272,7 @@ ElasticJobLemma(j) ==
 \* admission (PodMayStart, CanComplete), and RunOnlyWithinAdmission bounds
 \* the copy.
 IndBody ==
-    /\ QuotaSafety
+    /\ UsageBound
     /\ RunOnlyWithinAdmission
     /\ RunOnlyWhenAdmitted
     /\ ConditionsConsistent
@@ -1229,6 +1302,19 @@ IndInv == TypeOK /\ IndBody
 FinishedIsTerminal ==
     [][\A w \in Workloads :
           finished[w] => finished'[w] /\ (reserved'[w] => reserved[w])]_vars
+
+\* The usage rises only to a value within the current nominal quota: a
+\* new reservation fits the quota at the time of the reservation. So the
+\* usage exceeds the quota only with reservations from before a decrease
+\* of the quota. Without quota changes, this follows from QuotaSafety.
+\* Origin: upstream intent: the scheduler checks the fit against the
+\* quota in its cache snapshot, which the ClusterQueue event handler
+\* updates (ClusterQueueReconciler.Update, Cache.UpdateClusterQueue). The
+\* integration test "Should not evict admitted workloads after reducing
+\* ancestor cohort quota below usage" (PR #14598) checks that a new
+\* Workload stays pending while the usage is above the quota.
+ReserveWithinQuota ==
+    [][Usage' > Usage => Usage' <= nominalQuota']_vars
 
 \* An inactive Workload never gets a new reservation.
 \* Origin: upstream intent. Regression: issue #6711.

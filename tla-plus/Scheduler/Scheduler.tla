@@ -763,6 +763,7 @@ Patch(w) ==
 Contract == INSTANCE Lifecycle WITH
     Workloads        <- W,
     Quota            <- TotalQuota,
+    nominalQuota     <- TotalQuota,
     AdmissionChecks  <- FALSE,
     WorkloadDeletion <- FALSE,
     ElasticSlices    <- <<>>,

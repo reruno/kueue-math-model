@@ -248,6 +248,7 @@ vars        == <<parentVars, jobVars, caVars>>
 Contract == INSTANCE Lifecycle WITH
     Workloads        <- Parents,
     Quota            <- TotalQuota,
+    nominalQuota     <- TotalQuota,
     AdmissionChecks  <- FALSE,
     WorkloadDeletion <- FALSE,
     ElasticSlices    <- <<>>,

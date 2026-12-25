@@ -366,6 +366,7 @@ vars      == <<wlVars, retained, jobVars, schedVars, prioVars>>
 \* spec.parallelism of each Job is the count of its Workload.
 Contract == INSTANCE Lifecycle WITH
     Quota            <- TotalNominal,
+    nominalQuota     <- TotalNominal,
     WorkloadDeletion <- FALSE,
     ElasticSlices    <- IF Elastic = None THEN <<>> ELSE <<Elastic>>,
     active           <- [x \in Workloads |-> TRUE],

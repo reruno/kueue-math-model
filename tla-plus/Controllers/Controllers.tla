@@ -545,7 +545,7 @@ codeVars  == <<gone, dt, stopping, statusActive, terminating, schedVars, seen, c
 
 \* The contract. All its constants and variables have the same names here,
 \* so the refinement mapping is the identity on them.
-Contract == INSTANCE Lifecycle
+Contract == INSTANCE Lifecycle WITH nominalQuota <- Quota
 
 \* The AdmissionChecks whose states the model tracks (see Lifecycle!CheckNames).
 \* {} if the configuration uses the abstract check states of the

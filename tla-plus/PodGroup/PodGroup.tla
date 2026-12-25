@@ -280,6 +280,7 @@ Stopped == [g \in Workloads |-> ~started[g]]
 
 Contract == INSTANCE Lifecycle
                 WITH running <- RunCount, suspended <- Stopped,
+                     nominalQuota <- Quota,
                      jobDone <- groupDone, parallelism <- count,
                      \* The spec does not track the AdmissionCheck states
                      \* (the default CheckNames = {} of Lifecycle): the
