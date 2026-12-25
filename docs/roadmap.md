@@ -27,8 +27,9 @@ the current state.
 
 | Property | Kind | Rule |
 |---|---|---|
-| `QuotaSafety` | invariant | The charged quota never exceeds the nominal quota. |
-| `CapacitySafety` | invariant | The running Pods never exceed the nominal quota. |
+| `QuotaSafety` | invariant | The charged quota never exceeds the nominal quota. Only without quota changes. |
+| `CapacitySafety` | invariant | The running Pods never exceed the nominal quota, or the charged quota after a decrease of the quota. |
+| `ReserveWithinQuota` | step property | The charged quota rises only to a value within the current nominal quota. With quota changes, this replaces `QuotaSafety`. |
 | `RunOnlyWithinAdmission` | invariant | Pods run only while their quota is charged, up to the admitted count. |
 | `RunOnlyWhenAdmitted` | invariant | A Job runs only for an admitted Workload, or while Kueue stops it after an eviction. |
 | `ConditionsConsistent` | invariant | `Admitted` needs `QuotaReserved`; `QuotaReserved` and `status.admission` agree. `Finished` does not need a done Job: a permanent start failure sets `Finished` (reason `FailedToStart`). |
@@ -46,6 +47,24 @@ the current state.
 | `EvictionResetsChecks` | step property | Each eviction sets all AdmissionChecks to `Pending` (`ResetChecksOnEviction`). |
 | `RetryEvictsWorkload` | liveness | A reserved Workload with a `Retry` check is eventually evicted, unless the check changes. |
 | `RejectedDeactivates` | liveness | An active Workload with a `Rejected` check and a reservation or an eviction is eventually deactivated. |
+
+Quota changes (`QuotaValues`, default `{Quota}`): the variable
+`nominalQuota` is the nominal quota of the ClusterQueue now. A user, or a
+DynamicQuotaOrchestrator through `status.effectiveQuotas`, sets a value
+of `QuotaValues` at any time (`ChangeQuota`). `Fits` uses the current
+value. Kueue does not evict an admitted Workload when the quota goes
+below the usage: the ClusterQueue event handler only updates the cache
+and requeues the inadmissible Workloads (`ClusterQueueReconciler.Update`,
+the integration test "Should reclaim quota only through preemption after
+nominal quota is reduced below usage", PR #15620, and PR #14598). So
+`QuotaSafety` holds only without quota changes. The rules with quota
+changes are `ReserveWithinQuota` (a new reservation fits the current
+quota) and `CapacitySafety` (the running Pods stay within the nominal
+quota or within the charged quota). `IndInv` bounds the usage by the
+largest value of the quota (`UsageBound`). The configurations
+`MCLifecycle.quota.cfg`, `MCLifecycle.quota-liveness.cfg` and
+`MCLifecycle.inductive-quota.cfg` check it. The lower-level and feature
+specs keep the quota constant (`nominalQuota <- Quota`).
 
 A Job with an external controller (`ExternalJobs`, default `{}`): the
 Job has `spec.managedBy: kueue.x-k8s.io/multikueue`, so its Pods run in a
@@ -426,6 +445,15 @@ a time, from the top:
      LocalQueue.
    - The configurations with the stop policies do not track the check
      states, and the inductive check uses one Workload.
+   - The nominal quota of the ClusterQueue is constant
+     (`nominalQuota <- Quota`). `Lifecycle` models a change of the quota
+     (`ChangeQuota`). In `Controllers`, a change needs the quota in the
+     API server and in the scheduler cache (the ClusterQueue event handler
+     updates the cache), and the requeue of the inadmissible Workloads on
+     each change of the quota (`ClusterQueueReconciler.Update`,
+     `Manager.UpdateClusterQueue`). The new variable touches each step of
+     the spec, so it is not done yet. The feature specs also keep the
+     quota constant.
    - Without the stop policies and without the tracked check states,
      `UnreserveOnQueueStop` does not have the guard of the reconcile path
      (an active Workload without `DeactivationTarget`, or an evicted one).

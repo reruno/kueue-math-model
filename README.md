@@ -23,7 +23,7 @@ the Kueue code and to the
 
 | Level | Spec | State |
 |---|---|---|
-| 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks and their states (`Pending`, `Ready`, `Retry`, `Rejected`), job start and stop, Workload deletion. | Done. |
+| 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks and their states (`Pending`, `Ready`, `Retry`, `Rejected`), job start and stop, Workload deletion, changes of the nominal quota, Jobs with an external controller (MultiKueue). | Done. |
 | 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation, the AdmissionCheck states, the stop policies of the LocalQueue and the ClusterQueue. Refines the contract. | In progress: 18 open findings, 9 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater, the finish of the replaced slot, and the partial scale-up (gate `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`). Refines the contract. Later: partial preemption of slots, a second elastic Job. | In progress: 8 open findings of `ElasticJob` (E1 to E4, E6 to E9), 7 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt with the classical preemption targets of the shared module `PreemptionTargets` on the quota tree. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
@@ -272,8 +272,11 @@ copy.
 | `MCLifecycle.inductive-partial.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission | 74,116 start states | No error. |
 | `MCLifecycle.external.cfg` | 3 Workloads, quota 3, counts 1..2, with AdmissionChecks, the Job of `w1` has an external controller (`ExternalJobs <- OneExternal`), `Spec` | not measured yet | No error: the safety properties and `IndInv`. |
 | `MCLifecycle.inductive-external.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission, one Job with an external controller | not measured yet | No error. |
-| 23 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
-| 20 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. `witness-shrink-admission` shows a shrink of an admitted slot (`ShrinkAdmission`). `witness-external-complete` and `witness-external-rise` show the two copies of a Job with an external controller. |
+| `MCLifecycle.quota.cfg` | 3 Workloads, quota 3 at the start, counts 1..2, no AdmissionChecks, the quota changes to 1, 2 or 3 at any time (`QuotaValues <- QuotaOneToThree`), `Spec` | not measured yet | No error: `ReserveWithinQuota`, `CapacitySafety`, `IndInv` and the other safety properties, without `QuotaSafety`. |
+| `MCLifecycle.quota-liveness.cfg` | 2 Workloads, quota 1 or 2, with AdmissionChecks, `FairSpec` | not measured yet | No error: `EvictionCompletes`, `JobCompletionFreesQuota`, `DeactivationFreesQuota`. |
+| `MCLifecycle.inductive-quota.cfg` | 2 Workloads, quota 1 or 2, with AdmissionChecks | not measured yet | No error: `IndInv` is inductive. |
+| 24 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
+| 22 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. `witness-shrink-admission` shows a shrink of an admitted slot (`ShrinkAdmission`). `witness-external-complete` and `witness-external-rise` show the two copies of a Job with an external controller. `witness-over-quota` and `witness-pods-above-quota` show the usage and the Pods above the quota after a decrease. |
 
 `Controllers` (all open findings turned off in the correct configurations):
 
@@ -623,7 +626,8 @@ finding: `witness-lost-worker` shows it.
   `TASTopologySpreading` (Alpha, off) as a constant. `docs/tas.md` lists
   the TAS gates in and out of the model.
 - **Configuration:** one ClusterQueue, one ResourceFlavor, one resource, no
-  Cohort, no TAS, no MultiKueue. `MultiKueue` has a manager and two
+  Cohort, no TAS, no MultiKueue. Only `Lifecycle` changes the nominal
+  quota (`QuotaValues`); the other specs keep it constant. `MultiKueue` has a manager and two
   workers, each with its own ClusterQueue (`docs/multikueue.md`). `TAS` has one TAS ResourceFlavor with
   racks, blocks and nodes (`docs/tas.md`). `Scheduler` has Cohorts and more than one
   ResourceFlavor (`docs/scheduler.md`). `ConcurrentAdmission` has two
