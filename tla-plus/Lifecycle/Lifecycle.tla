@@ -193,6 +193,16 @@ PendingChecks == [c \in Checks |-> "Pending"]
 \* (ExternalJobs <- [Lifecycle] ManagerJobs).
 ExternalJobs == {}
 
+\* Jobs that can get a terminal condition with zero active Pods. For
+\* example, Pod.Finished can report failure for an unretriable group
+\* whose Pods failed before they ran. PodGroup enables this event.
+JobsThatCanEndWithoutRunning == {}
+
+\* Jobs whose owner object can disappear. PodGroup enables this event
+\* for single Pods. It models the disappearance separately from the
+\* Workload finish (OwnerNotFound).
+DeletableJobs == {}
+
 \* The values of the nominal quota that a user or a DynamicQuotaOrchestrator
 \* can set (ChangeQuota). By default, {Quota}: the quota does not change.
 \* A configuration with quota changes replaces this operator
@@ -907,6 +917,23 @@ JobComplete(j) ==
     /\ running' = [running EXCEPT ![j] = 0]
     /\ UNCHANGED <<wlVars, suspended, parallelism, nominalQuota>>
 
+\* A terminal Job with no active Pods keeps its Workload until the job
+\* reconciler sets Finished or removes a deleted Workload.
+JobEndsDrained(j) ==
+    /\ j \in Jobs /\ ~jobDone[j] /\ running[j] = 0
+    /\ jobDone' = [jobDone EXCEPT ![j] = TRUE]
+    /\ UNCHANGED <<wlVars, suspended, running, parallelism, nominalQuota>>
+
+\* The Job ends when no Pod runs.
+JobEndsWithoutRunning(j) ==
+    /\ j \in JobsThatCanEndWithoutRunning
+    /\ JobEndsDrained(j)
+
+\* The API server removes the Job. Its Workload can still hold quota.
+JobDeleted(j) ==
+    /\ j \in DeletableJobs
+    /\ JobEndsDrained(j)
+
 -----------------------------------------------------------------------------
 (* The steps of the elastic Jobs                                           *)
 
@@ -1014,6 +1041,7 @@ DisruptionStep(w) ==
     \/ Deactivate(w) \/ Reactivate(w) \/ FailToStart(w)
     \/ StopJob(w) \/ PodStop(w) \/ PodFail(w) \/ ReleaseAfterEviction(w)
     \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
+    \/ JobEndsWithoutRunning(w) \/ JobDeleted(w)
     \/ \E c \in Checks, s \in CheckStates : SetCheckState(w, c, s)
     \/ ResetRetryChecks(w) \/ ResetChecksOfInactive(w)
 
@@ -1291,7 +1319,8 @@ UsageBound ==
 \* with an external controller, the lemma keeps only the stopped Job: the
 \* copy of status.active and the terminal condition can come before the
 \* admission (PodMayStart, CanComplete), and RunOnlyWithinAdmission bounds
-\* the copy.
+\* the copy. A Job that can end with zero active Pods, or can disappear,
+\* can be done without an admitted or deleted Workload.
 IndBody ==
     /\ UsageBound
     /\ RunOnlyWithinAdmission
@@ -1304,7 +1333,8 @@ IndBody ==
                /\ suspended[w] \/ jobDone[w]
                /\ w \notin ExternalJobs =>
                       /\ running[w] = 0
-                      /\ jobDone[w] => deleting[w]
+                      /\ jobDone[w] =>
+                             deleting[w] \/ w \in JobsThatCanEndWithoutRunning \/ w \in DeletableJobs
     /\ \A j \in Jobs :
         /\ JobDoneLemma(j)
         /\ DrainLemma(j)

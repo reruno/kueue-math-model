@@ -56,6 +56,9 @@ TwoChecks == {"ac1", "ac2"}
 \* These configurations name the Workloads with strings.
 OneExternal == {"w1"}
 
+\* The single Job in the terminal event configurations.
+OneJob == {"w1"}
+
 \* The configurations with quota changes replace QuotaValues with one of
 \* these: a user or a DynamicQuotaOrchestrator can set each value at any
 \* time (ChangeQuota).
@@ -82,6 +85,12 @@ CanStartWhenReserved(w) == reserved[w] /\ ~evicted[w]
 \* The scheduler also considers inactive Workloads (issue #6711).
 \* MCLifecycle.broken-reserve-inactive.cfg: InactiveNeverReserved must fail.
 SchedulableEvenIfInactive(w) == TRUE
+
+\* A Job can end or disappear while it still has active Pods.
+BrokenJobEndsDrained(j) ==
+    /\ j \in Jobs /\ ~jobDone[j]
+    /\ jobDone' = [jobDone EXCEPT ![j] = TRUE]
+    /\ UNCHANGED <<wlVars, suspended, running, parallelism, nominalQuota>>
 
 \* A lemma of IndInv that a broken inductive configuration removes:
 \* AdmissionLemma, JobDoneLemma or DrainLemma <- NoLemma. TLC must find a
@@ -221,6 +230,10 @@ NotAllFinished == ~Done
 
 \* The Job controller completes a Job that Kueue suspended.
 NoSuspendedJobCompletes == ~\E w \in Workloads : suspended[w] /\ jobDone[w]
+
+\* A Job ends before the scheduler reserves quota for its Workload.
+NoJobEndsBeforeReservation ==
+    ~\E j \in Jobs : jobDone[j] /\ ~reserved[j] /\ ~evicted[j] /\ ~finished[j]
 
 \* The Job of an admitted Workload cannot start, and the job reconciler
 \* sets Finished without a done Job.
