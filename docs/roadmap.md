@@ -636,6 +636,49 @@ Not done yet:
 - The informer lag of the node controller and the ungater (a TAS spec
   that extends `Controllers`).
 
+### Level 3: Pod groups (in progress)
+
+`tla-plus/PodGroup/PodGroup.tla` models the plain Pod group integration.
+`docs/pod-group.md` explains the abstraction, the mapping to the contract
+and to the code, and the limits. The spec refines the contract directly:
+the group Workload is the contract Workload, and the Pods of the group
+are the contract Job. The contract does not change. Two history variables
+(`started`, `groupDone`) map the Pods to `suspended` and `jobDone` of the
+contract.
+
+What the spec has:
+
+- The Pods of each group as counts of 16 states (phase, deletion, the
+  finalizer `kueue.x-k8s.io/managed`, the gate `kueue.x-k8s.io/admission`).
+- The creation of the group Workload when the group has its total count
+  of Pods, with the cleanup before it.
+- `FindMatchingWorkloads`: the excess Pods (the order of
+  `sortActivePods` as ranks) and the replaced inactive Pods.
+- `Run` (ungating of the kept Pods), the eviction stop and the release
+  that waits for the running Pods (`Pod.IsActive`), the finish
+  (`Pod.Finished`, `Pod.Finalize`), the Workload deletion, and the
+  finalization of a group whose Pods are all deleting
+  (`FinalizeTerminatingPodGroups`).
+- The properties `UngatedWithinCount`, `UngateOnlyWhenAdmitted`,
+  `FinalizersReleased` and `WorkloadCreated`, and all contract
+  properties.
+
+The open finding PG1 and the model limits are in the header of
+`PodGroup.tla`.
+
+Not done yet:
+
+- Single Pods (a separate Workload for each Pod, `IsActive` always
+  false).
+- Serving groups, fast admission, unretriable groups, several roles.
+- ReclaimablePods. It needs a change of the contract: the charge becomes
+  `admission - reclaimable` (an open question in `docs/pod-group.md`).
+- The grace period of a terminating Pod (`PodActivity`). It needs a
+  decision about `CapacitySafety` for Pods that are stuck in Terminating
+  (an open question in `docs/pod-group.md`).
+- The informer lag and the expectations of the excess Pods (a spec that
+  extends `Controllers`).
+
 ## Quality checks for each spec
 
 Each spec has these configurations. `make check-full` runs all of them.
