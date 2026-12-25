@@ -330,7 +330,7 @@ TRACE        := $(CURDIR)/bin/trace
 
 # TRACE_COVER=1 also measures the statement coverage of COVER_PKGS (Go
 # coverage blocks) and writes $(TRACE_OUT)/cover.out and cover.txt.
-COVER_PKGS ?= sigs.k8s.io/kueue/pkg/controller/jobframework,sigs.k8s.io/kueue/pkg/controller/jobs/job,sigs.k8s.io/kueue/pkg/controller/core,sigs.k8s.io/kueue/pkg/scheduler,sigs.k8s.io/kueue/pkg/workload
+COVER_PKGS ?= sigs.k8s.io/kueue/pkg/controller/jobframework,sigs.k8s.io/kueue/pkg/controller/jobs/job,sigs.k8s.io/kueue/pkg/controller/jobs/pod,sigs.k8s.io/kueue/pkg/controller/core,sigs.k8s.io/kueue/pkg/scheduler,sigs.k8s.io/kueue/pkg/workload
 TRACE_COVER_FLAGS = $(if $(filter 1,$(TRACE_COVER)),-coverpkg=$(COVER_PKGS) -coverprofile=$(TRACE_OUT)/cover.out)
 
 trace: trace-run trace-check
