@@ -667,17 +667,22 @@ What the spec has:
   (`Pod.Finished`, `Pod.Finalize`), the Workload deletion, and the
   finalization of a group whose Pods are all deleting
   (`FinalizeTerminatingPodGroups`).
+- Single Pods (the constant `Singles`): a Workload for each Pod,
+  `Pod.IsActive` always false, the parked Workload
+  (`SkipReassignmentForPodOwnedWorkloads`), the finalizer of a deleted
+  Pod, and the orphan finish (`FinishOrphanedWorkloads`).
 - The properties `UngatedWithinCount`, `UngateOnlyWhenAdmitted`,
-  `FinalizersReleased` and `WorkloadCreated`, and all contract
+  `FinalizersReleased`, `WorkloadCreated`, `DeletedSingleNotRequeued`,
+  `StoppedSingleFinishes` and `PodCapacitySafety`, and all contract
   properties.
 
-The open finding PG1 and the model limits are in the header of
+The open findings PG1 and PG2 and the model limits are in the header of
 `PodGroup.tla`.
 
 Not done yet:
 
-- Single Pods (a separate Workload for each Pod, `IsActive` always
-  false).
+- The user deletes a single Pod. It needs a contract step for the
+  deletion of a Job (an open question in `docs/pod-group.md`).
 - Serving groups, fast admission, unretriable groups, several roles.
 - ReclaimablePods. It needs a change of the contract: the charge becomes
   `admission - reclaimable` (an open question in `docs/pod-group.md`).

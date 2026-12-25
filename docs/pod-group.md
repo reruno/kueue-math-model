@@ -58,6 +58,32 @@ The disruptions and their cleanup:
   removes their finalizer (`FinalizeTerminatingGroup`,
   `FinalizeTerminatingPodGroups`).
 
+### Single Pods
+
+A single Pod has the label `kueue.x-k8s.io/queue-name` but no group
+label. Kueue makes one Workload with count 1 for it. The constant
+`Singles` names the Workloads of single Pods. The code path is not the
+path of a group of count 1:
+
+- `Pod.IsActive` is always `FALSE` for a single Pod, because `Pod.Load`
+  returns before it lists the Pods. So `reconcileEvicted` deletes the Pod
+  (`StopPod`) and releases the quota in the same reconcile
+  (`ReleaseAfterEviction`). The model variable `stopping` keeps the two
+  writes together: no other step of the job reconciler comes between them.
+- `clearAdmissionAfterEviction` sets `Requeued=False` for a Workload that
+  a single Pod owns (`SkipReassignmentForPodOwnedWorkloads`), when the Pod
+  is not gated. The queue does not take the Workload again (`parked`).
+- `Pod.Finished` is true when the Pod is Succeeded or Failed. One Failed
+  Pod finishes the Workload.
+- `Pod.Stop` never removes the finalizer of a single Pod. When the Pod is
+  deleting, `Pod.Load` returns `ShouldFinalize`, and the job reconciler
+  removes the finalizer (`FinalizeDeletedSingle`).
+- When the Pod is gone, `finalizeWorkloads` finishes the Workload with the
+  reason `OwnerNotFound` (`FinishOrphan`, gate `FinishOrphanedWorkloads`),
+  and removes the finalizer of a deleted Workload (`RemoveWorkload`).
+- The single Pod has no excess Pods, no replaced Pods and no
+  `FinalizeTerminatingGroup`.
+
 ## The abstraction
 
 The spec does not name each Pod. Each Pod has a phase, a
@@ -96,6 +122,12 @@ after an eviction needs a group that is not finished (`PastFinishedJob`).
 | `suspended` | `~started`: a history variable. The first ungated Pod of an admission starts the group (`StartJob`). The model step `StopDone` stops it (`StopJob`), after the job reconciler deleted all ungated Pods that do not end. |
 | `jobDone` | `groupDone`: a history variable. It becomes `TRUE` when the group is finished for the first time (`JobComplete`). |
 | `parallelism` | The total count. The spec has no partial admission. |
+| `finished` | `CFinished`: `finished /\ groupDone`. The orphan finish of a single Pod (`FinishOrphan`) is not a contract step: the contract has no Job deletion. The contract sees the Workload as parked and pending (open question 4). |
+
+For a single Pod, `running` counts only the Pods that are not deleting
+(`CountedRunning`). A deleted single Pod that still runs is out of the
+contract, as a terminating Pod of a batch/v1 Job is. The model
+requirement `PodCapacitySafety` counts it (finding PG2).
 
 The Workload object does not exist before `CreateWorkload` and after
 `RemoveWorkload` (`exists`). For the contract, the Workload is pending
@@ -118,6 +150,8 @@ themselves, so that TLC checks them against the contract (see rule 3 of
 | `MarkFinished`, `FinalizeFinished` | `JobReconciler.reconcileFinishedJob`, `JobReconciler.reconcileFinishedWorkload`, `Pod.Finished`, `Pod.Finalize` |
 | `DeletionStop`, `DeletionFinalize`, `RemoveWorkload` | `JobReconciler.reconcileDeletedWorkload`, `Pod.Stop`, `Pod.shouldFinalizeNow`, `workload.RemoveFinalizer` |
 | `FinalizeTerminatingGroup` | `Pod.Load`, `JobReconciler.finalize`, `Pod.Finalize` |
+| `FinalizeDeletedSingle` | `Pod.Load`, `JobReconciler.finalize`, `JobReconciler.finalizeJob`, `Pod.Finalize` |
+| `FinishOrphan` | `JobReconciler.finalizeWorkloads`, `workload.FinishOrphanedWorkload` |
 
 The `@code` fields in the spec name each function. `make lint` checks
 them against the pinned ref.
@@ -129,10 +163,12 @@ The defaults of the ref. `FinalizeTerminatingPodGroups`,
 `DeclareWorkloadFailureOnUnretriablePodGroups`,
 `PodGroupValidateTotalCountAnnotation` and
 `SkipReassignmentForPodOwnedWorkloads` are Beta and on.
+`FinishOrphanedWorkloads` is Beta and on.
 `FastQuotaReleaseInPodIntegration` is Alpha and off. The spec models
-`FinalizeTerminatingPodGroups` (on). The other gates change only cases
-that the spec does not have: a foreign Workload, an unretriable group, a
-bad annotation, and a single Pod.
+`FinalizeTerminatingPodGroups`, `SkipReassignmentForPodOwnedWorkloads`
+and `FinishOrphanedWorkloads` (on). The other gates change only cases
+that the spec does not have: a foreign Workload, an unretriable group and
+a bad annotation.
 
 ## The properties
 
@@ -143,7 +179,10 @@ bad annotation, and a single Pod.
 | `FinalizersReleased` | liveness (`FairSpec`) | After the Workload is finished or deleted, no Pod of the group keeps the finalizer. | `broken-no-finalize` (`BrokenFinalizesFinished`) |
 | `WorkloadCreated` | liveness (`FairSpec`) | A group that keeps the total count of Pods gets a Workload. | `broken-no-workload` (`BrokenHasAllPods`) |
 | `Progress` | liveness (`ProgressSpec`) | Without disruptions, every group finishes, also when the groups compete for quota. | none (a model assumption) |
-| `IndInv` | inductive invariant | The contract `IndBody`, `UngatedWithinCount`, and the lemmas `WorkloadLemma` and `PodLemma`. | `broken-inductive-lemma` (`BrokenPodLemma`) |
+| `DeletedSingleNotRequeued` | invariant | The scheduler does not reserve quota again for the Workload of a single Pod that Kueue stopped (Origin: the comment of `clearAdmissionAfterEviction`). | `broken-single-requeue` (`BrokenInQueue`) |
+| `StoppedSingleFinishes` | liveness (`FairSpec`) | A parked Workload of a single Pod becomes finished or gone. Without it, the Workload stays parked for ever. | `broken-single-orphan` (`BrokenCanFinishOrphan`) |
+| `PodCapacitySafety` | invariant | The running Pods, also the deleted ones that still run, never exceed the quota (a model requirement). | `finding-single-terminating` (finding PG2) |
+| `IndInv` | inductive invariant | The contract `IndBody`, `UngatedWithinCount`, `DeletedSingleNotRequeued`, and the lemmas `WorkloadLemma`, `PodLemma` and `SingleLemma`. | `broken-inductive-lemma` (`BrokenPodLemma`) |
 
 The contract properties: `ContractSpec`, the contract invariants, the step
 properties of the contract, and the liveness properties
@@ -155,8 +194,15 @@ The witnesses show that TLC reaches each important scenario:
 `witness-excess-pods` (a group has more active Pods than its count),
 `witness-readmission` (a new admission runs a new Pod while a deleted Pod
 of the earlier admission keeps the finalizer), `witness-workload-removed`
-(the API server removes a deleted Workload) and `witness-finalized-finish`
-(Kueue removes the finalizers of a finished group).
+(the API server removes a deleted Workload), `witness-finalized-finish`
+(Kueue removes the finalizers of a finished group),
+`witness-single-orphan` (Kueue finishes the Workload of a stopped single
+Pod with `OwnerNotFound`) and `witness-single-failed` (a Failed single Pod
+finishes its Workload).
+
+The configurations `single`, `mixed`, `single-liveness` and
+`inductive-single` check the single Pods. `mixed` has a group and a single
+Pod together. `progress` has two groups and one single Pod.
 
 ## The open findings
 
@@ -171,6 +217,18 @@ of `Job.Stop` while `status.active > 0`. A Pod group has no such write, so
 Kubernetes does not block PG1. The draft report is
 `findings/2026-12-25-podgroup-workload-deletion.md`.
 
+| # | Finding configuration | Trace (sequence of events) | Rule that fails |
+|---|---|---|---|
+| PG2 | `finding-single-terminating` | The single Pod of s1 runs. The scheduler evicts s1. In one reconcile, the job reconciler deletes the Pod and releases the quota, because `Pod.IsActive` is `FALSE` for a single Pod. The scheduler admits s2, and its Pod runs while the deleted Pod of s1 still runs. | `PodCapacitySafety` (model requirement) |
+
+PG2 is the same class as finding 7 of `Controllers` (the quota is free
+while the Pods of an evicted Job terminate). For a single Pod, Kueue does
+not wait at all: `Pod.IsActive` is `FALSE` also before the grace period
+ends. The contract rule `CapacitySafety` does not count a deleted single
+Pod, so the correct configurations check `PodCapacitySafety` only in
+`finding-single-terminating`. The draft report is
+`findings/2026-12-25-podgroup-single-terminating.md`.
+
 ## The limits
 
 The header of `PodGroup.tla` lists the model limits. The most important
@@ -179,10 +237,10 @@ ones:
 1. Batch groups with one role only. No serving groups, no fast admission,
    no unretriable groups, no partial admission, no TAS, no prebuilt
    Workload, no owner (StatefulSet, LeaderWorkerSet).
-2. Single Pods are out of scope. A group of count 1 is not a single Pod: a
-   single Pod is never active (`Pod.IsActive`), its Workload is finished
-   when the Pod ends, and Kueue removes its finalizer only with the
-   Workload.
+2. Single Pods: the user does not delete a single Pod, because the
+   contract has no Job deletion (open question 4). A parked Workload stays
+   parked after a reactivation. No prebuilt Workload and no Deployment or
+   ReplicaSet owner.
 3. ReclaimablePods: the Succeeded Pods of a running group still use the
    quota. In Kueue, `reconcileReclaimablePods` frees it. The contract has
    no reclaimable Pods (limit 1 of `Lifecycle`).
@@ -210,3 +268,14 @@ ones:
 3. Is PG1 the intended behavior? The same question as finding 8 of
    `Controllers`: the contract requirement for the deletion is a model
    requirement by analogy with the eviction.
+4. A contract change for the deletion of a Job: Kueue finishes the
+   Workload of a single Pod that is gone (`FinishOrphan`, reason
+   `OwnerNotFound`), also when the Pod never ran. `Lifecycle` has no step
+   for this: `JobComplete` needs running Pods, and `MarkFinished` needs
+   `jobDone`. The spec hides the orphan finish from the contract
+   (`CFinished`). This is sound only because the Workload is parked
+   without a reservation (`SingleLemma`). A step `JobDeleted` in
+   `Lifecycle` (the Job is gone, `jobDone` and `running = 0`) would let
+   the spec map the finish directly, and also allow the user to delete a
+   single Pod. `Lifecycle` belongs to another track, so this spec does not
+   change it.
