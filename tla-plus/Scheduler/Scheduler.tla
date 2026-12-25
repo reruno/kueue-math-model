@@ -22,10 +22,10 @@
 (*   - partial admission (gate PartialAdmission, Beta, on): a PodSet with  *)
 (*     a minCount gets a smaller count if the full count cannot fit        *)
 (*     (the binary search of PodSetReducer);                               *)
-(*   - the decision NoFit, Fit or Preempt. The choice of the preemption    *)
-(*     targets belongs to the Preemption spec. Here, a preemption target   *)
-(*     set is any minimal set of candidates that makes the request fit     *)
-(*     (model limit 2).                                                    *)
+(*   - the decision NoFit, Fit or Preempt. The preemption targets come     *)
+(*     from the classical target search of Kueue (PreemptionTargets, also  *)
+(*     used by the Preemption spec) on the quota tree of this spec (model  *)
+(*     limit 2).                                                           *)
 (*                                                                         *)
 (* Abstraction (why this level):                                           *)
 (*   - A scheduling cycle is one atomic step. The scheduler reads a        *)
@@ -60,12 +60,18 @@
 (*   1. One resource, one PodSet, one resource group: one Pod uses one     *)
 (*      unit of quota of its flavor. All ClusterQueues list the flavors    *)
 (*      in the same order (Setup.flavors).                                 *)
-(*   2. The preemption targets are any minimal set of candidates that      *)
-(*      makes the request fit. The candidate rules are a superset of the   *)
-(*      classical rules (Candidate): no fair sharing, no thresholds, no    *)
-(*      partial preemption. A trace that needs a target must be checked    *)
-(*      against the real rules. The scheduler issues the evictions; this   *)
-(*      spec has the generic Evict step of the contract instead.           *)
+(*   2. The preemption targets come from the classical search              *)
+(*      (PreemptionTargets): the hierarchical classes of the ClusterQueues *)
+(*      (collectHierarchicalReclaimCQs), the candidate order, the attempts *)
+(*      with and without borrowing, the bucket checks and the fill-back.   *)
+(*      The model has no timestamps, so every order of the candidates with *)
+(*      the same key is possible. Not modeled: fair sharing, the           *)
+(*      maxPriorityThreshold of borrowWithinCohort, the policy             *)
+(*      LowerOrNewerEqualPriority, partial preemption and priority         *)
+(*      changes (the Preemption spec has them for one Cohort level). The   *)
+(*      oracle and the final targets of an entry use the same order. The   *)
+(*      scheduler issues the evictions; this spec has the generic Evict    *)
+(*      step of the contract instead.                                      *)
 (*   3. The heads: any non-empty set of queued Workloads with at most one  *)
 (*      for each ClusterQueue. This is a superset of the queue orders      *)
 (*      (BestEffortFIFO, StrictFIFO, the inadmissible lists). The order of *)
@@ -341,12 +347,142 @@ LowestSubtree(u, c, f, val) ==
     THEN <<0, Parent(c) # NoParent>>
     ELSE Climb(u, Parent(c), f, val - LocalAvailable(u, c, f))
 
+\* The state that the snapshot operators read besides the snapshot: the
+\* cache entries and the Evicted condition. The operators with the suffix
+\* In take it as an argument, so that the target search of
+\* PreemptionTargets can use them (Classic).
+SchedEnv == [grant |-> grant, flavor |-> flavor, evicted |-> evicted]
+
 \* The snapshot without the usage of the Workloads in S.
-SimRemove(sn, S) ==
+\* @code: pkg/cache/scheduler.Snapshot.SimulateWorkloadRemoval
+SimRemoveIn(e, sn, S) ==
     [u    |-> [c \in CQs |-> [f \in Flavors |->
-                 sn.u[c][f] - SumOver(grant, {v \in S \ sn.gone :
-                                                QueueOf(v) = c /\ flavor[v] = f})]],
+                 sn.u[c][f] - SumOver(e.grant, {v \in S \ sn.gone :
+                                                  QueueOf(v) = c /\ e.flavor[v] = f})]],
      gone |-> sn.gone \cup S]
+
+SimRemove(sn, S) == SimRemoveIn(SchedEnv, sn, S)
+
+-----------------------------------------------------------------------------
+(* The target search of the classical algorithm (PreemptionTargets), with  *)
+(* the quota tree of this spec. A search p is a record: the preemptor w,   *)
+(* the flavor f and the count n that need preemption. One resource and one *)
+(* PodSet: the flavor f is the only flavor resource that needs preemption. *)
+
+\* The ancestors of the node n, from its parent to the root
+\* (PathParentToRoot).
+RECURSIVE PathUp(_)
+PathUp(n) == IF Parent(n) = NoParent THEN <<>> ELSE <<Parent(n)>> \o PathUp(Parent(n))
+
+Path == [n \in Nodes |-> PathUp(n)]
+
+\* The position of the node a in the sequence s.
+PosIn(s, a) == CHOOSE i \in DOMAIN s : s[i] = a
+
+\* The position in Path[c] of the lowest common ancestor of the
+\* ClusterQueues c and d; 0 if they are in different trees.
+LcaPos(c, d) ==
+    LET I == {i \in DOMAIN Path[c] : Path[c][i] \in Range(Path[d])}
+    IN  IF I = {} THEN 0 ELSE CHOOSE i \in I : \A k \in I : i <= k
+
+Lca == [c \in CQs |-> [d \in CQs |-> LcaPos(c, d)]]
+
+\* The node n uses more than its subtree quota of f in the snapshot usage u
+\* (it is not IsWithinNominalInResources).
+\* @code: pkg/cache/scheduler.IsWithinNominalInResources
+OverNominal(u, n, f) == SQ[n][f] < NodeUsage(u, n, f)
+
+\* The ClusterQueue d and each Cohort on its path below the ancestor a use
+\* more than their quota of f.
+BelowOver(u, d, a, f) ==
+    /\ OverNominal(u, d, f)
+    /\ \A k \in 1..(PosIn(Path[d], a) - 1) : OverNominal(u, Path[d][k], f)
+
+RECURSIVE AdvAt(_, _, _, _, _)
+\* The hierarchical advantage and the remaining request of the search for
+\* n of f from the ClusterQueue c, after the first i ancestors of c. The
+\* advantage starts with the fit in the quota of c, and it stays once an
+\* ancestor fits the remaining request (QuantitiesFitInQuota). The result
+\* is a pair.
+\* @code: pkg/cache/scheduler.QuantitiesFitInQuota
+AdvAt(u, c, f, n, i) ==
+    IF i = 0 THEN <<SQ[c][f] >= u[c][f] + n, Max(0, n - LocalAvailable(u, c, f))>>
+    ELSE LET prev == AdvAt(u, c, f, n, i - 1)
+             a    == Path[c][i]
+         IN  <<prev[1] \/ SQ[a][f] >= NodeUsage(u, a, f) + prev[2],
+               Max(0, prev[2] - LocalAvailable(u, a, f))>>
+
+\* The class of the ClusterQueue of the candidate t for the search p in
+\* the snapshot S0. The walk goes from the parent of the preemptor
+\* ClusterQueue c to the root. At each ancestor, it collects the
+\* ClusterQueues of the subtree that use more than their quota, through
+\* Cohorts that use more than their quota, and it skips the subtree of the
+\* previous ancestor. So the ClusterQueue d of t is collected at the
+\* lowest common ancestor of c and d. Its class is "hierarchy" if p has
+\* the advantage before this ancestor, else "priority".
+\* @code: pkg/scheduler/preemption/classical.collectSameQueueCQ
+\* @code: pkg/scheduler/preemption/classical.collectHierarchicalReclaimCQs
+\* @code: pkg/scheduler/preemption/classical.collectSubtreeCQs
+ClassIn(e, p, t, S0) ==
+    LET c == QueueOf(p.w)
+        d == QueueOf(t)
+        i == Lca[c][d]
+    IN  IF d = c THEN "same"
+        ELSE IF i = 0 \/ Setup.reclaim[c] = "Never" THEN "none"
+        ELSE IF ~BelowOver(S0.u, d, Path[c][i], p.f) THEN "none"
+        ELSE IF AdvAt(S0.u, c, p.f, p.n, i - 1)[1] THEN "hierarchy"
+        ELSE "priority"
+
+\* The bucket of the ClusterQueue of t is still valid in the snapshot S:
+\* the ClusterQueue and each Cohort below the lowest common ancestor still
+\* use more than their quota.
+\* @code: pkg/scheduler/preemption/classical.isAnyNodeBelowAncestorWithinNominal
+BucketValidIn(e, p, t, S0, S) ==
+    LET c == QueueOf(p.w)
+        d == QueueOf(t)
+    IN  BelowOver(S.u, d, Path[c][Lca[c][d]], p.f)
+
+\* The preemptor fits in the snapshot S: n is available to its
+\* ClusterQueue, and if the attempt does not allow borrowing (b = FALSE),
+\* the ClusterQueue does not borrow with n more.
+\* @code: pkg/scheduler/preemption.workloadQuotaFits
+QuotaFitsIn(e, p, S, b) ==
+    LET c == QueueOf(p.w) IN
+    /\ b \/ ~BorrowingWith(S.u, c, p.f, p.n)
+    /\ p.n <= Available(S.u, c, p.f)
+
+\* The search of the classical algorithm with the rules of this spec. The
+\* preemption policies come from Setup. Setup has no maxPriorityThreshold
+\* and no LowerOrNewerEqualPriority policy, so the ranks do not matter.
+Classic == INSTANCE PreemptionTargets WITH
+    Workloads         <- W,
+    Preemptor         <- LAMBDA p : p.w,
+    CQOf              <- QueueOf,
+    RankOf            <- LAMBDA w : 0,
+    WithinCQPolicyOf  <- LAMBDA c : IF Setup.withinCQ[c] THEN "LowerPriority" ELSE "Never",
+    ReclaimPolicyOf   <- LAMBDA c : Setup.reclaim[c],
+    BorrowPolicyOf    <- LAMBDA c : IF Setup.borrowWithin[c] THEN "LowerPriority" ELSE "Never",
+    BorrowThresholdOf <- LAMBDA c : {},
+    PrioOf            <- LAMBDA e, w : Prio(w),
+    IsEvicted         <- LAMBDA e, w : e.evicted[w],
+    InSnap            <- LAMBDA e, p, t, S : e.grant[t] > 0 /\ t \notin S.gone /\ e.flavor[t] = p.f,
+    Class             <- ClassIn,
+    BucketValid       <- BucketValidIn,
+    QuotaFits         <- QuotaFitsIn,
+    Without           <- SimRemoveIn,
+    UnderNominal      <- LAMBDA e, p, S0 : Setup.nominal[QueueOf(p.w)][p.f] > S0.u[QueueOf(p.w)][p.f],
+    env               <- SchedEnv
+
+\* The target sets of the classical search for n Pods of w in the flavor f,
+\* one for each order of the candidates; {} in the set means no targets.
+\* @code: pkg/scheduler/preemption.Preemptor.getTargets
+\* @code: pkg/scheduler/preemption.classicalPreemptionStrategy
+\* @code: pkg/scheduler/preemption/classical.classifyPreemptionVariant
+\* @code: pkg/scheduler/preemption/classical.newCacheCandidateIterator
+\* @code: pkg/scheduler/preemption/classical.cacheCandidateIterator.advanceToEligible
+\* @code: pkg/scheduler/preemption.PreemptionStrategy.searchTargets
+\* @code: pkg/scheduler/preemption.fillBackWorkloads
+TargetSets(sn, w, f, n) == Classic!TargetSets([w |-> w, f |-> f, n |-> n], sn)
 
 -----------------------------------------------------------------------------
 (* The flavor assigner (pkg/scheduler/flavorassigner).                     *)
@@ -360,47 +496,22 @@ ReclaimM  == 3
 FitM      == 4
 PreemptModes == {PreemptM, ReclaimM}
 
-\* The ClusterQueue d borrows f in the snapshot usage u.
-Borrows(u, d, f) == NodeUsage(u, d, f) > Setup.nominal[d][f]
-
-\* v can be a preemption target for w in the flavor f (model limit 2). A
-\* candidate is in the cache and in the same tree, also when it is
-\* already evicted (the candidates list the evicted Workloads first).
-Candidate(sn, w, v, f) ==
-    LET c == QueueOf(w)
-        d == QueueOf(v)
-    IN  /\ v # w /\ InCache(v) /\ v \notin sn.gone /\ flavor[v] = f
-        /\ RootOf(d) = RootOf(c)
-        /\ IF d = c
-           THEN Setup.withinCQ[c] /\ Prio(v) < Prio(w)
-           ELSE \/ Setup.reclaim[c] = "Any" /\ Borrows(sn.u, d, f)
-                \/ Setup.reclaim[c] = "LowerPriority" /\ Borrows(sn.u, d, f)
-                   /\ Prio(v) < Prio(w)
-                \/ Setup.borrowWithin[c] /\ Prio(v) < Prio(w)
-
-\* The minimal target sets for n Pods of w in f: the request fits after
-\* their removal, and not after the removal of a smaller set.
-TargetSets(sn, w, f, n) ==
-    LET cs     == {v \in W : Candidate(sn, w, v, f)}
-        Fit(T) == n <= Available(SimRemove(sn, T).u, QueueOf(w), f)
-    IN  {T \in SUBSET cs : T # {} /\ Fit(T) /\ \A x \in T : ~Fit(T \ {x})}
-
 \* An assignment: the flavor, the Pod count, the mode, the borrowing level
 \* and the preemption targets.
 Asg(w, f, n, m, b, T) == [w |-> w, f |-> f, n |-> n, mode |-> m, borrow |-> b, targets |-> T]
 
 \* The result of the preemption oracle for the flavor f
-\* (PreemptionOracle.SimulatePreemption). strict: only the
-\* withinClusterQueue policy applies, and no candidates give NoFit.
+\* (PreemptionOracle.SimulatePreemption): one result for each order of the
+\* candidates. strict: no targets give NoFit, not NoCandidates (the call
+\* for canPreemptWithinClusterQueue).
 \* @code: pkg/scheduler/preemption.PreemptionOracle.SimulatePreemption
 Oracle(sn, w, f, n, strict) ==
-    LET c  == QueueOf(w)
-        Ts == TargetSets(sn, w, f, n)
-    IN  IF Ts = {}
-        THEN {Asg(w, f, n, IF strict THEN NoFitM ELSE NoCandM,
-                  LowestSubtree(sn.u, c, f, n)[1], {})}
-        ELSE {Asg(w, f, n, IF \E v \in T : QueueOf(v) = c THEN PreemptM ELSE ReclaimM,
-                  LowestSubtree(SimRemove(sn, T).u, c, f, n)[1], T) : T \in Ts}
+    LET c == QueueOf(w) IN
+    {IF T = {}
+     THEN Asg(w, f, n, IF strict THEN NoFitM ELSE NoCandM, LowestSubtree(sn.u, c, f, n)[1], {})
+     ELSE Asg(w, f, n, IF \E v \in T : QueueOf(v) = c THEN PreemptM ELSE ReclaimM,
+              LowestSubtree(SimRemove(sn, T).u, c, f, n)[1], T)
+     : T \in TargetSets(sn, w, f, n)}
 
 \* The possible results for n Pods of w in the flavor f (fitsResourceQuota).
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.fitsResourceQuota

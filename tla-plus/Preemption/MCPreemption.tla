@@ -176,7 +176,7 @@ NoFairCrossTarget ==
 \* a higher priority in another ClusterQueue (the tournament order).
 NoFairReorder ==
     ~\E i \in NextIdx, k \in DOMAIN cycle :
-        EntryReady /\ k # i /\ Prio(cycle[k].w) > Prio(cycle[i].w)
+        EntryReady /\ k # i /\ prio[cycle[k].w] > prio[cycle[i].w]
 
 \* With Fair Sharing, the final check rejects the targets of a search, and
 \* the nomination has no targets.

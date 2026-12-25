@@ -62,7 +62,9 @@
 (*     Workload has one PodSet and its own batch/v1 Job. The Scheduler     *)
 (*     spec models the flavor assignment and the Cohort quota in depth;    *)
 (*     this spec keeps its own small quota operators (SimTotal,            *)
-(*     SimCQUsage, QuotaFits).                                             *)
+(*     SimCQUsage, QuotaFits). The classical target search is in the       *)
+(*     shared module PreemptionTargets (Classic), which Scheduler also     *)
+(*     uses. This spec gives it the classes of a one-level Cohort.         *)
 (*   - The snapshot of the search is a function: the usage of each         *)
 (*     Workload in it. A removed Workload has the usage 0, and a partial   *)
 (*     target has its retained count (SimulateWorkloadRemoval with a       *)
@@ -384,14 +386,6 @@ Pending(w) == Contract!Pending(w)
 \* keeps it until the release).
 ChargeFn == [w \in Workloads |-> Contract!Charge(w)]
 
-\* The range of a sequence.
-Range(s) == {s[i] : i \in DOMAIN s}
-
-\* The sequences that list each element of the finite set S once.
-Perms(S) ==
-    LET n == Cardinality(S)
-    IN  {s \in [1..n -> S] : \A i, k \in 1..n : i # k => s[i] # s[k]}
-
 \* There is a Cohort: the ClusterQueues have a parent (HasParent).
 HasParent == Cardinality(CQs) > 1
 
@@ -449,20 +443,30 @@ SnapOf(M) ==
 \* @code: pkg/cache/scheduler.Snapshot.RemoveWorkload
 Without(S, R) == [v \in Workloads |-> IF v \in R THEN 0 ELSE S[v]]
 
+\* The state that the snapshot operators read besides the snapshot: the
+\* counts and the entries of this cycle that booked their usage. The
+\* operators with the suffix In take it as an argument, so that the target
+\* search of PreemptionTargets can use them (Classic).
+SearchEnv == [count |-> count, booked |-> booked]
+
 \* The usage of the ClusterQueue c in the snapshot S, plus the usage that
 \* the entries of this cycle booked.
 \* @code: pkg/cache/scheduler.Snapshot.AddUsage
-SimCQUsage(c, S) ==
+SimCQUsageIn(e, c, S) ==
     SumOver(S, {v \in Workloads : CQOf(v) = c})
-    + SumOver(count, {v \in booked : CQOf(v) = c})
+    + SumOver(e.count, {v \in e.booked : CQOf(v) = c})
+
+SimCQUsage(c, S) == SimCQUsageIn(SearchEnv, c, S)
 
 \* The usage of the Cohort in the same snapshot.
-SimTotal(S) == SumOver(S, Workloads) + SumOver(count, booked)
+SimTotalIn(e, S) == SumOver(S, Workloads) + SumOver(e.count, e.booked)
 
 \* The ClusterQueue c uses more than its nominal quota in the snapshot S
 \* (it is not IsWithinNominalInResources).
 \* @code: pkg/cache/scheduler.IsWithinNominalInResources
-BorrowingCQ(c, S) == SimCQUsage(c, S) > Nominal(c)
+BorrowingCQIn(e, c, S) == SimCQUsageIn(e, c, S) > Nominal(c)
+
+BorrowingCQ(c, S) == BorrowingCQIn(SearchEnv, c, S)
 
 \* The preemptor p fits in the snapshot S. The Cohort has the available
 \* quota (ClusterQueueSnapshot.Available: without limits, the nominal
@@ -470,10 +474,20 @@ BorrowingCQ(c, S) == SimCQUsage(c, S) > Nominal(c)
 \* borrowing (b = FALSE), p must also fit in the nominal quota of its
 \* ClusterQueue (BorrowingWith).
 \* @code: pkg/scheduler/preemption.workloadQuotaFits
-QuotaFits(p, S, b) ==
+QuotaFitsIn(e, p, S, b) ==
     LET c == CQOf(p) IN
-    /\ count[p] <= TotalNominal - SimTotal(S)
-    /\ b \/ SimCQUsage(c, S) + count[p] <= Nominal(c)
+    /\ e.count[p] <= TotalNominal - SimTotalIn(e, S)
+    /\ b \/ SimCQUsageIn(e, c, S) + e.count[p] <= Nominal(c)
+
+QuotaFits(p, S, b) == QuotaFitsIn(SearchEnv, p, S, b)
+
+\* The preemptor p has a hierarchical advantage: it fits in the nominal
+\* quota of its ClusterQueue (QuantitiesFitInQuota of the ClusterQueue).
+\* With one level of Cohort, only the ClusterQueue counts.
+\* @code: pkg/cache/scheduler.QuantitiesFitInQuota
+AdvantageIn(e, p, S0) == SimCQUsageIn(e, CQOf(p), S0) + e.count[p] <= Nominal(CQOf(p))
+
+Advantage(p, S0) == AdvantageIn(SearchEnv, p, S0)
 
 -----------------------------------------------------------------------------
 (* The target search of the classical algorithm                            *)
@@ -482,126 +496,94 @@ QuotaFits(p, S, b) ==
 (* (ChargeFn), and the snapshot without the targets of the earlier entries *)
 (* of the cycle in the recompute of an overlap (simulateOtherPreemptions). *)
 
+\* The class of the ClusterQueue of the candidate t for the preemptor p.
+\* With one level of Cohort, the lowest common ancestor of two
+\* ClusterQueues is the Cohort. A ClusterQueue of the Cohort that borrows
+\* is in the hierarchy class if p has a hierarchical advantage, else in
+\* the priority class.
+\* @code: pkg/scheduler/preemption/classical.collectSameQueueCQ
+\* @code: pkg/scheduler/preemption/classical.collectHierarchicalReclaimCQs
+ClassIn(e, p, t, S0) ==
+    IF CQOf(t) = CQOf(p) THEN "same"
+    ELSE IF ~HasParent \/ ReclaimPolicy = "Never" \/ ~BorrowingCQIn(e, CQOf(t), S0) THEN "none"
+    ELSE IF AdvantageIn(e, p, S0) THEN "hierarchy"
+    ELSE "priority"
+
+\* The target search of the classical algorithm, with the one-level Cohort
+\* of this spec. The bucket of a ClusterQueue of another ClusterQueue is
+\* valid while that ClusterQueue borrows: the Cohort is the lowest common
+\* ancestor, so no Cohort is between them.
+\* @code: pkg/scheduler/preemption/classical.isAnyNodeBelowAncestorWithinNominal
+Classic == INSTANCE PreemptionTargets WITH
+    Workloads         <- Workloads,
+    Preemptor         <- LAMBDA p : p,
+    CQOf              <- CQOf,
+    RankOf            <- Rank,
+    WithinCQPolicyOf  <- LAMBDA c : WithinCQPolicy,
+    ReclaimPolicyOf   <- LAMBDA c : ReclaimPolicy,
+    BorrowPolicyOf    <- LAMBDA c : BorrowPolicy,
+    BorrowThresholdOf <- LAMBDA c : {BorrowMaxPriority},
+    PrioOf            <- LAMBDA e, w : e.prio[w],
+    IsEvicted         <- LAMBDA e, w : e.evicted[w],
+    InSnap            <- LAMBDA e, p, t, S : S[t] > 0,
+    Class             <- ClassIn,
+    BucketValid       <- LAMBDA e, p, t, S0, S : BorrowingCQIn(e, CQOf(t), S),
+    QuotaFits         <- QuotaFitsIn,
+    Without           <- LAMBDA e, S, R : Without(S, R),
+    UnderNominal      <- LAMBDA e, p, S0 : SimCQUsageIn(e, CQOf(p), S0) < Nominal(CQOf(p)),
+    env               <- [count |-> count, booked |-> booked, prio |-> prio, evicted |-> evicted]
+
+\* The operators of the search come from PreemptionTargets (Classic). The
+\* names below link them to the Kueue code.
+
 \* The candidate t passes the preemption policy pol for the preemptor p.
 \* @code: pkg/scheduler/preemption/policy.SatisfiesPreemptionPolicy
-SatisfiesPolicy(p, t, pol) ==
-    CASE pol = "LowerPriority"             -> prio[t] < prio[p]
-      [] pol = "LowerOrNewerEqualPriority" ->
-             \/ prio[t] < prio[p]
-             \/ prio[t] = prio[p] /\ Rank(p) < Rank(t)
-      [] pol = "Any"                       -> TRUE
-      [] OTHER                             -> FALSE
-
-\* The preemptor p has a hierarchical advantage: it fits in the nominal
-\* quota of its ClusterQueue (QuantitiesFitInQuota of the ClusterQueue).
-\* With one level of Cohort, only the ClusterQueue counts.
-\* @code: pkg/cache/scheduler.QuantitiesFitInQuota
-Advantage(p, S0) == SimCQUsage(CQOf(p), S0) + count[p] <= Nominal(CQOf(p))
-
-\* The candidate priority is not below the threshold of borrowWithinCohort.
-\* @code: pkg/scheduler/preemption/classical.isAboveBorrowingThreshold
-AboveBorrowingThreshold(t, p) ==
-    prio[t] >= prio[p] \/ prio[t] > BorrowMaxPriority
+SatisfiesPolicy(p, t, pol) == Classic!SatisfiesPolicy(p, t, pol)
 
 \* The variant of the candidate t for the preemptor p: "WithinCQ",
 \* "Hierarchy", "ReclaimWithoutBorrowing", "ReclaimWhileBorrowing" or
-\* "Never". A Workload of another ClusterQueue is a candidate only if its
-\* ClusterQueue borrows (collectCandidatesForHierarchicalReclaim).
+\* "Never".
 \* @code: pkg/scheduler/preemption/classical.classifyPreemptionVariant
-\* @code: pkg/scheduler/preemption/classical.collectHierarchicalReclaimCQs
-\* @code: pkg/scheduler/preemption/classical.collectSameQueueCQ
-Variant(p, t, S0) ==
-    IF CQOf(t) = CQOf(p) THEN
-        IF WithinCQPolicy # "Never" /\ SatisfiesPolicy(p, t, WithinCQPolicy)
-        THEN "WithinCQ" ELSE "Never"
-    ELSE IF ~HasParent \/ ReclaimPolicy = "Never" \/ ~BorrowingCQ(CQOf(t), S0)
-              \/ ~SatisfiesPolicy(p, t, ReclaimPolicy) THEN "Never"
-    ELSE IF Advantage(p, S0) THEN "Hierarchy"
-    ELSE IF BorrowPolicy = "Never" \/ AboveBorrowingThreshold(t, p)
-    THEN "ReclaimWithoutBorrowing"
-    ELSE "ReclaimWhileBorrowing"
+\* @code: pkg/scheduler/preemption/classical.isAboveBorrowingThreshold
+Variant(p, t, S0) == Classic!Variant(p, t, S0)
 
 \* The candidates of p: the Workloads with a usage in the snapshot (also
 \* the evicted ones that keep their quota) whose variant is not "Never".
-Candidates(p, S0) ==
-    {t \in Workloads : S0[t] > 0 /\ t # p /\ Variant(p, t, S0) # "Never"}
+Candidates(p, S0) == Classic!Candidates(p, S0)
 
-\* The sort key of a candidate: the segment (evicted first; then the
-\* hierarchy, the priority and the same-queue candidates), then the lower
-\* priority first.
+\* The orders in which the iterator can give the candidates of p: the
+\* segments, then the lower priority first. The model has no reservation
+\* time and no UID, so TLC checks every order of the candidates with the
+\* same key.
 \* @code: pkg/scheduler/preemption/classical.newCacheCandidateIterator
 \* @code: pkg/scheduler/preemption/policy.CandidatesOrdering
-SortKey(p, t, S0) ==
-    LET v == Variant(p, t, S0)
-        g == IF v = "Hierarchy" THEN 1 ELSE IF v = "WithinCQ" THEN 3 ELSE 2
-    IN  <<IF evicted[t] THEN g ELSE g + 3, prio[t]>>
-
-KeyLeq(a, b) == a[1] < b[1] \/ (a[1] = b[1] /\ a[2] <= b[2])
-
-\* The orders in which the iterator can give the candidates of p. The model
-\* has no reservation time and no UID, so TLC checks every order of the
-\* candidates with the same key.
-Orders(p, S0) ==
-    LET C == Candidates(p, S0) IN
-    {s \in Perms(C) :
-        \A i \in 1..(Len(s) - 1) : KeyLeq(SortKey(p, s[i], S0), SortKey(p, s[i + 1], S0))}
+Orders(p, S0) == Classic!Orders(p, S0)
 
 \* The attempts of the strategy: allowBorrowing TRUE, FALSE, or both in an
 \* order.
 \* @code: pkg/scheduler/preemption.classicalPreemptionStrategy
 \* @code: pkg/scheduler/preemption.queueUnderNominalInResourcesNeedingPreemption
-Attempts(p, S0) ==
-    LET C       == Candidates(p, S0)
-        noOther == \A t \in C : CQOf(t) = CQOf(p)
-        noHier  == \A t \in C : Variant(p, t, S0) # "Hierarchy"
-    IN  IF noOther THEN <<TRUE>>
-        ELSE IF /\ BorrowPolicy = "Never" /\ noHier
-                /\ SimCQUsage(CQOf(p), S0) < Nominal(CQOf(p))
-             THEN <<FALSE, TRUE>>
-             ELSE <<TRUE, FALSE>>
+Attempts(p, S0) == Classic!Attempts(p, S0)
 
 \* The iterator gives the candidate t in the attempt b, in the current
-\* snapshot S: a candidate of the same ClusterQueue always; a candidate of
-\* another ClusterQueue only while that ClusterQueue borrows, and a
-\* ReclaimWithoutBorrowing candidate only if the attempt does not allow
-\* borrowing.
+\* snapshot S.
 \* @code: pkg/scheduler/preemption/classical.cacheCandidateIterator.advanceToEligible
-\* @code: pkg/scheduler/preemption/classical.isAnyNodeBelowAncestorWithinNominal
-Valid(p, t, b, S0, S) ==
-    \/ CQOf(t) = CQOf(p)
-    \/ /\ ~(b /\ Variant(p, t, S0) = "ReclaimWithoutBorrowing")
-       /\ BorrowingCQ(CQOf(t), S)
+Valid(p, t, b, S0, S) == Classic!Valid(p, t, b, S0, S)
 
-RECURSIVE FillBackFrom(_, _, _, _, _, _)
 \* The fill-back: from the second-to-last target down to the first, put a
 \* target back if p still fits without its eviction. R is the target set
 \* so far.
 \* @code: pkg/scheduler/preemption.fillBackWorkloads
-FillBackFrom(p, b, S0, tg, k, R) ==
-    IF k < 1 THEN R
-    ELSE IF QuotaFits(p, Without(S0, R \ {tg[k]}), b)
-         THEN FillBackFrom(p, b, S0, tg, k - 1, R \ {tg[k]})
-         ELSE FillBackFrom(p, b, S0, tg, k - 1, R)
+FillBackFrom(p, b, S0, tg, k, R) == Classic!FillBackFrom(p, b, S0, tg, k, R)
 
-RECURSIVE EvictionWalk(_, _, _, _, _, _)
 \* The walk of the search without partial preemption: take the valid
-\* candidates of the order s from position i, until p fits. tg: the
-\* candidates taken so far. The result is the walked candidates when p
-\* fits, or <<>> if p never fits. p does not fit in S0, so a walk that
-\* fits takes at least one candidate.
+\* candidates of the order s from position i, until p fits. The result is
+\* the walked candidates when p fits, or <<>> if p never fits.
 \* @code: pkg/scheduler/preemption.PreemptionStrategy.searchTargets
-EvictionWalk(p, s, b, S0, i, tg) ==
-    IF i > Len(s) THEN <<>>
-    ELSE IF ~Valid(p, s[i], b, S0, Without(S0, Range(tg)))
-         THEN EvictionWalk(p, s, b, S0, i + 1, tg)
-         ELSE LET tg2 == Append(tg, s[i]) IN
-              IF QuotaFits(p, Without(S0, Range(tg2)), b) THEN tg2
-              ELSE EvictionWalk(p, s, b, S0, i + 1, tg2)
+EvictionWalk(p, s, b, S0, i, tg) == Classic!EvictionWalk(p, s, b, S0, i, tg)
 
 \* The targets of the walk after the fill-back; {} if p never fits.
-EvictionTargets(p, b, S0, walked) ==
-    IF walked = <<>> THEN {}
-    ELSE FillBackFrom(p, b, S0, walked, Len(walked) - 1, Range(walked))
+EvictionTargets(p, b, S0, walked) == Classic!EvictionTargets(p, b, S0, walked)
 
 -----------------------------------------------------------------------------
 (* The partial plan (partialPlan). K is a keep function: K[v] is what the  *)
