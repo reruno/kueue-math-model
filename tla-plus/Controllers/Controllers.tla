@@ -381,6 +381,11 @@ LocalQueues == {"lq1"}
 
 \* The LocalQueue of w (spec.queueName). It never changes in the model.
 LQOf(w) == "lq1"
+
+\* The largest number of restarts of the Kueue manager in a run (Restart).
+\* By default (0), the manager does not restart. The configurations
+\* restart* allow one restart (MaxRestarts <- OneRestart).
+MaxRestarts == 0
 CQMemStates == {"active", "terminating", "none"}
 
 
@@ -540,7 +545,17 @@ VARIABLES
     \* @writes: api kueue.x-k8s.io/LocalQueue
     lqStop,        \* lqStop[q]: spec.stopPolicy of the LocalQueue q: "None",
                    \*   "Hold" or "HoldAndDrain".
-    cqStop         \* cqStop: spec.stopPolicy of the ClusterQueue.
+    cqStop,        \* cqStop: spec.stopPolicy of the ClusterQueue.
+    \* The restarts of the Kueue manager (Restart).
+    \* @writes: none: the model counts the restarts to bound them.
+    restarts,      \* restarts: the number of restarts of the manager, or of
+                   \*   the changes of the leader, in this run.
+    \* @writes: none: the API server still processes the admission patches
+    \*       that the manager sent before its restart.
+    orphan         \* orphan[w]: the copies (PatchCopyType) of the admission
+                   \*   patches of w that the manager sent before a restart,
+                   \*   and that the API server did not process yet. The new
+                   \*   manager does not know them (see OrphanPatchCommits).
 
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt, created, replFor, checks>>
@@ -548,7 +563,8 @@ jobVars   == <<suspended, stopping, running, jobDone, statusActive, terminating,
               parallelism>>
 schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
               preemptExpected>>
-cqVars    == <<cqObj, cqMem, lqStop, cqStop>>
+mgrVars   == <<restarts, orphan>>
+cqVars    == <<cqObj, cqMem, lqStop, cqStop, mgrVars>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, hist, cqVars>>
 
 \* The variables that Lifecycle does not have, except stale and hist. A
@@ -1286,6 +1302,8 @@ Init ==
     /\ cqMem        = "active"
     /\ lqStop       = [q \in LocalQueues |-> "None"]
     /\ cqStop       = "None"
+    /\ restarts     = 0
+    /\ orphan       = [w \in Workloads |-> {}]
 
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
@@ -1863,7 +1881,7 @@ SetLQStop(q, p) ==
                    THEN IF queue[v] \in {"heap", "inadm"} THEN "none" ELSE queue[v]
                    ELSE ResumeQueue(v)]
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
-                   preemptExpected, seen, stale, hist, cqObj, cqMem, cqStop>>
+                   preemptExpected, seen, stale, hist, cqObj, cqMem, cqStop, mgrVars>>
 
 \* A user changes spec.stopPolicy of the ClusterQueue, and the
 \* ClusterQueue controller handles the update event. The cache marks a
@@ -1888,7 +1906,7 @@ SetCQStop(p) ==
     /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
-                   seen, stale, hist, cqObj, cqMem, lqStop>>
+                   seen, stale, hist, cqObj, cqMem, lqStop, mgrVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors. They are the    *)
@@ -2312,7 +2330,7 @@ DeleteCQ ==
     /\ CQDeletion
     /\ cqObj = "live"
     /\ cqObj' = "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqMem, lqStop, cqStop>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqMem, lqStop, cqStop, mgrVars>>
 
 \* The ClusterQueue reconciler marks the deleted ClusterQueue as
 \* terminating in the cache. In the same reconcile, it removes the
@@ -2326,7 +2344,7 @@ ReconcileDeletedCQ ==
     /\ cqMem = "active" \/ CQFinalizerFree
     /\ cqMem' = "terminating"
     /\ cqObj' = IF CQFinalizerFree THEN "gone" ELSE "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, lqStop, cqStop>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, lqStop, cqStop, mgrVars>>
 
 \* The delete event of the ClusterQueue. The cache and the queue manager
 \* remove the ClusterQueue and its Workloads.
@@ -2341,7 +2359,7 @@ HandleCQDelete ==
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, copyChecks, preemptExpected, seen, stale, hist,
-                   cqObj, lqStop, cqStop>>
+                   cqObj, lqStop, cqStop, mgrVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Kubernetes Job controller and the kubelet                *)
@@ -2410,6 +2428,154 @@ JobComplete(w) ==
                    cqVars>>
 
 -----------------------------------------------------------------------------
+(* The restart of the Kueue manager, and the change of the leader          *)
+
+\* The cache entry of w after the restart, from the copy c of the initial
+\* list: the event handler of the create event (handleCreate) adds a
+\* Workload with a reservation that is not finished to the cache. The
+\* cache adds no Workload to a ClusterQueue that it does not have. It is a
+\* separate operator, so that MCControllers.broken-restart-drops-cache.cfg
+\* can replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
+\* @code: pkg/cache/scheduler.Cache.addOrUpdateWorkloadWithoutLock
+\* @code: pkg/cache/scheduler.Cache.AddClusterQueue
+\* Note: handleCreate calls cache.AddOrUpdateWorkload for a Workload that
+\*       is not admissible. AddClusterQueue also adds the Workloads of the
+\*       ClusterQueue from the informer store.
+RestartCacheEntry(c) ==
+    IF CopyCharged(c) /\ c.created /\ ~c.gone /\ cqObj # "gone" THEN "synced" ELSE "none"
+
+\* The queue entry of w after the restart, from the copy c of the initial
+\* list: the event handler of the create event adds an admissible
+\* Workload to the queue, if the queue manager has its LocalQueue (a
+\* LocalQueue with a stop policy is not added, LocalQueueReconciler.Create)
+\* and its ClusterQueue. The new queue has no inadmissible list and no
+\* bulk-move map, so the Workload goes to the heap. It is a separate
+\* operator, so that MCControllers.broken-restart-drops-queue.cfg can
+\* replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
+\* @code: pkg/controller/core.LocalQueueReconciler.Create
+\* @code: pkg/controller/core.ClusterQueueReconciler.Create
+\* @code: pkg/cache/queue.Manager.AddOrUpdateWorkload
+RestartQueueEntry(w, c) ==
+    IF CopyAdmissible(c) /\ c.created /\ cqObj # "gone" /\ ~LQStopped(w) THEN "heap" ELSE "none"
+
+\* The new leader can take the lease while its informer did not deliver
+\* all writes yet. A follower runs the event handlers all the time, so
+\* the scheduler does not wait for a sync when the follower takes the
+\* lease (Scheduler.Start: "On a replica that was already running as a
+\* follower those handlers synced long before it took the lease, so there
+\* is no wait"). The model gives the new leader the copies of the old
+\* leader (seen, stale, hist), as one possible lag.
+\* Open finding 20: the old leader committed the reservation of w, and the
+\* informer of the new leader did not deliver it yet. The cache of the new
+\* leader does not charge w, and the scheduler admits another Workload
+\* into the quota of w. It breaks QuotaSafety. Override: TakeoverLagsNever.
+\* @code: pkg/scheduler.Scheduler.Start
+\* @code: pkg/cache/scheduler.Cache.WaitForInitialSync
+TakeoverLags == TRUE
+
+\* The admission patches that the manager sent before the restart stay in
+\* flight at the API server (orphan): the HTTP request does not end with
+\* the process or with the lease. The goroutine of the patch
+\* (admissionRoutineWrapper.Run) uses the context of the scheduling cycle,
+\* and the manager does not wait for it before it releases the lease.
+\* Open finding 21: after the restart, the new scheduler admits another
+\* Workload into the free quota, and then a patch of the old manager
+\* commits a reservation without a quota check. It breaks QuotaSafety.
+\* Override: OrphanPatchesStayNever (the patches in flight commit before
+\* the restart, or fail).
+\* @code: pkg/scheduler.Scheduler.admit
+OrphanPatchesStay == TRUE
+
+\* The admission patches of w in flight at the restart: the last one and
+\* the older ones.
+PatchesInFlight(w) == older[w] \cup (IF inflight[w] THEN {PatchCopy(w)} ELSE {})
+
+\* The Kueue manager restarts, or another replica takes the lease of the
+\* leader election. The new leader has none of the memory of the old one:
+\* its own informer copies, a new scheduler cache and a new queue (no
+\* assumed entries, no inadmissible list, no bulk-move map), no scheduling
+\* cycle, no goroutine of an admission patch, and an empty store of the
+\* preemption expectations. The API server keeps the Workloads, the Jobs,
+\* the Pods and the queues.
+\* The event handlers of the controllers fill the cache and the queue
+\* manager from the initial list of the informer (the create events). The
+\* scheduler waits for them before its first cycle (WaitForInitialSync on
+\* the sources of TrackInitialSync), so the model rebuilds the cache and
+\* the queue in the step (RestartCacheEntry, RestartQueueEntry). The
+\* reconcilers also start only after their sources synced. The cache adds
+\* the ClusterQueue if it exists (a deleted ClusterQueue that keeps its
+\* finalizer is active again until ReconcileDeletedCQ marks it
+\* terminating).
+\*   - fresh: a cold start. The informer lists the current objects.
+\*   - ~fresh: a warm follower takes the lease (TakeoverLags). Its
+\*     informer has the copies of the old leader.
+\* The admission patches in flight stay in flight (orphan) if
+\* OrphanPatchesStay. Else they end: each one committed before the step,
+\* or failed. The other writes of the old manager are strict or
+\* loose writes that the model makes in one step, so they committed
+\* before the restart, or failed.
+\* @env: kubernetes: the Pod of the Kueue manager restarts, or the leader
+\*       election gives the lease to another replica.
+\* @code: pkg/scheduler.Scheduler.Start
+\* @code: pkg/cache/scheduler.Cache.WaitForInitialSync
+\* @code: pkg/cache/scheduler.Cache.TrackInitialSync
+\* @code: pkg/scheduler.Scheduler.NeedLeaderElection
+\* Note: Start calls WaitForInitialSync, then starts the loop of schedule.
+Restart(fresh) ==
+    LET c == IF fresh THEN [w \in Workloads |-> Obj(w)] ELSE seen IN
+    /\ restarts < MaxRestarts
+    /\ fresh \/ TakeoverLags
+    /\ restarts' = restarts + 1
+    /\ seen'     = c
+    /\ stale'    = IF fresh THEN [w \in Workloads |-> FALSE] ELSE stale
+    /\ hist'     = IF fresh THEN [w \in Workloads |-> <<>>] ELSE hist
+    /\ cache'    = [w \in Workloads |-> RestartCacheEntry(c[w])]
+    /\ queue'    = [w \in Workloads |-> RestartQueueEntry(w, c[w])]
+    /\ bulkMoved' = {}
+    /\ orphan'   = [w \in Workloads |->
+                      IF OrphanPatchesStay THEN orphan[w] \cup PatchesInFlight(w) ELSE {}]
+    /\ inflight' = [w \in Workloads |-> FALSE]
+    /\ older'    = [w \in Workloads |-> {}]
+    /\ copyDT'   = [w \in Workloads |-> FALSE]
+    /\ copyChecks' = [w \in Workloads |-> PendingChecks]
+    /\ preemptExpected' = [w \in Workloads |-> FALSE]
+    /\ cqMem'    = IF cqObj = "gone" THEN "none" ELSE "active"
+    /\ UNCHANGED <<wlVars, jobVars, copyCount, cqObj, lqStop, cqStop>>
+
+\* An admission patch d of w that the manager sent before the restart
+\* commits at the API server, as an older patch does (OlderPatchCommits).
+\* The new manager did not send it, so its cache and its queue do not
+\* change: the event handler handles the write later.
+\* @env: kubernetes: the API server processes an admission patch that the
+\*       manager sent before its restart.
+\* Note: the patch is the loose Server-Side Apply of
+\*       Scheduler.patchWorkloadAdmission.
+OrphanPatchCommits(w, d) ==
+    /\ d \in orphan[w] /\ ~gone[w]
+    /\ PatchApplies(w)
+    /\ WriteReservationOf(w, count[w], d)
+    /\ orphan' = [orphan EXCEPT ![w] = @ \ {d}]
+    /\ UNCHANGED <<jobVars, schedVars, seen, cqObj, cqMem, lqStop, cqStop, restarts>>
+    /\ MarkWrite(w)
+
+\* An admission patch d of w that the manager sent before the restart
+\* does not commit: the API server rejects it, or the request ends.
+\* @env: kubernetes: the API server rejects an admission patch that the
+\*       manager sent before its restart, or the request ends.
+OrphanPatchEnds(w, d) ==
+    /\ d \in orphan[w]
+    /\ orphan' = [orphan EXCEPT ![w] = @ \ {d}]
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqObj, cqMem, lqStop, cqStop,
+                   restarts>>
+
+\* The steps of the restart.
+RestartStep ==
+    \/ \E fresh \in BOOLEAN : Restart(fresh)
+    \/ \E w \in Workloads : \E d \in orphan[w] : OrphanPatchCommits(w, d) \/ OrphanPatchEnds(w, d)
+
+-----------------------------------------------------------------------------
 (* Specification                                                           *)
 
 \* All Workloads are finished or gone. See Lifecycle!Terminate.
@@ -2462,6 +2628,7 @@ Next ==
     \/ CQStep
     \/ QueueStep
     \/ StopStep
+    \/ RestartStep
     \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -2589,6 +2756,8 @@ TypeOK ==
     /\ cqMem        \in CQMemStates
     /\ lqStop       \in [LocalQueues -> IF TracksStop THEN StopPolicies ELSE {"None"}]
     /\ cqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    /\ restarts     \in 0..MaxRestarts
+    /\ orphan       \in [Workloads -> SUBSET PatchCopyType]
 
 \* The scheduler never sees more used quota than the nominal quota.
 \* Origin: upstream intent (the scheduler assumes a Workload only if it
@@ -2603,6 +2772,21 @@ SnapshotQuotaSafety == CacheUsage <= Quota
 \* cache before it sends the patch).
 CacheCoversReservations ==
     \A w \in Workloads : Charged(w) => cache[w] # "none"
+
+\* The cache charges exactly the Workloads that have a reservation in the
+\* API server, once the informer delivered all writes of a Workload and
+\* no admission patch of it is in flight. Also right after a restart: the
+\* scheduler starts only after the event handlers handled the initial
+\* list (Restart).
+\* Origin: upstream intent (PR #16630, "the first cycle sees every
+\* ClusterQueue, Cohort, ResourceFlavor, Topology, and admitted Workload
+\* that existed at startup", the comment of Scheduler.Start;
+\* https://github.com/kubernetes-sigs/kueue/pull/16630 for
+\* https://github.com/kubernetes-sigs/kueue/issues/16624).
+CacheMatchesAPI ==
+    \A w \in Workloads :
+        Synced(w) /\ ~inflight[w] /\ older[w] = {} /\ orphan[w] = {} /\ cqMem # "none"
+            => (cache[w] # "none" <=> Charged(w))
 
 \* An admissible Workload that no write and no patch waits for is in the
 \* queue: in the heap, in the inadmissible list, or popped in this cycle.
@@ -2848,6 +3032,10 @@ IndInvGlobal ==
     /\ BulkLemma
     \* The informer keeps older objects only while the copy is stale.
     /\ \A v \in Workloads : hist[v] # <<>> => stale[v]
+    \* No admission patch of a manager before a restart is in flight: the
+    \* correct configurations end them at the restart (OrphanPatchesStay,
+    \* open finding 21).
+    /\ \A v \in Workloads : orphan[v] = {}
 
 \* An inductive invariant: it holds in Init, and every step from a state
 \* that satisfies it reaches a state that satisfies it. It holds for the

@@ -149,6 +149,17 @@ UnreserveIfCovered(w) == Contract!CanUnreserve(w)
 \* the inadmissible Workloads back to the heap.
 RequeueFindsCQAlways(w) == TRUE
 
+\* Open finding 20 off: a new leader takes the lease only with an informer
+\* that delivered all writes (as a cold start does: Restart(TRUE)).
+TakeoverLagsNever == FALSE
+
+\* Open finding 21 off: the admission patches in flight commit before the
+\* restart, or fail.
+OrphanPatchesStayNever == FALSE
+
+\* One restart of the Kueue manager in a run (MaxRestarts <- OneRestart).
+OneRestart == 1
+
 \* Two LocalQueues of the one ClusterQueue (LocalQueues <- TwoLocalQueues,
 \* LQOf <- LQOfTwo). One Workload uses lq1, and the other Workloads use
 \* lq2. The configurations with two LocalQueues have no symmetry of the
@@ -197,6 +208,16 @@ QueueBlocksNever(w) == FALSE
 \* MCControllers.broken-resume-adds-none.cfg: QueueHoldsAdmissible must
 \* fail.
 ResumeAddsNone(v) == queue[v]
+
+\* The restart does not add the Workloads with a reservation to the new
+\* cache.
+\* MCControllers.broken-restart-drops-cache.cfg: CacheMatchesAPI must fail.
+RestartCacheNone(c) == "none"
+
+\* The restart does not add the admissible Workloads to the new queue.
+\* MCControllers.broken-restart-drops-queue.cfg: QueueHoldsAdmissible must
+\* fail.
+RestartQueueNone(w, c) == "none"
 
 \* The scheduler skips the quota check.
 \* MCControllers.broken-snapshot-quota.cfg: SnapshotQuotaSafety must fail.
@@ -307,6 +328,16 @@ NoRetryOfInadmissible ==
 
 \* All Workloads finish.
 NotAllFinished == ~Done
+
+\* The manager restarts while a Workload has a reservation. It is an
+\* action property, because the state after the step does not show the
+\* reservation before the step.
+NoRestartWithReservation ==
+    [][restarts' = restarts \/ ~\E w \in Workloads : Charged(w)]_vars
+
+\* The manager restarts while an admission patch is in flight.
+NoRestartDuringPatch ==
+    [][restarts' = restarts \/ ~\E w \in Workloads : inflight[w]]_vars
 
 \* A deleted Workload still has a reservation while the Pods of its
 \* suspended Job stop. With StopWaitsForPods, the quota stays charged
@@ -611,6 +642,10 @@ AssignLocal(f) ==
     /\ cqMem        \in IF CQDeletion THEN CQMemStates ELSE {"active"}
     /\ lqStop       \in [LocalQueues -> IF TracksStop THEN StopPolicies ELSE {"None"}]
     /\ cqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    \* The steps after a restart are the steps of a start state with
+    \* restarts = 0, so one value is enough.
+    /\ restarts     = 0
+    /\ orphan       = [w \in Workloads |-> {}]
     \* TypeOK and the local lemmas hold by the construction of f.
     /\ IndInvGlobal
 
