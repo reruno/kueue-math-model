@@ -55,17 +55,14 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         print f
         exit
       }
-      # The findings of MultiKueue (MK1 to MK7). A finding is on only in a
-      # configuration that checks a rule that it breaks: the other
-      # configurations keep the code behavior. MK1 has no override, so it
-      # is on in each configuration that checks RemoteRunsOnlyWhileCharged.
-      # MK2 and MK3 are gaps of the contract: they count only with the
-      # refinement or IndInv. MK5 breaks only the refinement.
+      # The findings of MultiKueue (MK1 and MK4 to MK7; MK2 and MK3 were
+      # gaps of the contract, see Lifecycle!ExternalJobs). A finding is on
+      # only in a configuration that checks a rule that it breaks: the
+      # other configurations keep the code behavior. MK1 has no override,
+      # so it is on in each configuration that checks
+      # RemoteRunsOnlyWhileCharged. MK5 breaks only the refinement.
       if (FILENAME ~ /MCMultiKueue/) {
-        ctr = chk["ContractSpec"] || chk["IndInv"]
         if (chk["RemoteRunsOnlyWhileCharged"]) f = f " MK1"
-        if (ctr && ov["CompleteCopyAllowed"] != "CompleteCopyAfterRun") f = f " MK2"
-        if (ctr && ov["SyncedActive"] != "SyncedActiveNoRise") f = f " MK3"
         if (chk["ContractSpec"] && ov["RemoteFinishMatches"] != "RemoteFinishWithDoneJob") f = f " MK5"
         if ((chk["DoneJobNotRerun"] || chk["IndInv"]) &&
             ov["RemoteJobCreateForDone"] != "NoCreateForDoneJob") f = f " MK6"
