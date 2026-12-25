@@ -21,8 +21,16 @@ NoElasticSlices == <<>>
 
 \* The elastic configurations: two slots of one elastic Job. The
 \* configurations name the Workloads with strings, so that this module
-\* needs no new constant.
-TwoSlots == <<"s1", "s2">>
+\* needs no new constant. ElasticSlices has one sequence for each elastic
+\* Job.
+TwoSlots == <<<<"s1", "s2">>>>
+
+\* The configurations with two elastic Jobs. TwoJobs: the Job s has two
+\* slots (it can scale up), and the Job t has one slot (it can scale down
+\* in place). TwoOneSlotJobs: each Job has one slot, so that the
+\* inductive check and the liveness check stay small.
+TwoJobs        == <<<<"s1", "s2">>, <<"t1">>>>
+TwoOneSlotJobs == <<<<"s1">>, <<"t1">>>>
 
 \* Partial admission: each Workload has minCount 1, so the scheduler can
 \* admit any count from 1 to the count of the Workload.
@@ -160,6 +168,20 @@ ExternalDrainedAlways(w) == TRUE
 \* MCLifecycle.broken-external-rise.cfg: RunOnlyWithinAdmission must fail.
 PodMayStartUnbounded(j) == ~suspended[j] \/ j \in ExternalJobs
 
+\* The quota of the ClusterQueue counts only the largest charge of all
+\* slots, as if all elastic Jobs were one Job (the usage before the
+\* contract had two elastic Jobs). MCLifecycle.broken-one-charge.cfg:
+\* CapacitySafety must fail: a scale-up of one Job fits beside the other
+\* Job, and the two Jobs run more Pods than the quota.
+UsageOneCharge ==
+    SumOver(admission, {w \in NonSlices : Charged(w)})
+    + MaxOf({Charge(w) : w \in Slices})
+
+\* A new slot can replace a slot of another elastic Job.
+\* MCLifecycle.broken-chain-other-job.cfg: SliceChainSound must fail (its
+\* conjunct "the same Job").
+ReplacementTargetsOtherJob(w) == {NoSlice} \cup {v \in Slices : created[v]}
+
 \* The scheduler checks the fit against the quota at the start, not
 \* against the current quota.
 \* MCLifecycle.broken-reserve-above-quota.cfg: ReserveWithinQuota must
@@ -287,5 +309,18 @@ NoRiseWhileSuspended ==
 \* leaves out the second check of TypeOK for each state, which makes the
 \* inductive check faster.
 IndInit == TypeOK /\ IndBody
+
+\* The start states of MCLifecycle.inductive-two-jobs.cfg (TwoOneSlotJobs):
+\* the states of IndInit in which each slot exists and replaces no slot.
+\* Each slot of TwoOneSlotJobs is the first slot of its Job: it exists at
+\* the start (CreatedAtStart), and no step removes it or changes replFor
+\* (only CreateSlice writes replFor, for a slot that does not exist). So
+\* no reachable state is left out, and each step keeps the restriction.
+\* The two equalities come first, so that TLC does not enumerate the
+\* other values of created and replFor (TypeOK then only tests them).
+IndInitCreated ==
+    /\ created = [w \in Workloads |-> TRUE]
+    /\ replFor = [w \in Workloads |-> NoSlice]
+    /\ IndInit
 
 =============================================================================

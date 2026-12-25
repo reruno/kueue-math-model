@@ -444,7 +444,7 @@ Contract == INSTANCE Lifecycle WITH
     Quota            <- TotalNominal,
     nominalQuota     <- TotalNominal,
     WorkloadDeletion <- FALSE,
-    ElasticSlices    <- IF Elastic = None THEN <<>> ELSE <<Elastic>>,
+    ElasticSlices    <- IF Elastic = None THEN <<>> ELSE <<<<Elastic>>>>,
     active           <- [x \in Workloads |-> TRUE],
     deleting         <- [x \in Workloads |-> FALSE],
     created          <- [x \in Workloads |-> TRUE],

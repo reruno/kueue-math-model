@@ -330,8 +330,9 @@ CONSTANTS
                       \* that the informer keeps to deliver one by one
                       \* (hist). 0: the informer delivers all stacked writes
                       \* as one update, as after a relist.
-    ElasticSlices     \* The Workload slots of the one elastic Job, in
-                      \* creation order (see Lifecycle). <<>>: no elastic Job.
+    ElasticSlices     \* The Workload slots of each elastic Job, in
+                      \* creation order: one sequence for each elastic Job
+                      \* (see Lifecycle). <<>>: no elastic Job.
 
 ASSUME
     /\ Workloads # {}
@@ -348,7 +349,8 @@ ASSUME
     /\ CQDeletion \in BOOLEAN
     /\ WaitForPodsReady \in BOOLEAN
     /\ WatchHistory \in Nat
-    /\ \A i \in DOMAIN ElasticSlices : ElasticSlices[i] \in Workloads
+    /\ \A k \in DOMAIN ElasticSlices :
+           \A i \in DOMAIN ElasticSlices[k] : ElasticSlices[k][i] \in Workloads
 
 QueueStates == {"none", "heap", "inadm", "nom", "out"}
 CacheStates == {"none", "assumed", "synced"}

@@ -2,9 +2,10 @@
 (***************************************************************************)
 (* Elastic jobs (WorkloadSlices): level 3 of the model.                    *)
 (*                                                                         *)
-(* One batch/v1 Job has the annotation kueue.x-k8s.io/elastic-job. Its     *)
-(* Workloads are the slots of ElasticSlices (see Lifecycle). A user        *)
-(* changes spec.parallelism of the Job (Scale):                            *)
+(* One or more batch/v1 Jobs have the annotation                           *)
+(* kueue.x-k8s.io/elastic-job (ElasticJobs). The Workloads of the elastic  *)
+(* Job k are the slots of ElasticSlices[k] (see Lifecycle). A user changes *)
+(* spec.parallelism of an elastic Job (Scale):                             *)
 (*   - A scale-down, or a change of a slot without a reservation: the job  *)
 (*     reconciler changes the count of the slot in place (ResizeSlice).    *)
 (*   - A scale-up of a slot with a reservation: the job reconciler creates *)
@@ -33,8 +34,10 @@
 (* This module extends Controllers. The steps of the scheduler, the cache, *)
 (* the queue, the event handler and the Workload reconciler apply to all   *)
 (* Workloads, also to the slots. The steps of the job reconciler apply to  *)
-(* a slot only if the job reconciler selects it (Sel). The Pod steps of    *)
-(* Controllers apply only to the other Workloads. The spec must refine     *)
+(* a slot only if the job reconciler selects it (Sel). The job reconciler  *)
+(* and the ungater handle one elastic Job at a time: their steps and       *)
+(* selections take the Job j as a parameter. The Pod steps of Controllers  *)
+(* apply only to the other Workloads. The spec must refine                 *)
 (* Lifecycle (ContractSpec), as Controllers does.                          *)
 (*                                                                         *)
 (* The informer lag applies to the slots as to every Workload: the job     *)
@@ -94,11 +97,10 @@
 (*       finding-partial-floor-capped.                                     *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors):                              *)
-(*   1. One elastic Job. Its slots are finite: when all slots exist, the   *)
-(*      job reconciler creates no new slot (the create step is not         *)
-(*      enabled). A second elastic Job needs a change of the contract:     *)
-(*      Lifecycle has one sequence ElasticSlices, and JobOf maps each slot *)
-(*      to ElasticSlices[1] (docs/roadmap.md, "Two elastic Jobs").         *)
+(*   1. The slots of each elastic Job are finite: when all slots of a Job  *)
+(*      exist, the job reconciler creates no new slot for it (the create   *)
+(*      step is not enabled). The configurations have one elastic Job,     *)
+(*      except two-jobs-* (two elastic Jobs, see MCElasticJob.tla).        *)
 (*   2. Out of scope: TAS, the partial admission of a Job with the         *)
 (*      annotation job-min-parallelism (PartialAdmission), partial         *)
 (*      preemption, MultiKueue, the deletion of a slot, WaitForPodsReady,  *)
@@ -114,14 +116,16 @@
 (*      admission patch ended (ElasticPop). So limit 1 of Controllers      *)
 (*      stays for the slots: replTarget and copyCount exist once for each  *)
 (*      slot.                                                              *)
-(*   6. The user changes spec.parallelism at most ScaleBudget times.       *)
+(*   6. The user changes spec.parallelism at most ScaleBudget times, over  *)
+(*      all elastic Jobs together.                                         *)
 (*   7. With PartialScaleUp, the informer has no history                   *)
 (*      (WatchHistory = 0), so that seenMin is the minCount of seen.       *)
 (*   8. ElasticIndInv is inductive only for the start states with one      *)
-(*      created slot (IndInitOneSlot in MCElasticJob.tla), without the     *)
-(*      extensions and with patch errors. The configurations start1,       *)
-(*      start2, errors-start1 and errors-start2 check it as an invariant   *)
-(*      in all reachable states. The start states with two created slots   *)
+(*      elastic Job and one created slot (IndInitOneSlot in                *)
+(*      MCElasticJob.tla), without the extensions and with patch errors.   *)
+(*      The configurations start1, start2, errors-start1, errors-start2    *)
+(*      and two-jobs-* check it as an invariant in all reachable states.   *)
+(*      The start states with two created slots or with two elastic Jobs   *)
 (*      are not checked inductively.                                       *)
 (*   9. The liveness checks with the disruptions (liveness-start1 and      *)
 (*      liveness-start2) check the deactivation only with the scale-down   *)
@@ -216,13 +220,16 @@ VARIABLES
 elasticVars == <<gated, genCurrent, probeLvl, minCount, seenMin, replTarget, finishing, scales>>
 allVars     == <<vars, elasticVars>>
 
-\* The elastic Job.
-EJ == ElasticSlices[1]
+\* The elastic Jobs (the first slot of each one), and the slots of all
+\* elastic Jobs. The steps and the selections below take the elastic Job
+\* j as a parameter: the job reconciler and the ungater reconcile one Job
+\* at a time, and they list only the slots of that Job (the owner of the
+\* Workload). SlicesOf(j) gives the slots of the Job j.
+ElasticJobs == Contract!ElasticJobs
+Slots       == Contract!Slices
 
-\* The slots.
-Slots == Contract!Slices
-
-\* The slot of S that Kueue created first or last (S is not empty).
+\* The slot of S that Kueue created first or last (S is not empty, and
+\* its slots belong to one elastic Job).
 First(S) == CHOOSE w \in S : \A v \in S : SliceIndex(w) <= SliceIndex(v)
 Last(S)  == CHOOSE w \in S : \A v \in S : SliceIndex(v) <= SliceIndex(w)
 
@@ -236,75 +243,76 @@ Last(S)  == CHOOSE w \in S : \A v \in S : SliceIndex(v) <= SliceIndex(w)
 \* Sel and LatestRes many times for each state, and the state search of
 \* MCElasticJob.small.cfg took 1.8 times longer.
 
-\* The slots in the list of not finished slices.
+\* The slots of the Job j in the list of not finished slices.
 \* @code: pkg/workloadslicing.FindNotFinishedWorkloads
-Listed == {w \in Slots : JobCopy(w).created /\ ~JobCopy(w).finished}
+Listed(j) == {w \in SlicesOf(j) : JobCopy(w).created /\ ~JobCopy(w).finished}
 
 \* The first listed slot that is evicted and has a reservation, and that no
 \* admitted, not evicted slot replaces: it can own running Pods. The job
 \* reconciler selects it and changes nothing else.
 \* @code: pkg/workloadslicing.evictedSliceOwningPods
-EvictedOwners ==
-    {w \in Listed :
+EvictedOwners(j) ==
+    LET li == Listed(j) IN
+    {w \in li :
         /\ JobCopy(w).evicted /\ JobCopy(w).reserved
-        /\ ~\E v \in Listed :
+        /\ ~\E v \in li :
                replFor[v] = w /\ JobCopy(v).admitted /\ ~JobCopy(v).evicted}
 
 \* The listed slots that are not evicted.
-NotEvicted == {w \in Listed : ~JobCopy(w).evicted}
+NotEvicted(j) == {w \in Listed(j) : ~JobCopy(w).evicted}
 
 \* The replacement of the slot r in the map of normalizeActiveSlices: a
 \* not evicted slot that names r. With two such slots, the first one with
 \* a reservation, else the first one. NoSlice if there is none.
 \* @code: pkg/workloadslicing.normalizeActiveSlices
-ReplOf(r) ==
-    LET c   == {v \in NotEvicted : replFor[v] = r}
+ReplOf(j, r) ==
+    LET c   == {v \in NotEvicted(j) : replFor[v] = r}
         res == {v \in c : JobCopy(v).reserved}
     IN  IF c = {} THEN NoSlice
         ELSE IF res # {} THEN First(res) ELSE First(c)
 
 \* The last not evicted slot with a reservation that no slot with a
 \* reservation replaces.
-LatestRes ==
-    LET s == {w \in NotEvicted :
+LatestRes(j) ==
+    LET s == {w \in NotEvicted(j) :
                  JobCopy(w).reserved
-                 /\ LET r == ReplOf(w) IN ~(r # NoSlice /\ JobCopy(r).reserved)}
+                 /\ LET r == ReplOf(j, w) IN ~(r # NoSlice /\ JobCopy(r).reserved)}
     IN  IF s = {} THEN NoSlice ELSE Last(s)
 
 \* The replacement of LatestRes that has no reservation.
-PendRepl ==
-    LET l == LatestRes
-        r == IF l = NoSlice THEN NoSlice ELSE ReplOf(l)
+PendRepl(j) ==
+    LET l == LatestRes(j)
+        r == IF l = NoSlice THEN NoSlice ELSE ReplOf(j, l)
     IN  IF r # NoSlice /\ ~JobCopy(r).reserved THEN r ELSE NoSlice
 
 \* The slot that normalizeActiveSlices selects.
-NormSel ==
-    LET p  == PendRepl
-        l  == LatestRes
-        ne == NotEvicted
+NormSel(j) ==
+    LET p  == PendRepl(j)
+        l  == LatestRes(j)
+        ne == NotEvicted(j)
     IN  IF p # NoSlice THEN p
     ELSE IF l # NoSlice THEN l
     ELSE IF ne # {} THEN Last(ne)
     ELSE NoSlice
 
-\* The slot that the job reconciler selects (EnsureWorkloadSlices), or
-\* NoSlice.
+\* The slot that the job reconciler selects for the Job j
+\* (EnsureWorkloadSlices), or NoSlice.
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
-Sel ==
-    LET eo == EvictedOwners
-        li == Listed
+Sel(j) ==
+    LET eo == EvictedOwners(j)
+        li == Listed(j)
     IN  IF eo # {} THEN First(eo)
     ELSE IF li = {} THEN NoSlice
     ELSE IF Cardinality(li) = 1 THEN CHOOSE w \in li : TRUE
-    ELSE NormSel
+    ELSE NormSel(j)
 
 \* The slots that normalizeActiveSlices finishes: all listed slots except
 \* the selected one and LatestRes.
-NormFinish ==
-    LET li == Listed IN
-    IF EvictedOwners = {} /\ Cardinality(li) > 1
-    THEN LET ns == NormSel
-             l  == LatestRes
+NormFinish(j) ==
+    LET li == Listed(j) IN
+    IF EvictedOwners(j) = {} /\ Cardinality(li) > 1
+    THEN LET ns == NormSel(j)
+             l  == LatestRes(j)
          IN  {w \in li : w # ns /\ w # l}
     ELSE {}
 
@@ -316,40 +324,40 @@ NormFinish ==
 \*   is admitted with fewer Pods than its count).
 \* @code: pkg/workloadslicing.Manager.resizeExistingSlice
 \* @code: pkg/workloadslicing.isPartiallyAdmitted
-Kind ==
-    LET s == Sel IN
-    IF EvictedOwners # {} THEN "use"
+Kind(j) ==
+    LET s == Sel(j) IN
+    IF EvictedOwners(j) # {} THEN "use"
     ELSE IF s = NoSlice THEN "create"
     ELSE LET c == JobCopy(s)
-             n == parallelism[EJ]
+             n == parallelism[j]
          IN  IF c.count # n
              THEN IF ~c.reserved \/ n < c.count THEN "resize" ELSE "create"
-             ELSE IF Cardinality(Listed) = 1 /\ c.admitted /\ c.admission < c.count
+             ELSE IF Cardinality(Listed(j)) = 1 /\ c.admitted /\ c.admission < c.count
              THEN "create"
              ELSE "use"
 
 \* The job reconciler finished the slots of NormFinish, and the resize of
 \* the selected slot is done. Then it continues in the same reconcile.
-Proceeds ==
-    /\ \A w \in NormFinish : finished[w]
-    /\ LET k == Kind IN k = "use" \/ (k = "resize" /\ count[Sel] = parallelism[EJ])
+Proceeds(j) ==
+    /\ \A w \in NormFinish(j) : finished[w]
+    /\ LET k == Kind(j) IN k = "use" \/ (k = "resize" /\ count[Sel(j)] = parallelism[j])
 
 \* The latest listed slot with a reservation that is not evicted, or
 \* NoSlice.
 \* @code: pkg/workloadslicing.FindLatestActiveWorkload
-LatestActive ==
-    LET s == {w \in Listed : JobCopy(w).reserved /\ ~JobCopy(w).evicted}
+LatestActive(j) ==
+    LET s == {w \in Listed(j) : JobCopy(w).reserved /\ ~JobCopy(w).evicted}
     IN  IF s = {} THEN NoSlice ELSE Last(s)
 
 \* The slot that the job reconciler starts the suspended Job for. For a
 \* pending probe, it is the admitted slot that the probe replaces, if that
 \* slot is the latest active one.
 \* @code: pkg/controller/jobframework.JobReconciler.admittedSliceReplacedByProbe
-StartTarget ==
-    LET s == Sel
+StartTarget(j) ==
+    LET s == Sel(j)
         r == replFor[s]
     IN  IF r # NoSlice /\ ~JobCopy(s).reserved
-           /\ LatestActive = r /\ JobCopy(r).admitted /\ ~JobCopy(r).deleting
+           /\ LatestActive(j) = r /\ JobCopy(r).admitted /\ ~JobCopy(r).deleting
         THEN r ELSE s
 
 \* The copy of a slot that the ungater reads: the informer copy (the cached
@@ -357,14 +365,14 @@ StartTarget ==
 \* older than the admission of a newer slot. Override: UngaterReadsCurrent.
 UngaterCopy(w) == seen[w]
 
-\* The active slot of the ungater: the latest admitted slot that is not
-\* finished and not evicted, in the copies that the ungater reads. NoSlice
-\* if there is none. The ungater lists the slots one time: it selects the
+\* The active slot of the ungater for the Job j: the latest admitted slot
+\* of j that is not finished and not evicted, in the copies that the
+\* ungater reads. NoSlice if there is none. The ungater lists the slots one time: it selects the
 \* slot and reads its counts from the same copy (UngaterGrant).
 \* @code: pkg/workloadslicing.FindActiveWorkload
 \* @code: pkg/workloadslicing.FindLatestAdmittedWorkloadForSlice
-UngaterActive ==
-    LET s == {w \in Slots :
+UngaterActive(j) ==
+    LET s == {w \in SlicesOf(j) :
                  LET c == UngaterCopy(w)
                  IN  c.created /\ c.admitted /\ ~c.finished /\ ~c.evicted}
     IN  IF s = {} THEN NoSlice ELSE Last(s)
@@ -372,15 +380,15 @@ UngaterActive ==
 \* The Pod count that the ungater allows: the admitted count of the active
 \* slot, capped at its count.
 \* @code: pkg/workload.ExtractGrantedPodSetCounts
-UngaterGrant ==
-    LET a == UngaterActive IN
+UngaterGrant(j) ==
+    LET a == UngaterActive(j) IN
     IF a = NoSlice THEN 0
     ELSE LET c == UngaterCopy(a) IN Min(c.admission, c.count)
 
 \* The ungater removes the gate also when the Job is suspended: it
 \* examines only the active slot. Open finding: a Pod of a suspended Job
 \* can start. Override: UngateWhenJobRuns.
-UngateAllowed == TRUE
+UngateAllowed(j) == TRUE
 
 \* The goroutine finishes the replaced slot also when the new slot w lost
 \* its reservation after the patch: it does not examine w again. Open
@@ -402,7 +410,7 @@ FinishOnReservation(r) == TRUE
 \* returns no slot (Kind = "create"), the job reconciler finishes no slot,
 \* and a listed slot keeps its quota. Override: DoneFinishesListed.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
-DoneFinishSlots == LET s == Sel IN IF s # NoSlice /\ Proceeds THEN {s} ELSE {}
+DoneFinishSlots(j) == LET s == Sel(j) IN IF s # NoSlice /\ Proceeds(j) THEN {s} ELSE {}
 
 -----------------------------------------------------------------------------
 (* The minCount of the slots and the name of the scale-up probe            *)
@@ -413,26 +421,27 @@ DoneFinishSlots == LET s == Sel IN IF s # NoSlice /\ Proceeds THEN {s} ELSE {}
 \* MCElasticJob.tla).
 JobCopyMin(w) == seenMin[w]
 
-\* The minCount of a new slot for the count n. The Job integration sets
-\* minCount to the count. If a latest active slot exists, the new slot
-\* copies its minCount, capped at n.
+\* The minCount of a new slot of the Job j for the count n. The Job
+\* integration sets minCount to the count. If a latest active slot
+\* exists, the new slot copies its minCount, capped at n.
 \* @code: pkg/controller/jobs/job.Job.podSetMinCount
 \* @code: pkg/controller/jobframework.ElasticPartialScaleUpEnabled
 \* @code: pkg/controller/jobframework.prepareWorkloadSliceForScaleUp
-NewMinCount(n) ==
+NewMinCount(j, n) ==
     IF ~PartialScaleUp THEN 0
-    ELSE LET p == LatestActive IN
+    ELSE LET p == LatestActive(j) IN
          IF p = NoSlice \/ JobCopyMin(p) = 0 THEN n ELSE Min(JobCopyMin(p), n)
 
-\* The probe level in the name of a new slot for the count n: the granted
-\* count of the latest active slot, if that slot has the count n (a probe
-\* after a partial admission). Else 0: the name has no probe suffix.
+\* The probe level in the name of a new slot of the Job j for the count
+\* n: the granted count of the latest active slot, if that slot has the
+\* count n (a probe after a partial admission). Else 0: the name has no
+\* probe suffix.
 \* @code: pkg/controller/jobframework.prepareWorkloadSliceForScaleUp
 \* @code: pkg/controller/jobframework.newWorkloadName
 \* @code: pkg/workload.ExtractGrantedPodSetCounts
-NewProbeLvl(n) ==
+NewProbeLvl(j, n) ==
     IF ~PartialScaleUp THEN 0
-    ELSE LET p == LatestActive IN
+    ELSE LET p == LatestActive(j) IN
          IF p = NoSlice \/ JobCopy(p).count # n THEN 0
          ELSE Min(JobCopy(p).admission, JobCopy(p).count)
 
@@ -619,14 +628,14 @@ FinishReplacedFails(w) ==
     /\ UNCHANGED <<vars, gated, genCurrent, probeLvl, minCount, seenMin, scales>>
 
 -----------------------------------------------------------------------------
-(* The job reconciler for the elastic Job                                  *)
+(* The job reconciler for the elastic Jobs                                 *)
 
 \* The job reconciler finishes one slot that normalizeActiveSlices does not
 \* keep (a strict write).
 \* @code: pkg/workloadslicing.normalizeActiveSlices
 \* @code: pkg/workload.Finish
 NormalizeFinish(w) ==
-    /\ w \in NormFinish
+    /\ w \in NormFinish(JobOf(w))
     /\ ~finished[w]
     /\ FinishOnReservation(w)
     /\ StrictWrite(w)
@@ -636,165 +645,170 @@ NormalizeFinish(w) ==
     /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, elasticVars>>
     /\ MarkWrite(w)
 
-\* The job reconciler changes the count of the selected slot in place to
-\* spec.parallelism (a strict update). For a scale-down of a slot with a
-\* reservation, the charge drops at once, before the Job controller
-\* deletes the extra Pods (PodStopE). This is the intent of KEP-77, Story
-\* 1 (see Lifecycle!CanResize). The selected slot can be a pending
-\* replacement (NormSel): a scale-down then makes it smaller than the slot
-\* that it replaces. The scheduler admits it and finishes the larger slot
-\* while the extra Pods still run (Lifecycle!KeptAdmission).
+\* The job reconciler changes the count of the selected slot of the Job j
+\* in place to spec.parallelism (a strict update). For a scale-down of a
+\* slot with a reservation, the charge drops at once, before the Job
+\* controller deletes the extra Pods (PodStopE). This is the intent of
+\* KEP-77, Story 1 (see Lifecycle!CanResize). The selected slot can be a
+\* pending replacement (NormSel): a scale-down then makes it smaller than
+\* the slot that it replaces. The scheduler admits it and finishes the
+\* larger slot while the extra Pods still run (Lifecycle!KeptAdmission).
 \* @code: pkg/workloadslicing.Manager.resizeExistingSlice
 \* @code: pkg/workload.ApplyPodSetCounts
-ResizeSlice ==
-    \E w \in {Sel} :
-    /\ Kind = "resize"
-    /\ \A v \in NormFinish : finished[v]
-    /\ count[w] # parallelism[EJ]
+ResizeSlice(j) ==
+    \E w \in {Sel(j)} :
+    /\ Kind(j) = "resize"
+    /\ \A v \in NormFinish(j) : finished[v]
+    /\ count[w] # parallelism[j]
     /\ StrictWrite(w)
-    /\ ResizeAccepted(w, parallelism[EJ])
-    /\ count'    = [count    EXCEPT ![w] = parallelism[EJ]]
-    /\ minCount' = [minCount EXCEPT ![w] = ResizedMin(w, parallelism[EJ])]
+    /\ ResizeAccepted(w, parallelism[j])
+    /\ count'    = [count    EXCEPT ![w] = parallelism[j]]
+    /\ minCount' = [minCount EXCEPT ![w] = ResizedMin(w, parallelism[j])]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
                    deleting, gone, dt, checks, created, replFor>>
     /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, genCurrent, probeLvl, seenMin,
                    replTarget, finishing, scales>>
     /\ MarkWrite(w)
 
-\* The job reconciler creates the next free slot for spec.parallelism.
-\* prepareWorkloadSlice lists the slots again: with no listed slot, the new
-\* slot replaces none; with one, it replaces that slot; with more, the
-\* create fails. A create for the current generation and the same probe
-\* level (NewProbeLvl) gets AlreadyExists, and Kueue ignores it. With
-\* PartialScaleUp, the new slot gets its minCount (NewMinCount). For a
-\* done Job, reconcileFinishedJob returns first (it has no slot to
-\* finish).
+\* The job reconciler creates the next free slot of the Job j for
+\* spec.parallelism. prepareWorkloadSlice lists the slots of j again: with
+\* no listed slot, the new slot replaces none; with one, it replaces that
+\* slot; with more, the create fails. A create for the current generation
+\* and the same probe level (NewProbeLvl) gets AlreadyExists, and Kueue
+\* ignores it: the name of a slot has the name of its Job, so only a slot
+\* of j can have the same name. With PartialScaleUp, the new slot gets its
+\* minCount (NewMinCount). For a done Job, reconcileFinishedJob returns
+\* first (it has no slot to finish).
 \* @code: pkg/controller/jobframework.JobReconciler.handleJobWithNoWorkload
 \* @code: pkg/controller/jobframework.prepareWorkloadSlice
 \* @code: pkg/workload.Create
-CreateSlice ==
-    LET free == {v \in Slots : ~created[v]} IN
+CreateSlice(j) ==
+    LET free == {v \in SlicesOf(j) : ~created[v]}
+        li   == Listed(j)
+    IN
     /\ free # {}
     /\ \E w \in {First(free)} :
-        /\ Kind = "create" /\ ~jobDone[EJ]
-        /\ \A v \in NormFinish : finished[v]
-        /\ Cardinality(Listed) <= 1
-        /\ LET n == parallelism[EJ]
-               l == NewProbeLvl(n)
-           IN  /\ ~\E v \in Slots : genCurrent[v] /\ probeLvl[v] = l
+        /\ Kind(j) = "create" /\ ~jobDone[j]
+        /\ \A v \in NormFinish(j) : finished[v]
+        /\ Cardinality(li) <= 1
+        /\ LET n == parallelism[j]
+               l == NewProbeLvl(j, n)
+           IN  /\ ~\E v \in SlicesOf(j) : genCurrent[v] /\ probeLvl[v] = l
                /\ created'    = [created    EXCEPT ![w] = TRUE]
                /\ count'      = [count      EXCEPT ![w] = n]
                /\ replFor'    = [replFor    EXCEPT ![w] =
-                                   IF Listed = {} THEN NoSlice ELSE CHOOSE v \in Listed : TRUE]
+                                   IF li = {} THEN NoSlice ELSE CHOOSE v \in li : TRUE]
                /\ genCurrent' = [genCurrent EXCEPT ![w] = TRUE]
                /\ probeLvl'   = [probeLvl   EXCEPT ![w] = l]
-               /\ minCount'   = [minCount   EXCEPT ![w] = NewMinCount(n)]
+               /\ minCount'   = [minCount   EXCEPT ![w] = NewMinCount(j, n)]
         /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
                        deleting, gone, dt, checks>>
         /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, seenMin, replTarget, finishing,
                        scales>>
         /\ MarkWrite(w)
 
-\* The job reconciler finishes a slot of the done Job (DoneFinishSlots).
-\* MarkFinished of Controllers has the @code fields.
+\* The job reconciler finishes a slot of the done Job j
+\* (DoneFinishSlots). MarkFinished of Controllers has the @code fields.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
-FinishDoneJob ==
-    /\ \E w \in DoneFinishSlots : MarkFinished(w)
+FinishDoneJob(j) ==
+    /\ \E w \in DoneFinishSlots(j) : MarkFinished(w)
     /\ UNCHANGED elasticVars
 
-\* The job reconciler continues with the selected slot of a Job that is
-\* not done.
-Selects == ~jobDone[EJ] /\ Sel # NoSlice /\ Proceeds
+\* The job reconciler continues with the selected slot of the Job j that
+\* is not done.
+Selects(j) == ~jobDone[j] /\ Sel(j) # NoSlice /\ Proceeds(j)
 
-\* The steps of Controllers for the selected slot: stop the Job and
-\* release the quota after an eviction, or start the Job (for
+\* The steps of Controllers for the selected slot of the Job j: stop the
+\* Job and release the quota after an eviction, or start the Job (for
 \* StartTarget). The steps of Controllers have the @code fields.
 \* @code: pkg/controller/jobframework.JobReconciler.ReconcileGenericJob
-SelectedStep ==
-    /\ Selects
-    /\ \E w \in {Sel}, t \in {StartTarget} :
+SelectedStep(j) ==
+    /\ Selects(j)
+    /\ \E w \in {Sel(j)}, t \in {StartTarget(j)} :
        \/ StopJob(w) \/ ReleaseAfterEviction(w)
        \/ ~JobCopy(w).evicted /\ (StartJob(t) \/ FailToStart(t))
     /\ UNCHANGED elasticVars
 
-\* The start of the Job in SelectedStep, for ElasticProgressSpec.
+\* The start of the Job j in SelectedStep, for ElasticProgressSpec.
 \* @code: pkg/controller/jobframework.JobReconciler.ReconcileGenericJob
-SelectedStart ==
-    /\ Selects
-    /\ \E w \in {Sel}, t \in {StartTarget} : ~JobCopy(w).evicted /\ StartJob(t)
+SelectedStart(j) ==
+    /\ Selects(j)
+    /\ \E w \in {Sel(j)}, t \in {StartTarget(j)} : ~JobCopy(w).evicted /\ StartJob(t)
     /\ UNCHANGED elasticVars
 
 -----------------------------------------------------------------------------
 (* The user, the Job controller and the ungater                            *)
 
-\* @env: user: the user changes spec.parallelism of the elastic Job.
-Scale ==
+\* The user changes spec.parallelism of the elastic Job j. The Job gets a
+\* new generation, so no slot of j has the name of the current generation.
+\* @env: user: the user changes spec.parallelism of an elastic Job.
+Scale(j) ==
     /\ scales < ScaleBudget
-    /\ Contract!Scale(EJ)
-    /\ genCurrent' = [w \in Workloads |-> FALSE]
+    /\ Contract!Scale(j)
+    /\ genCurrent' = [w \in Workloads |-> genCurrent[w] /\ JobOf(w) # j]
     /\ scales'     = scales + 1
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    finished, deleting, gone, dt, checks, created, replFor>>
     /\ UNCHANGED <<stopping, statusActive, terminating, schedVars, seen, stale, hist, cqVars,
                    gated, probeLvl, minCount, seenMin, replTarget, finishing>>
 
-\* The Job controller creates a Pod with the scheduling gate, up to
-\* spec.parallelism. Kueue adds the gate (the Pod webhook).
+\* The Job controller creates a Pod of the Job j with the scheduling gate,
+\* up to spec.parallelism. Kueue adds the gate (the Pod webhook).
 \* @env: kubernetes: the Job controller creates a Pod
 \*       (Controller.manageJob, CreatePodsWithGenerateName).
-PodCreate ==
-    /\ ~suspended[EJ] /\ ~jobDone[EJ]
-    /\ running[EJ] + gated[EJ] < parallelism[EJ]
-    /\ gated'        = [gated        EXCEPT ![EJ] = @ + 1]
-    /\ statusActive' = [statusActive EXCEPT ![EJ] = @ + 1]
+PodCreate(j) ==
+    /\ ~suspended[j] /\ ~jobDone[j]
+    /\ running[j] + gated[j] < parallelism[j]
+    /\ gated'        = [gated        EXCEPT ![j] = @ + 1]
+    /\ statusActive' = [statusActive EXCEPT ![j] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, running, jobDone, parallelism, terminating,
                    schedVars, seen, stale, hist, cqVars,
                    genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing>>
 
-\* The ungater removes the gate of one Pod, if the active slot allows one
-\* more running Pod. It does not examine the Job.
+\* The ungater removes the gate of one Pod of the Job j, if the active
+\* slot of j allows one more running Pod. It does not examine the Job.
 \* @code: pkg/controller/elasticjobs.elasticJobUngater.Reconcile
 \* @code: pkg/controller/elasticjobs.elasticJobUngater.podsToUngate
-Ungate ==
-    /\ gated[EJ] > 0
-    /\ running[EJ] < UngaterGrant
-    /\ UngateAllowed
-    /\ gated'   = [gated   EXCEPT ![EJ] = @ - 1]
-    /\ running' = [running EXCEPT ![EJ] = @ + 1]
+Ungate(j) ==
+    /\ gated[j] > 0
+    /\ running[j] < UngaterGrant(j)
+    /\ UngateAllowed(j)
+    /\ gated'   = [gated   EXCEPT ![j] = @ - 1]
+    /\ running' = [running EXCEPT ![j] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, statusActive,
                    terminating, schedVars, seen, stale, hist, cqVars,
                    genCurrent, probeLvl, minCount, seenMin, scales,
                    replTarget, finishing>>
 
-\* The Job controller deletes one Pod of a suspended Job, or one Pod above
-\* spec.parallelism. It deletes a gated Pod first: a gated Pod is not
-\* scheduled.
+\* The Job controller deletes one Pod of the suspended Job j, or one Pod
+\* above spec.parallelism. It deletes a gated Pod first: a gated Pod is
+\* not scheduled.
 \* @env: kubernetes: the Job controller deletes Pods (Controller.manageJob,
 \*       the order of controller.ActivePods).
-PodStopE ==
-    /\ running[EJ] + gated[EJ] > 0
-    /\ suspended[EJ] \/ running[EJ] + gated[EJ] > parallelism[EJ]
-    /\ IF gated[EJ] > 0
-       THEN /\ gated'   = [gated EXCEPT ![EJ] = @ - 1]
+PodStopE(j) ==
+    /\ running[j] + gated[j] > 0
+    /\ suspended[j] \/ running[j] + gated[j] > parallelism[j]
+    /\ IF gated[j] > 0
+       THEN /\ gated'   = [gated EXCEPT ![j] = @ - 1]
             /\ UNCHANGED running
-       ELSE /\ running' = [running EXCEPT ![EJ] = @ - 1]
+       ELSE /\ running' = [running EXCEPT ![j] = @ - 1]
             /\ UNCHANGED gated
-    /\ statusActive' = [statusActive EXCEPT ![EJ] = @ - 1]
+    /\ statusActive' = [statusActive EXCEPT ![j] = @ - 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, terminating,
                    schedVars, seen, stale, hist, cqVars,
                    genCurrent, probeLvl, minCount, seenMin, scales, replTarget,
                    finishing>>
 
-\* The Pods of the elastic Job complete, and the Job gets a terminal
+\* The Pods of the elastic Job j complete, and the Job gets a terminal
 \* condition. The Job controller deletes the gated Pods.
 \* @env: kubernetes: the Job controller writes the terminal condition
 \*       (Controller.syncJob).
-JobCompleteE ==
-    /\ ~jobDone[EJ] /\ running[EJ] > 0
-    /\ jobDone'      = [jobDone      EXCEPT ![EJ] = TRUE]
-    /\ running'      = [running      EXCEPT ![EJ] = 0]
-    /\ gated'        = [gated        EXCEPT ![EJ] = 0]
-    /\ statusActive' = [statusActive EXCEPT ![EJ] = 0]
+JobCompleteE(j) ==
+    /\ ~jobDone[j] /\ running[j] > 0
+    /\ jobDone'      = [jobDone      EXCEPT ![j] = TRUE]
+    /\ running'      = [running      EXCEPT ![j] = 0]
+    /\ gated'        = [gated        EXCEPT ![j] = 0]
+    /\ statusActive' = [statusActive EXCEPT ![j] = 0]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, terminating, schedVars, seen,
                    stale, hist, cqVars,
                    genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing>>
@@ -828,11 +842,11 @@ OtherJobStep(w) ==
        \/ PodStart(w) \/ PodStop(w) \/ PodGone(w) \/ SyncJobStatus(w) \/ JobComplete(w)
     /\ UNCHANGED elasticVars
 
-\* The steps of the elastic Job.
-ElasticJobStep ==
-    \/ \E w \in Slots : NormalizeFinish(w)
-    \/ ResizeSlice \/ CreateSlice \/ SelectedStep \/ FinishDoneJob
-    \/ Scale \/ PodCreate \/ Ungate \/ PodStopE \/ JobCompleteE
+\* The steps of the elastic Job j.
+ElasticJobStep(j) ==
+    \/ \E w \in SlicesOf(j) : NormalizeFinish(w)
+    \/ ResizeSlice(j) \/ CreateSlice(j) \/ SelectedStep(j) \/ FinishDoneJob(j)
+    \/ Scale(j) \/ PodCreate(j) \/ Ungate(j) \/ PodStopE(j) \/ JobCompleteE(j)
 
 \* @env: model: all Workloads are finished, gone or not created (see
 \*       Controllers!Terminate).
@@ -840,7 +854,7 @@ ElasticTerminate == Done /\ UNCHANGED allVars
 
 ElasticNext ==
     \/ \E w \in Workloads : WorkloadStep(w) \/ OtherJobStep(w)
-    \/ ElasticJobStep
+    \/ \E j \in ElasticJobs : ElasticJobStep(j)
     \/ CQStep /\ UNCHANGED elasticVars
     \/ QueueStep /\ UNCHANGED elasticVars
     \/ ElasticTerminate
@@ -849,7 +863,7 @@ ElasticSpec == ElasticInit /\ [][ElasticNext]_allVars
 
 \* The runs without disruptions, as Controllers!ProgressSpec: no eviction,
 \* no deactivation, no patch failure and no failure to start. The user
-\* can still scale the Job (Scale has no fairness). Every state that is
+\* can still scale a Job (Scale has no fairness). Every state that is
 \* not Done has a step of a component, so a deadlock is a stuck state.
 \* The steps of the scheduler, the cache and the event handler, and the
 \* progress steps of a Job that is not elastic. The job reconciler can
@@ -867,21 +881,23 @@ ElasticProgressWorkloadStep(w) ==
                             \/ JobComplete(w) \/ MarkFinished(w))
        /\ UNCHANGED elasticVars
 
-\* The steps of the job reconciler, the Job controller and the ungater.
-ElasticProgressJobStep ==
-    \/ \E w \in Slots : NormalizeFinish(w)
-    \/ ResizeSlice \/ CreateSlice \/ SelectedStart \/ FinishDoneJob
-    \/ PodCreate \/ Ungate \/ PodStopE \/ JobCompleteE
+\* The steps of the job reconciler, the Job controller and the ungater for
+\* the elastic Job j. Each Job gets its own fairness: the steps of one
+\* Job do not starve the steps of another Job.
+ElasticProgressJobStep(j) ==
+    \/ \E w \in SlicesOf(j) : NormalizeFinish(w)
+    \/ ResizeSlice(j) \/ CreateSlice(j) \/ SelectedStart(j) \/ FinishDoneJob(j)
+    \/ PodCreate(j) \/ Ungate(j) \/ PodStopE(j) \/ JobCompleteE(j)
 
 ElasticProgressNext ==
     \/ \E w \in Workloads : ElasticProgressWorkloadStep(w)
-    \/ ElasticProgressJobStep \/ Scale
+    \/ \E j \in ElasticJobs : ElasticProgressJobStep(j) \/ Scale(j)
     \/ ElasticTerminate
 
 ElasticProgressSpec ==
     /\ ElasticInit /\ [][ElasticProgressNext]_allVars
     /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
-    /\ WF_allVars(ElasticProgressJobStep)
+    /\ \A j \in ElasticJobs : WF_allVars(ElasticProgressJobStep(j))
 
 \* The runs without disruptions in which the Job does not have to
 \* complete: ElasticProgressSpec without the fairness of JobCompleteE. A Job
@@ -889,27 +905,30 @@ ElasticProgressSpec ==
 \* completion of the Job (SlicesConverge, ReplacementResolves). In
 \* ElasticProgressSpec, the completion of the Job finishes all slots, so
 \* these properties hold there also when the scale-up waits for good.
-ElasticRunJobStep ==
-    \/ \E w \in Slots : NormalizeFinish(w)
-    \/ ResizeSlice \/ CreateSlice \/ SelectedStart \/ FinishDoneJob
-    \/ PodCreate \/ Ungate \/ PodStopE
+ElasticRunJobStep(j) ==
+    \/ \E w \in SlicesOf(j) : NormalizeFinish(w)
+    \/ ResizeSlice(j) \/ CreateSlice(j) \/ SelectedStart(j) \/ FinishDoneJob(j)
+    \/ PodCreate(j) \/ Ungate(j) \/ PodStopE(j)
 
 ElasticRunSpec ==
     /\ ElasticInit /\ [][ElasticProgressNext]_allVars
     /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
-    /\ WF_allVars(ElasticRunJobStep)
+    /\ \A j \in ElasticJobs : WF_allVars(ElasticRunJobStep(j))
 
 -----------------------------------------------------------------------------
 (* Invariants                                                              *)
 
-\* The scheduler cache charges at least the charge of the elastic Job in
-\* the API server (Lifecycle!JobCharge). The cache charges one slot of the
-\* Job, the one that covers the others. With SnapshotQuotaSafety and
-\* CacheCoversReservations, this gives the contract QuotaSafety.
+\* For each elastic Job, the scheduler cache charges at least the charge
+\* of the Job in the API server (Lifecycle!JobCharge). The cache charges
+\* one slot of each Job, the one that covers the other slots of the same
+\* Job. With SnapshotQuotaSafety and CacheCoversReservations, this gives
+\* the contract QuotaSafety.
 \* Origin: upstream intent (PR #18397, which fixes issue #18396: the
 \* cache charges an elastic Job once while a slice is replaced, and it
-\* charges the larger of the two slices).
-CacheCoversJobs == Contract!JobCharge(EJ) <= SumOver(CacheCharge, Slots)
+\* charges the larger of the two slices; the slice tracker keys a chain by
+\* the owner of the slices, sliceChainKey).
+CacheCoversJobs ==
+    \A j \in ElasticJobs : Contract!JobCharge(j) <= SumOver(CacheCharge, SlicesOf(j))
 
 ElasticTypeOK ==
     /\ TypeOK
@@ -951,10 +970,11 @@ HeadsChain(w) ==
 \* finish the wrong slice.
 FinishTargetsReplaced ==
     [][\A w \in Slots :
-          HeadsChain(w) /\ ~suspended[EJ] /\ ~jobDone[EJ] => ~finished'[w]]_allVars
+          LET j == JobOf(w) IN
+          HeadsChain(w) /\ ~suspended[j] /\ ~jobDone[j] => ~finished'[w]]_allVars
 
 \* A Pod that the ungater ungates runs within the granted count of the
-\* active slot (Lifecycle!Granted): the admitted count, capped at the
+\* active slot of its Job (Lifecycle!Granted): the admitted count, capped at the
 \* count, of the latest slot that is admitted, not finished and not
 \* evicted. The ungater counts the Pods that run, so the running Pods stay
 \* within the grant after the step.
@@ -964,12 +984,14 @@ FinishTargetsReplaced ==
 \* #14835: the ungater "never ungates more Pods than the admission
 \* actually granted").
 UngateWithinGrant ==
-    [][running'[EJ] > running[EJ] => running'[EJ] <= Contract!Granted(EJ)']_allVars
+    [][\A j \in ElasticJobs :
+          running'[j] > running[j] => running'[j] <= Contract!Granted(j)']_allVars
 
-\* The created slots that are not finished.
-OpenSlots == {w \in Slots : created[w] /\ ~finished[w]}
+\* The created slots of the Job j that are not finished.
+OpenSlots(j) == {w \in SlicesOf(j) : created[w] /\ ~finished[w]}
 
-\* Under ElasticRunSpec: the Job does not keep two open slots for good.
+\* Under ElasticRunSpec: an elastic Job does not keep two open slots for
+\* good.
 \* The scheduler admits the new slot and finishes the old one, or the job
 \* reconciler finishes the extra slots.
 \* Origin: upstream intent. normalizeActiveSlices keeps at most one slice
@@ -977,7 +999,8 @@ OpenSlots == {w \in Slots : created[w] /\ ~finished[w]}
 \* Scheduler.admit finishes the old slice after the admission of the new
 \* one ("The job reconciler handles recovery if finishing the old slice
 \* fails").
-SlicesConverge == (Cardinality(OpenSlots) > 1) ~> (Cardinality(OpenSlots) <= 1)
+SlicesConvergeFor(j) == (Cardinality(OpenSlots(j)) > 1) ~> (Cardinality(OpenSlots(j)) <= 1)
+SlicesConverge == \A j \in ElasticJobs : SlicesConvergeFor(j)
 
 \* Under ElasticRunSpec: a new slot that replaces another slot does not stay
 \* pending for good: the scheduler reserves quota for it, or Kueue finishes
@@ -1017,7 +1040,7 @@ IndFixed ==
     /\ \A w \in Workloads :
            /\ ~deleting[w] /\ ~gone[w] /\ ~dt[w] /\ ~copyDT[w] /\ older[w] = {}
            /\ hist[w] = <<>> /\ probeLvl[w] = 0 /\ minCount[w] = 0 /\ seenMin[w] = 0
-    /\ terminating[EJ] = 0
+    /\ \A j \in ElasticJobs : terminating[j] = 0
     /\ cqObj = "live" /\ cqMem = "active"
 
 \* The facts about one slot, as a record.
@@ -1145,31 +1168,34 @@ SlotReplLemmas(r) ==
 \* All lemmas about one slot.
 SlotLemmas(r) == SlotObjLemmas(r) /\ SlotCopyLemmas(r) /\ SlotReplLemmas(r)
 
-\* The lemma "status.active of the elastic Job counts the running Pods and
-\* the gated Pods". The Job controller writes status.active with each Pod
+\* The lemma "status.active of each elastic Job counts the running Pods
+\* and the gated Pods". The Job controller writes status.active with each Pod
 \* change (JobStatusLag is off). It is a separate operator, so that
 \* MCElasticJob.broken-inductive-status-lemma.cfg can remove it
 \* (StatusLemmaOf). The inductive start states use StatusLemmaOf for the
 \* records of the Job.
 StatusLemmaOf(sa, r, g) == sa = r + g
-ElasticStatusLemma == StatusLemmaOf(statusActive[EJ], running[EJ], gated[EJ])
+ElasticStatusLemma ==
+    \A j \in ElasticJobs : StatusLemmaOf(statusActive[j], running[j], gated[j])
 
-\* The other lemmas about the elastic Job and its Pods. A done Job has no
+\* The other lemmas about each elastic Job and its Pods. A done Job has no
 \* Pods. Write 3 of Job.Stop succeeds only when status.active is 0, and no
 \* Pod starts after it.
 ElasticJobLemmas ==
-    /\ jobDone[EJ] => gated[EJ] = 0
-    /\ stopping[EJ] => suspended[EJ]
-    /\ suspended[EJ] /\ ~stopping[EJ] => statusActive[EJ] = 0
-    /\ running[EJ] + gated[EJ] <= MaxCount
+    \A j \in ElasticJobs :
+        /\ jobDone[j] => gated[j] = 0
+        /\ stopping[j] => suspended[j]
+        /\ suspended[j] /\ ~stopping[j] => statusActive[j] = 0
+        /\ running[j] + gated[j] <= MaxCount
 
 \* The lemmas about all slots.
 SlotsLemmas ==
-    \* Only one slot can have the name of the current generation: the job
-    \* reconciler creates a slot only if no slot has the name, and Scale
-    \* changes the generation.
-    /\ \A v, u \in Slots : genCurrent[v] /\ genCurrent[u] => v = u
-    /\ \A v \in Slots : genCurrent[v] => count[v] = parallelism[EJ]
+    \* Only one slot of a Job can have the name of the current generation:
+    \* the job reconciler creates a slot only if no slot of the Job has the
+    \* name, and Scale changes the generation of the Job.
+    /\ \A v, u \in Slots :
+           genCurrent[v] /\ genCurrent[u] /\ JobOf(v) = JobOf(u) => v = u
+    /\ \A v \in Slots : genCurrent[v] => count[v] = parallelism[JobOf(v)]
     \* The scheduler processes one head at a time.
     /\ \A v, u \in Slots : queue[v] = "nom" /\ queue[u] = "nom" => v = u
     \* The bulk-move map holds the hashes of the slots of BulkHolders (see
