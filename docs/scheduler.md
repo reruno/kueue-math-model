@@ -161,6 +161,24 @@ resources (`TotalQuota`).
 | `IndInv` | inductive invariant | The contract lemmas, the two lemmas above, and the three quota rules. |
 | The contract | refinement and invariants | `ContractSpec`, `QuotaSafety`, `CapacitySafety`, `RunOnlyWithinAdmission`, `RunOnlyWhenAdmitted`, `ConditionsConsistent`, `FinishedIsTerminal`, `UnchargeOnlyWhenDrained`, `Progress`. |
 
+## Quota decisions with a stale Workload copy
+
+`MCControllers.scheduler-copy.cfg` checks the quota decision of a single
+ClusterQueue with one unit of quota. `Pop` and `RejectNoFit` read the queue
+head and the cache snapshot. `Assume` charges the cache before the patch
+commits. A finish write can make the Workload copy stale.
+
+The witness `witness-rejection-on-stale-quota` reaches a NoFit decision
+after the first Workload finishes in the API. Its event has yet to reach
+the cache. The correct configuration checks that both Workloads finish.
+The variant `broken-scheduler-reads-finished` uses current API state for
+the finish. When the scheduler assumes the second Workload, the cache
+exceeds the quota.
+
+This case uses one flavor, fixed counts and successful admission patches.
+The quota tree, preemption and multiple PodSets stay in the Scheduler
+configurations.
+
 ## The change of the contract
 
 Partial admission needed a change of `Lifecycle`:

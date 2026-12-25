@@ -96,6 +96,26 @@ each component reads the current objects, as in the contract. The open
 findings of `Controllers` (informer lag, the async admission patch) are
 out of scope here.
 
+## First-pass placement with a stale Workload copy
+
+`MCControllers.tas-copy.cfg` checks the placement decision in Controllers.
+Two Workloads share one ResourceFlavor and one Ready hostname. Each asks
+for one Pod. Quota covers both Workloads, but the hostname has one slot.
+Each assignment uses that hostname, so the topology usage is the cache
+charge. An assumed Workload also uses the slot before its patch commits.
+
+In `witness-rejection-on-stale-topology`, a finish write reaches the API
+before the event handler updates the cache. A new queue head fits the
+quota. Its topology request fails until the event releases the slot.
+The correct configuration checks that both Workloads finish.
+`broken-tas-reads-finished` reads the finish from the API and assumes
+another assignment too soon. The cache then charges two slots on
+the hostname.
+
+This check covers the first admission pass. It has no node or Pod informer
+lag, residual usage, spreading, or node replacement. The TAS configurations check residual usage, spreading and the second pass
+with current Workload state.
+
 ## The topologies of the configurations
 
 `MCTAS.tla` defines the nodes. The racks alternate: `n1` and `n3` are in

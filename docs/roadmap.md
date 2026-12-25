@@ -757,8 +757,9 @@ Not done yet:
 - The fair sharing order of the entries (the hierarchical tournament;
   `Preemption` has it for one Cohort level), the refill pass and the
   preemption limits.
-- A configuration that combines `Scheduler` with `Controllers` (the
-  informer lag and the patch errors).
+- The quota tree and patch errors in the same check. The
+  `MCControllers.scheduler-copy.cfg` case checks the Scheduler decision
+  with a stale cache entry in one ClusterQueue.
 
 ### Level 3: Concurrent Admission (in progress)
 
@@ -888,6 +889,10 @@ What the spec has:
 - Node failure and recovery, the node controller (`unhealthyNodes`, late
   Pods), the second pass of the scheduler (`ReplaceNode`), and the
   fail-fast eviction.
+
+The `MCControllers.tas-copy.cfg` case checks first-pass placement with a
+stale cache entry on one hostname. It checks topology capacity when
+ClusterQueue quota fits the head.
 
 The open findings T1 to T3 and the model limits are in the header of
 `TAS.tla`.
