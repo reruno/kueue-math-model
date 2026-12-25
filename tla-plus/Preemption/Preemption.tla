@@ -4,13 +4,22 @@
 (*                                                                         *)
 (* How the Kueue scheduler selects and evicts preemption targets, and how  *)
 (* the evictions complete:                                                 *)
-(*   - The scheduling cycle: the queue manager gives one head for each     *)
+(*   - The queue of each ClusterQueue in the queue manager: the heap in    *)
+(*     the queue order (the sticky preemptor, then the priority, then the  *)
+(*     creation time), the inadmissible list of BestEffortFIFO, the        *)
+(*     bulk move by the scheduling hash, and the requeue worker that moves *)
+(*     the inadmissible Workloads back after a Workload event (finished,   *)
+(*     back to pending, a priority change of a reserved Workload). The     *)
+(*     constant QueueingStrategy selects BestEffortFIFO or StrictFIFO. A   *)
+(*     user creates the Workloads in the order of their creation time      *)
+(*     (Arrive).                                                           *)
+(*   - The scheduling cycle: the queue manager pops the head of each       *)
 (*     ClusterQueue (StartCycle). The scheduler processes the heads in the *)
 (*     entry order (compareEntries). An entry that fits gets a reservation *)
 (*     (ReserveEntry). An entry that does not fit searches preemption      *)
 (*     targets (Targets) and issues them (PreemptEntry), waits for the     *)
-(*     preemptions of an earlier entry (DeferEntry), or goes back to the   *)
-(*     queue (RequeueEntry).                                               *)
+(*     preemptions of an earlier entry (DeferEntry), goes back to the heap *)
+(*     (RequeueEntry), or goes to the inadmissible list (RejectEntry).     *)
 (*   - The target search of the classical algorithm: the candidates in the *)
 (*     ClusterQueue of the preemptor (withinClusterQueue) and in the other *)
 (*     ClusterQueues of the Cohort that borrow (reclaimWithinCohort,       *)
@@ -76,16 +85,20 @@
 (*   - The queue order timestamp is the creation time (Rank). The model    *)
 (*     has no eviction by a PodsReady timeout or an AdmissionCheck, which  *)
 (*     can change it.                                                      *)
-(*   - The head of a ClusterQueue is its sticky preemptor if it is         *)
-(*     pending, else any pending Workload of the ClusterQueue. This covers *)
-(*     the inadmissible list of BestEffortFIFO, which skips a Workload     *)
-(*     until a requeue trigger. A cycle can also leave out a ClusterQueue  *)
-(*     (HeadSets). All Workloads exist in Init, so this also covers a      *)
-(*     Workload that a user creates later. The head does not follow the    *)
-(*     priority. For a safety property, this is a superset. For            *)
-(*     PreemptionsStop, it can give a false loop: a low priority head      *)
-(*     while a higher priority Workload waits in the active queue. Check   *)
-(*     each loop against the inadmissible list of Kueue.                   *)
+(*   - The queue: the heap is not a variable. It is the set of the pending *)
+(*     Workloads that a user created and that are not in the inadmissible *)
+(*     list (Heap). The head is the first of them in the queue order       *)
+(*     (HeadOf). The scheduler requeues each entry at its own step, not at *)
+(*     the end of the cycle: no cycle starts before the cycle ends, and    *)
+(*     only one entry of a ClusterQueue is in a cycle, so the queue gets   *)
+(*     the same Workloads in the same places. The requeue worker is one    *)
+(*     request (retryReq) for the one Cohort; it runs some time after the  *)
+(*     request (RetryInadmissible), and the batch period is not a time.    *)
+(*     The scheduling hash is the count and the priority (Hash).           *)
+(*   - The contract has all Workloads from the start. A Workload that a    *)
+(*     user did not create yet (not Arrived) is pending in the contract,   *)
+(*     but the queue does not have it. Its creation (Arrive) is a step     *)
+(*     of the queue only, so the contract stutters.                        *)
 (*   - A run has at most PrioBudget priority changes, each one between two *)
 (*     cycles (see "Priority changes" below). PrioBudget = 0 gives fixed   *)
 (*     priorities.                                                         *)
@@ -121,8 +134,10 @@
 (*       ClusterQueue) borrows, by its hierarchical advantage. w3 (middle  *)
 (*       priority, the ClusterQueue of w1) preempts w1 and needs to        *)
 (*       borrow. w2 goes before w3 in the next cycle and takes the freed   *)
-(*       quota. w3 has no candidates and is inadmissible, so w1 is the     *)
-(*       head again. It breaks PreemptionsStop. The loop needs no priority *)
+(*       quota. w3 has no candidates and goes to the inadmissible list,    *)
+(*       so w1 is the head again. Each release sends a request to the      *)
+(*       requeue worker, which moves the inadmissible Workload back. It    *)
+(*       breaks PreemptionsStop. The loop needs no priority                *)
 (*       change: the priority order w1 < w3 < w2 is enough. Override: no   *)
 (*       PreemptionsStop in a configuration that can reach this order.     *)
 (*       Configuration: finding-reclaim-any-loop.                          *)
@@ -168,6 +183,16 @@
 (*      writes. A change in a cycle has the same effect, because a cycle   *)
 (*      uses its snapshot. No Pod PriorityClass (Kueue does not update     *)
 (*      it) and no PrioritizePreemptorWorkloads (Alpha, off).              *)
+(*   9. The queue: all ClusterQueues have the same QueueingStrategy. A     *)
+(*      user creates each Workload once, in the order of Rank, and never   *)
+(*      deletes it. No requeue backoff (requeueState), no namespace        *)
+(*      selector, no inactive ClusterQueue, no second pass, no timed       *)
+(*      retry (retryAt needs ConfigurablePreemptions). The requeue worker  *)
+(*      runs once for all requests before it (the work queue merges them), *)
+(*      and its Namespace reads do not fail. No Admission Fair Sharing in  *)
+(*      the queue order. The informer delivers each Workload event at      *)
+(*      once, in the step that writes the Workload (Controllers models the *)
+(*      informer delay).                                                   *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
@@ -188,6 +213,10 @@
 (* a direct edit of spec.priority (UpdatePriority covers both writes).     *)
 (* PrioritizePreemptorWorkloads (Alpha, off): not modeled; with it, a      *)
 (* priority change (a new generation) ends IsPreemptor of the preemptor.   *)
+(* SchedulingEquivalenceHashing (Beta, on): the bulk move of the Workloads *)
+(* with the hash of a NoFit head to the inadmissible list (BestEffortFIFO).*)
+(* ConfigurableInadmissibleWorkloadRequeuer (Beta, on): it only sets the   *)
+(* batch period of the requeue worker, which the model does not have.      *)
 (* Wiki (background; the code is the truth):                               *)
 (*   https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/preemption.md *)
 (*                                                                         *)
@@ -209,6 +238,12 @@
 \* @not-modeled: pkg/controller/core.WorkloadReconciler.reconcileScaleDown:
 \*       it writes only the condition PartiallyPreempted, which the model
 \*       derives (see the abstraction in the header).
+\* @not-modeled: pkg/scheduler.Scheduler.requeueHeadsAfterSnapshotError:
+\*       the snapshot of the cycle does not fail (model limit 9).
+\* @not-modeled: pkg/cache/queue.Manager.UpdateClusterQueue: the
+\*       ClusterQueues do not change (model limit 9).
+\* @not-modeled: pkg/cache/queue.Manager.DeleteAndForgetWorkload: no
+\*       Workload deletion (model limits 2 and 9).
 
 EXTENDS Integers, FiniteSets, Sequences, KueueUtils
 
@@ -259,8 +294,10 @@ CONSTANTS
                       \* priority can set (UpdatePriority, BoostPriority).
     PrioBudget,       \* The largest number of priority changes in a run.
                       \* 0: the priorities never change.
-    PriorityBoost     \* The feature gate PriorityBoost (Alpha, off): the
+    PriorityBoost,    \* The feature gate PriorityBoost (Alpha, off): the
                       \* effective priority adds spec.priorityBoost.
+    QueueingStrategy  \* spec.queueingStrategy of all ClusterQueues:
+                      \* "BestEffortFIFO" or "StrictFIFO".
 
 ASSUME
     /\ Workloads # {} /\ CQs # {}
@@ -281,6 +318,7 @@ ASSUME
                          <<"LessThanOrEqualToFinalShare">>, <<"LessThanInitialShare">>}
     /\ ~(FairSharing /\ PartialPreemption)
     /\ PrioValues \subseteq Nat /\ PrioBudget \in Nat /\ PriorityBoost \in BOOLEAN
+    /\ QueueingStrategy \in {"BestEffortFIFO", "StrictFIFO"}
 
 \* The value of issuer, of sticky[c] and of Elastic when they name no
 \* Workload.
@@ -348,16 +386,54 @@ VARIABLES
     \* The preemptor of each ClusterQueue in the queue manager.
     \* @writes: call pkg/cache/queue.preemptorWorkload.set
     \* @writes: call pkg/cache/queue.preemptorWorkload.clear
-    sticky      \* sticky[c]: the Workload that the queue keeps at the head of
+    sticky,     \* sticky[c]: the Workload that the queue keeps at the head of
                 \* the BestEffortFIFO ClusterQueue c after it issued
                 \* preemptions (preemptorWorkload); None if there is none.
+                \* A StrictFIFO ClusterQueue records its preemptor without
+                \* isSticky; it does not change the queue order, so the
+                \* model does not record it.
+    \* The creation of the Workloads by the users.
+    \* @writes: none: the model counts the Workloads that the users
+    \*       created, in the order of Rank.
+    arrived,    \* arrived: the number of Workloads that the users created
+                \* so far. The Workloads come in the order of Rank.
+    \* The inadmissible list of each ClusterQueue in the queue manager.
+    \* @writes: call pkg/cache/queue.ClusterQueue.requeueIfNotPresent
+    \* @writes: call pkg/cache/queue.ClusterQueue.PushOrUpdate
+    \* @writes: call pkg/cache/queue.ClusterQueue.handleInadmissibleHash
+    \* @writes: call pkg/cache/queue.ClusterQueue.Delete
+    \* @writes: call pkg/cache/queue.workqueueRequeuer.reconcile
+    inadm,      \* inadm: the Workloads in the inadmissible lists
+                \* (inadmissibleWorkloads). The scheduler does not pop them
+                \* until the requeue worker moves them back to the heap.
+    \* The bulk-move map of each ClusterQueue (hashToBulkMoveReason):
+    \* @writes: call pkg/cache/queue.ClusterQueue.handleInadmissibleHash
+    \* @writes: call pkg/cache/queue.workqueueRequeuer.reconcile
+    bulkMoved,  \* bulkMoved: the pairs <<c, h>> of a ClusterQueue c and the
+                \* scheduling hash h (Hash) of a NoFit head of c since the
+                \* requeue worker last ran. The queue puts a new Workload of
+                \* c with the hash h in the inadmissible list, not in the
+                \* heap.
+    \* The requests to the requeue worker (workqueueRequeuer):
+    \* @writes: call pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
+    \* @writes: call pkg/cache/queue.workqueueRequeuer.reconcile
+    retryReq,   \* retryReq: a request to move the inadmissible Workloads of
+                \* the Cohort back to the heap waits for the worker.
+    \* The pop epoch of the ClusterQueues (popCycle, queueInadmissibleCycle):
+    \* @writes: call pkg/cache/queue.ClusterQueue.Pop
+    \* @writes: call pkg/cache/queue.workqueueRequeuer.reconcile
+    retried     \* retried: the requeue worker ran after the pop of this
+                \* cycle (queueInadmissibleCycle >= popCycle), so a NoFit
+                \* head goes back to the heap. FALSE outside a cycle: the
+                \* next pop resets it.
 
 wlVars    == <<count, reserved, admission, admitted, evicted, finished>>
 jobVars   == <<suspended, jobDone, running>>
 cycleVars == <<cycle, booked, cyclePreempted>>
 schedVars == <<cycleVars, issuing, issuer, sticky>>
 prioVars  == <<prio, prioChanges>>
-vars      == <<wlVars, retained, jobVars, schedVars, prioVars>>
+queueVars == <<arrived, inadm, bulkMoved, retryReq, retried>>
+vars      == <<wlVars, retained, jobVars, schedVars, prioVars, queueVars>>
 
 \* The contract. The quota of the contract is the nominal quota of the
 \* Cohort. The facts that this spec does not change have their initial
@@ -1030,33 +1106,108 @@ Targets(p, s, S0) ==
     ELSE SearchFrom(p, s, S0, Attempts(p, S0), 1)
 
 -----------------------------------------------------------------------------
-(* The scheduling cycle                                                    *)
+(* The queue of each ClusterQueue in the queue manager                     *)
 
-\* The pending Workloads of the ClusterQueue c.
-PendingIn(c) == {w \in Workloads : CQOf(w) = c /\ Pending(w)}
+\* The position of w in the creation order: 1 for the oldest Workload.
+ArrivalIdx(w) == Cardinality({v \in Workloads : Rank(v) <= Rank(w)})
 
-\* The Workloads that the queue manager can give as the head of c: its
-\* sticky preemptor if it is pending, else any pending Workload (the
-\* inadmissible list of BestEffortFIFO skips a Workload until a requeue
-\* trigger, see the abstraction in the header).
-\* @code: pkg/cache/queue.Manager.Heads
+\* A user created w: the queue manager has it.
+Arrived(w) == ArrivalIdx(w) <= arrived
+
+\* The ClusterQueues use BestEffortFIFO: the inadmissible list, the bulk
+\* move and the sticky preemptor.
+BestEffort == QueueingStrategy = "BestEffortFIFO"
+
+\* The pending Workloads of the ClusterQueue c that a user created.
+PendingIn(c) == {w \in Workloads : CQOf(w) = c /\ Arrived(w) /\ Pending(w)}
+
+\* The scheduling hash of w (SchedulingEquivalenceHashing, Beta, on): the
+\* count and the effective priority. The other fields of the hash (the
+\* Pod template, the requests of one Pod, minCount, the annotation
+\* replacement-for) are the same for all Workloads of the model.
+\* @code: pkg/workload.computeSchedulingHash
+Hash(w) == <<count[w], prio[w]>>
+
+\* The heap of c: the pending Workloads of c that are not in the
+\* inadmissible list. An entry of the cycle is out of the heap until its
+\* step requeues it, but no cycle starts while a cycle runs, so the heap
+\* does not have to leave it out.
+Heap(c) == PendingIn(c) \ inadm
+
+\* The Workload a comes first in the queue order of the heap: the higher
+\* effective priority, then the older creation time (the ranks differ, so
+\* the UID is not needed). The sticky preemptor goes before both (Head).
+\* @code: pkg/cache/queue.baseCompareFunc
+QueueBefore(a, b) == prio[a] > prio[b] \/ (prio[a] = prio[b] /\ Rank(a) < Rank(b))
+
+\* The first Workload of the set X in the queue order (X is not empty).
+QueueFirst(X) == CHOOSE w \in X : \A v \in X \ {w} : QueueBefore(w, v)
+
+\* The head of c: the sticky preemptor if it is in the heap, else the
+\* first Workload of the heap in the queue order.
+\* @code: pkg/cache/queue.ClusterQueue.Pop
 \* @code: pkg/cache/queue.preemptorWorkload.stickyMatches
-HeadsOf(c) ==
-    IF sticky[c] # None /\ Pending(sticky[c]) THEN {sticky[c]} ELSE PendingIn(c)
+HeadOf(c) ==
+    IF sticky[c] # None /\ sticky[c] \in Heap(c) THEN sticky[c] ELSE QueueFirst(Heap(c))
 
-\* The sets of heads of one cycle: at most one head of each ClusterQueue
-\* with a pending Workload. A ClusterQueue can give no head: its pending
-\* Workloads wait in the inadmissible list or in the backoff, or the
-\* Workload object does not exist yet (all Workloads exist in Init, so
-\* this covers a Workload that a user creates later). A ClusterQueue with
-\* a pending preemptor always gives it: the scheduler requeued it at once
-\* (RequeueReasonPendingPreemption is immediate), and the heap puts it
-\* first.
-HeadSets ==
-    LET Cs == {c \in CQs : HeadsOf(c) # {}}
-        Ss == {c \in CQs : sticky[c] # None /\ Pending(sticky[c])}
-    IN  {Range(f) : f \in UNION {{g \in [D -> Workloads] : \A c \in D : g[c] \in HeadsOf(c)} :
-                                  D \in {X \in SUBSET Cs : Ss \subseteq X}}}
+\* The heads of one cycle: the head of each ClusterQueue with a heap that
+\* is not empty. Heads pops each active ClusterQueue.
+\* @code: pkg/cache/queue.Manager.Heads
+Heads == {HeadOf(c) : c \in {d \in CQs : Heap(d) # {}}}
+
+\* The inadmissible list after w goes there: w, and with BestEffortFIFO
+\* the Workloads of the heap of its ClusterQueue with the same hash
+\* (handleInadmissibleHash). The bulk-move map gets the hash.
+\* @code: pkg/cache/queue.ClusterQueue.handleInadmissibleHash
+InadmWithBulk(w) ==
+    inadm \cup {w} \cup {v \in Heap(CQOf(w)) : Hash(v) = Hash(w)}
+
+BulkWith(w) == bulkMoved \cup {<<CQOf(w), Hash(w)>>}
+
+\* The queue adds the Workload w that is not in the heap and not in the
+\* inadmissible list (a new Workload, or a Workload back to pending): to
+\* the inadmissible list if its hash was bulk-moved (BestEffortFIFO), else
+\* to the heap. The backoff of w has expired: the model has no
+\* requeueState, and a preemption sets Requeued=True.
+\* @code: pkg/cache/queue.ClusterQueue.PushOrUpdate
+\* @code: pkg/cache/queue.ClusterQueue.backoffWaitingTimeExpired
+PushInadm(w) ==
+    IF BestEffort /\ <<CQOf(w), Hash(w)>> \in bulkMoved THEN inadm \cup {w} ELSE inadm
+
+\* A user creates a Job, and the job reconciler creates its Workload. The
+\* Workload event handler adds the Workload to the queue. The users create
+\* the Workloads in the order of Rank. The contract has the Workload from
+\* the start, so it stutters.
+\* @env: user: the user creates the Job (the job reconciler creates the
+\*       Workload, workload.Create).
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
+\* @code: pkg/cache/queue.Manager.AddOrUpdateWorkload
+Arrive(w) ==
+    /\ ArrivalIdx(w) = arrived + 1
+    /\ arrived' = arrived + 1
+    /\ inadm' = PushInadm(w)
+    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars, prioVars,
+                   bulkMoved, retryReq, retried>>
+
+\* The requeue worker handles the request: it moves the inadmissible
+\* Workloads of all ClusterQueues of the Cohort back to the heap, clears
+\* the bulk-move maps, and marks the pop epoch of each ClusterQueue
+\* (queueInadmissibleCycle = popCycle). With one ClusterQueue, the request
+\* names the ClusterQueue, with the same effect.
+\* @code: pkg/cache/queue.workqueueRequeuer.reconcile
+\* @code: pkg/cache/queue.requeueWorkloadsCohortWithRetry
+\* @code: pkg/cache/queue.requeueWorkloadsCQWithRetry
+\* @code: pkg/cache/queue.queueInadmissibleWorkloadsWithRetry
+RetryInadmissible ==
+    /\ retryReq
+    /\ retryReq' = FALSE
+    /\ inadm' = {}
+    /\ bulkMoved' = {}
+    /\ retried' = (cycle # <<>>)
+    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars, prioVars, arrived>>
+
+-----------------------------------------------------------------------------
+(* The scheduling cycle                                                    *)
 
 \* The nominations of the head p at the start of the cycle (the assignment
 \* of the flavor assigner, and the targets of the preemptor). An entry is
@@ -1142,17 +1293,19 @@ EntrySets(H) ==
     {Range(f) : f \in {g \in [H -> UNION {Nominations(p) : p \in H}] :
                            \A p \in H : g[p] \in Nominations(p)}}
 
-\* The scheduler starts a cycle: it takes the heads, nominates them, and
+\* The scheduler starts a cycle: it pops the heads, nominates them, and
 \* orders the entries. The last cycle and its preemption writes are done.
+\* The pop starts a new epoch of each ClusterQueue, so a run of the
+\* requeue worker before it does not count (retried stays FALSE).
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/scheduler.Scheduler.nominate
 \* @code: pkg/scheduler.makeClassicalIterator
 StartCycle ==
     /\ cycle = <<>> /\ issuing = NoTargets
-    /\ \E H \in HeadSets \ {{}} :
-           \E E \in EntrySets(H) : \E s \in EntryOrders(E) : cycle' = s
+    /\ Heads # {}
+    /\ \E E \in EntrySets(Heads) : \E s \in EntryOrders(E) : cycle' = s
     /\ UNCHANGED <<wlVars, retained, jobVars, booked, cyclePreempted, issuing,
-                   issuer, sticky, prioVars>>
+                   issuer, sticky, prioVars, queueVars>>
 
 \* The cycle without the entry at the position i.
 Rest(i) == SubSeq(cycle, 1, i - 1) \o SubSeq(cycle, i + 1, Len(cycle))
@@ -1164,10 +1317,19 @@ AdvanceCycle(i, B, P) ==
     /\ cycle' = Rest(i)
     /\ booked' = IF Rest(i) = <<>> THEN {} ELSE B
     /\ cyclePreempted' = IF Rest(i) = <<>> THEN NoTargets ELSE P
+    /\ retried' = (retried /\ Rest(i) # <<>>)
 
 \* The queue forgets p as the preemptor of its ClusterQueue.
 ClearSticky(p) ==
     IF sticky[CQOf(p)] = p THEN [sticky EXCEPT ![CQOf(p)] = None] ELSE sticky
+
+\* The queue keeps p at the head of its ClusterQueue: the requeue with the
+\* reason PendingPreemption is immediate, and p is sticky with
+\* BestEffortFIFO. A StrictFIFO ClusterQueue records p without isSticky,
+\* which changes nothing in this model.
+\* @code: pkg/cache/queue.ClusterQueue.RequeueIfNotPresent
+\* @code: pkg/cache/queue.preemptorWorkload.set
+SetSticky(p) == IF BestEffort THEN [sticky EXCEPT ![CQOf(p)] = p] ELSE sticky
 
 \* The scheduler can process the next entry: the preemption writes of the
 \* last entry are done.
@@ -1232,7 +1394,7 @@ ReserveEntry ==
     /\ UNCHANGED <<count, finished, retained, jobVars, prioVars>>
     /\ AdvanceCycle(i, booked, cyclePreempted)
     /\ sticky' = ClearSticky(e.w)
-    /\ UNCHANGED <<issuing, issuer>>
+    /\ UNCHANGED <<issuing, issuer, arrived, inadm, bulkMoved, retryReq>>
 
 \* The target t with the keep k needs a write: an eviction target that is
 \* not evicted, or a partial target whose retained count is not set yet or
@@ -1256,8 +1418,8 @@ IssueTargets(i, p, T) ==
     /\ issuing' = [t \in W |-> T[t]]
     /\ issuer' = IF W = {} THEN None ELSE p
     /\ AdvanceCycle(i, booked \cup {p}, Merge(cyclePreempted, T))
-    /\ sticky' = [sticky EXCEPT ![CQOf(p)] = p]
-    /\ UNCHANGED <<wlVars, retained, jobVars, prioVars>>
+    /\ sticky' = SetSticky(p)
+    /\ UNCHANGED <<wlVars, retained, jobVars, prioVars, arrived, inadm, bulkMoved, retryReq>>
 
 \* The entry has targets. Without an overlap, it issues them if it fits
 \* with them. With an overlap, the scheduler searches again in the
@@ -1284,30 +1446,72 @@ DeferEntry ==
     /\ EntryReady
     /\ Overlaps(e) /\ RecomputeFits(e)
     /\ AdvanceCycle(i, booked \cup {e.w}, cyclePreempted)
-    /\ sticky' = [sticky EXCEPT ![CQOf(e.w)] = e.w]
-    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer, prioVars>>
+    /\ sticky' = SetSticky(e.w)
+    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer, prioVars,
+                   arrived, inadm, bulkMoved, retryReq>>
 
-\* The entry goes back to the queue with a reason other than
-\* PendingPreemption, so the queue does not keep it as the preemptor:
-\*   - NoFit, or Preempt without candidates (blockPreempt);
-\*   - the recompute after an overlap finds no targets;
-\*   - the entry no longer fits after the earlier entries of the cycle
-\*     booked their usage (skipOverlappingOrNoLongerFits).
-\* @code: pkg/scheduler.Scheduler.blockPreempt
+\* The entry has the mode NoFit, or the mode Preempt without candidates
+\* (blockPreempt): in the nomination, or in the recompute after an
+\* overlap. The requeue reason is NoFit or PreemptionNoCandidates.
+NoFitEntry(e) ==
+    \/ ~e.fit /\ e.targets = NoTargets
+    \/ /\ Overlaps(e) /\ ~RecomputeFits(e)
+       /\ NoTargets \in RecomputedTargets(e.w)
+
+\* The entry is skipped (skipOverlappingOrNoLongerFits): it no longer
+\* fits after the earlier entries of the cycle. markSkipped keeps the
+\* generic reason, and requeueAndUpdate makes it FailedAfterNomination.
+SkippedEntry(e) ==
+    \/ e.fit /\ ~ReserveFits(e)
+    \/ ~e.fit /\ e.targets # NoTargets /\ ~Overlaps(e) /\ ~EntryFits(e, e.targets)
+    \/ /\ Overlaps(e) /\ ~RecomputeFits(e)
+       /\ \E T \in RecomputedTargets(e.w) : T # NoTargets /\ ~EntryFits(e, T)
+
+\* The requeue of a NoFit entry goes to the heap: with StrictFIFO, each
+\* requeue reason except NamespaceMismatch is immediate. With
+\* BestEffortFIFO, NoFit and PreemptionNoCandidates are not immediate.
+\* @code: pkg/cache/queue.ClusterQueue.RequeueIfNotPresent
+NoFitToHeap == QueueingStrategy = "StrictFIFO"
+
+\* The skipped entry goes back to the heap, and the queue forgets it as
+\* the preemptor: FailedAfterNomination is an immediate requeue for both
+\* strategies.
 \* @code: pkg/scheduler.skipOverlappingOrNoLongerFits
 \* @code: pkg/scheduler.Scheduler.requeueAndUpdate
+\* @code: pkg/cache/queue.Manager.RequeueWorkload
 \* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
 RequeueEntry ==
     \E i \in NextIdx : LET e == cycle[i] IN
     /\ EntryReady
-    /\ \/ e.fit /\ ~ReserveFits(e)
-       \/ ~e.fit /\ e.targets = NoTargets
-       \/ ~e.fit /\ e.targets # NoTargets /\ ~Overlaps(e) /\ ~EntryFits(e, e.targets)
-       \/ /\ Overlaps(e) /\ ~RecomputeFits(e)
-          /\ \E T \in RecomputedTargets(e.w) : T = NoTargets \/ ~EntryFits(e, T)
+    /\ SkippedEntry(e)
     /\ AdvanceCycle(i, booked, cyclePreempted)
     /\ sticky' = ClearSticky(e.w)
-    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer, prioVars>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer, prioVars,
+                   arrived, inadm, bulkMoved, retryReq>>
+
+\* The NoFit entry goes back to the queue, and the queue forgets it as the
+\* preemptor. With BestEffortFIFO, it goes to the inadmissible list, with
+\* the Workloads of the heap that have its hash, unless the requeue worker
+\* ran after the pop (retried). Then it goes back to the heap.
+\* @code: pkg/scheduler.Scheduler.blockPreempt
+\* @code: pkg/scheduler.Scheduler.processEntry
+\* @code: pkg/scheduler.Scheduler.requeueAndUpdate
+\* @code: pkg/cache/queue.Manager.RequeueWorkload
+\* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
+\* Note: processEntry sets the reason NoFit; blockPreempt sets
+\*       PreemptionNoCandidates.
+RejectEntry ==
+    \E i \in NextIdx : LET e == cycle[i] IN
+    /\ EntryReady
+    /\ NoFitEntry(e)
+    /\ AdvanceCycle(i, booked, cyclePreempted)
+    /\ sticky' = ClearSticky(e.w)
+    /\ IF NoFitToHeap \/ retried
+       THEN UNCHANGED <<inadm, bulkMoved>>
+       ELSE /\ inadm' = InadmWithBulk(e.w)
+            /\ bulkMoved' = BulkWith(e.w)
+    /\ UNCHANGED <<wlVars, retained, jobVars, issuing, issuer, prioVars,
+                   arrived, retryReq>>
 
 \* The rest of the writes after the write of the target t.
 IssuingWithout(t) == [x \in DOMAIN issuing \ {t} |-> issuing[x]]
@@ -1322,7 +1526,7 @@ IssueEviction(t) ==
     /\ Contract!Evict(t)
     /\ issuing' = IssuingWithout(t)
     /\ issuer' = IF issuing' = NoTargets THEN None ELSE issuer
-    /\ UNCHANGED <<retained, cycleVars, sticky, jobVars, prioVars>>
+    /\ UNCHANGED <<retained, cycleVars, sticky, jobVars, prioVars, queueVars>>
 
 \* The eviction target t finished before its eviction write, because its
 \* Job completed. This spec keeps the contract here: the write does not
@@ -1334,7 +1538,7 @@ SkipEviction(t) ==
     /\ t \in DOMAIN issuing /\ issuing[t] = 0 /\ finished[t]
     /\ issuing' = IssuingWithout(t)
     /\ issuer' = IF issuing' = NoTargets THEN None ELSE issuer
-    /\ UNCHANGED <<wlVars, retained, jobVars, cycleVars, sticky, prioVars>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, cycleVars, sticky, prioVars, queueVars>>
 
 \* The preemptor asks the partial target t to shrink: one status patch
 \* with the retained count and PartiallyPreempted=True. The count only
@@ -1351,38 +1555,52 @@ IssuePartial(t) ==
                        IF reserved[t] /\ (@ = 0 \/ @ > issuing[t]) THEN issuing[t] ELSE @]
     /\ issuing' = IssuingWithout(t)
     /\ issuer' = IF issuing' = NoTargets THEN None ELSE issuer
-    /\ UNCHANGED <<wlVars, jobVars, cycleVars, sticky, prioVars>>
+    /\ UNCHANGED <<wlVars, jobVars, cycleVars, sticky, prioVars, queueVars>>
 
 -----------------------------------------------------------------------------
 (* The job reconciler, the Workload reconciler and the Job controller: the *)
 (* steps of the contract.                                                  *)
 
 \* @code: pkg/controller/core.WorkloadReconciler.syncAdmittedCondition
-AdmitAfterChecks(w) == Contract!AdmitAfterChecks(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
+AdmitAfterChecks(w) == Contract!AdmitAfterChecks(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileSuspendedJob
 \* @code: pkg/controller/jobframework.JobReconciler.startJob
-StartJob(w) == Contract!StartJob(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
+StartJob(w) == Contract!StartJob(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 \* The job reconciler stops the Job of an evicted Workload.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* @code: pkg/controller/jobframework.JobReconciler.stopJob
 \* @code: pkg/controller/jobs/job.Job.Stop
-StopJob(w) == Contract!StopJob(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
+StopJob(w) == Contract!StopJob(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 \* The job reconciler releases the quota of an evicted Workload after its
-\* Job stopped. The Workload goes back to the queue. The retained count
-\* goes with status.admission.
+\* Job stopped. The retained count goes with status.admission. The
+\* Workload event handler sees the Workload back to pending: it adds the
+\* Workload to the queue (PushInadm), and it asks the requeue worker to
+\* move the inadmissible Workloads of the Cohort back to the heap.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
 \* @code: pkg/workload.ReleaseQuotaAfterEviction
+\* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
+\* @code: pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
 ReleaseAfterEviction(w) ==
     /\ Contract!ReleaseAfterEviction(w)
     /\ retained' = [retained EXCEPT ![w] = 0]
-    /\ UNCHANGED <<schedVars, prioVars>>
+    /\ inadm' = PushInadm(w)
+    /\ retryReq' = TRUE
+    /\ UNCHANGED <<schedVars, prioVars, arrived, bulkMoved, retried>>
 
+\* The job reconciler finishes the Workload. The Workload event handler
+\* removes it from the queue and asks the requeue worker to move the
+\* inadmissible Workloads of the Cohort back to the heap.
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
 \* @code: pkg/workload.Finish
-MarkFinished(w) == Contract!MarkFinished(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
+\* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
+MarkFinished(w) ==
+    /\ Contract!MarkFinished(w)
+    /\ inadm' = inadm \ {w}
+    /\ retryReq' = TRUE
+    /\ UNCHANGED <<retained, schedVars, prioVars, arrived, bulkMoved, retried>>
 
 \* The ungater removes the scheduling gate of a Pod of the elastic Job only
 \* below the retained count, while a retained count is set: a Pod that the
@@ -1396,14 +1614,14 @@ UngateWithinRetained(w) == retained[w] = 0 \/ running[w] < retained[w]
 PodStart(w) ==
     /\ Contract!PodStart(w)
     /\ UngateWithinRetained(w)
-    /\ UNCHANGED <<retained, schedVars, prioVars>>
+    /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 \* @env: kubernetes: the Job controller deletes a Pod of a suspended Job.
-PodStop(w) == Contract!PodStop(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
+PodStop(w) == Contract!PodStop(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 \* @env: kubernetes: the Pods complete, and the Job gets a terminal
 \*       condition.
-JobComplete(w) == Contract!JobComplete(w) /\ UNCHANGED <<retained, schedVars, prioVars>>
+JobComplete(w) == Contract!JobComplete(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 -----------------------------------------------------------------------------
 (* The steps of a partial preemption after the request                     *)
@@ -1422,7 +1640,7 @@ ReclaimPod(w) ==
     /\ ~suspended[w] /\ ~jobDone[w]
     /\ running[w] > retained[w]
     /\ Contract!PodFail(w)
-    /\ UNCHANGED <<retained, schedVars, prioVars>>
+    /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 \* The admitted count after the release: the Pods that still run, but not
 \* above the admitted count and not below the retained count.
@@ -1443,7 +1661,7 @@ ReleaseReclaimedQuota(w) ==
     /\ ReleasedCount(w) < admission[w]
     /\ admission' = [admission EXCEPT ![w] = ReleasedCount(w)]
     /\ UNCHANGED <<count, reserved, admitted, evicted, finished, retained,
-                   jobVars, schedVars, prioVars>>
+                   jobVars, schedVars, prioVars, queueVars>>
 
 -----------------------------------------------------------------------------
 (* Priority changes                                                        *)
@@ -1462,8 +1680,7 @@ ReleaseReclaimedQuota(w) ==
 (*     them.                                                               *)
 (* The queue keeps the sticky preemptor at the head after a change of its  *)
 (* priority (stickyMatches does not compare the priority or the            *)
-(* generation), so HeadsOf does not read the priority. The other order of  *)
-(* the queue is free in this model (HeadsOf).                              *)
+(* generation). The rest of the heap follows the new priority (HeadOf).    *)
 
 \* A change of the priority is possible now: the bound of the model
 \* allows one more change.
@@ -1474,8 +1691,26 @@ PrioChangeAllowed == prioChanges < PrioBudget
 \* nothing), no cycle runs, and no preemption write is in progress.
 CanChangePriority(w) ==
     /\ PrioChangeAllowed
-    /\ ~finished[w]
+    /\ Arrived(w) /\ ~finished[w]
     /\ cycle = <<>> /\ issuing = NoTargets
+
+\* The Workload event handler after a change of the priority of w to v.
+\*   - w is pending: the queue updates w. If w is in the inadmissible list,
+\*     the change of the spec moves it to the heap, unless its new hash
+\*     was bulk-moved. A Workload in the heap stays there in its new place.
+\*   - w has a quota reservation: the handler asks the requeue worker to
+\*     move the inadmissible Workloads of the Cohort back to the heap.
+\* @code: pkg/controller/core.WorkloadReconciler.handlePendingWorkload
+\* @code: pkg/cache/queue.ClusterQueue.PushOrUpdate
+\* @code: pkg/controller/core.shouldRequeueInadmissibleWorkloads
+\* @code: pkg/workload.PriorityChanged
+PrioQueue(w, v) ==
+    IF Pending(w)
+    THEN /\ inadm' = IF w \in inadm /\ ~(BestEffort /\ <<CQOf(w), <<count[w], v>>>> \in bulkMoved)
+                     THEN inadm \ {w} ELSE inadm
+         /\ UNCHANGED retryReq
+    ELSE /\ retryReq' = TRUE
+         /\ UNCHANGED inadm
 
 \* The job reconciler or the WorkloadPriorityClass reconciler writes a new
 \* spec.priority, with one Update of the Workload. The job reconciler does
@@ -1489,9 +1724,9 @@ CanChangePriority(w) ==
 \* @code: pkg/controller/core.WorkloadPriorityClassReconciler.Reconcile
 UpdatePriority(w) ==
     /\ CanChangePriority(w)
-    /\ \E v \in PrioValues \ {prio[w]} : prio' = [prio EXCEPT ![w] = v]
+    /\ \E v \in PrioValues \ {prio[w]} : prio' = [prio EXCEPT ![w] = v] /\ PrioQueue(w, v)
     /\ prioChanges' = Min(prioChanges + 1, PrioBudget)
-    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars, arrived, bulkMoved, retried>>
 
 \* An external controller (for example kueue-priority-booster) writes
 \* spec.priorityBoost of w, and the effective priority changes. Only with
@@ -1502,9 +1737,9 @@ UpdatePriority(w) ==
 BoostPriority(w) ==
     /\ PriorityBoost
     /\ CanChangePriority(w)
-    /\ \E v \in PrioValues \ {prio[w]} : prio' = [prio EXCEPT ![w] = v]
+    /\ \E v \in PrioValues \ {prio[w]} : prio' = [prio EXCEPT ![w] = v] /\ PrioQueue(w, v)
     /\ prioChanges' = Min(prioChanges + 1, PrioBudget)
-    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars>>
+    /\ UNCHANGED <<wlVars, retained, jobVars, schedVars, arrived, bulkMoved, retried>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -1525,6 +1760,8 @@ Init ==
     /\ sticky = [c \in CQs |-> None]
     /\ prio = [w \in Workloads |-> Prio(w)]
     /\ prioChanges = 0
+    /\ arrived = 0 /\ inadm = {} /\ bulkMoved = {}
+    /\ retryReq = FALSE /\ retried = FALSE
 
 \* All Workloads are finished.
 Done == \A w \in Workloads : finished[w]
@@ -1536,7 +1773,12 @@ Terminate == Done /\ UNCHANGED vars
 \* The steps of the scheduler.
 SchedulerStep ==
     \/ StartCycle \/ ReserveEntry \/ PreemptEntry \/ DeferEntry \/ RequeueEntry
+    \/ RejectEntry
     \/ \E t \in Workloads : IssueEviction(t) \/ SkipEviction(t) \/ IssuePartial(t)
+
+\* The steps of the queue: a user creates a Workload, and the requeue
+\* worker runs.
+QueueStep == RetryInadmissible \/ \E w \in Workloads : Arrive(w)
 
 \* The steps of the reconcilers and of the Job controller for w.
 JobStep(w) ==
@@ -1549,6 +1791,7 @@ PrioStep(w) == UpdatePriority(w) \/ BoostPriority(w)
 
 Next ==
     \/ SchedulerStep
+    \/ QueueStep
     \/ \E w \in Workloads : JobStep(w) \/ PrioStep(w)
     \/ Terminate
 
@@ -1592,6 +1835,10 @@ TypeOK ==
     /\ sticky \in [CQs -> Workloads \cup {None}]
     /\ prio \in [Workloads -> Priorities]
     /\ prioChanges \in 0..PrioBudget
+    /\ arrived \in 0..Cardinality(Workloads)
+    /\ inadm \subseteq Workloads
+    /\ bulkMoved \subseteq CQs \X ((1..MaxCount) \X Priorities)
+    /\ retryReq \in BOOLEAN /\ retried \in BOOLEAN
 
 \* The preemptor evicts or shrinks a Workload only if the preemption policy
 \* of its ClusterQueue allows it: a Workload of the same ClusterQueue under
@@ -1655,6 +1902,27 @@ FairTargetsJustified ==
     [][FairSharing /\ cycle = <<>> /\ cycle' # <<>> =>
           \A i \in DOMAIN cycle' : FairJustified(cycle'[i])]_vars
 
+\* With StrictFIFO, the head of a ClusterQueue blocks the ClusterQueue:
+\* each cycle takes, from each ClusterQueue with a pending Workload, the
+\* first pending Workload in the order of the priority and then of the
+\* creation time, also when it did not fit in the last cycle. The property
+\* restates the API documentation and does not use the queue variables.
+\* Origin: upstream intent: the API documentation of QueueingStrategy
+\* ("StrictFIFO: workloads are ordered strictly by creation time. Older
+\* workloads that can't be admitted will block admitting newer workloads
+\* even if they fit available quota"; "StrictFIFO means that workloads of
+\* the same priority are ordered strictly by creation time").
+StrictHead(c) ==
+    LET P == PendingIn(c) IN
+    CHOOSE w \in P : \A v \in P \ {w} :
+        prio[w] > prio[v] \/ (prio[w] = prio[v] /\ Rank(w) < Rank(v))
+
+StrictFIFOOrder ==
+    [][QueueingStrategy = "StrictFIFO" /\ cycle = <<>> /\ cycle' # <<>> =>
+          \A c \in CQs :
+              PendingIn(c) # {} =>
+                  \E i \in DOMAIN cycle' : cycle'[i].w = StrictHead(c)]_vars
+
 \* A partial preemption never asks a Workload to shrink below its floor.
 \* Origin: upstream intent: the Workload webhook rejects a retainedCount
 \* below minRetainedCount ("The target may not shrink the PodSet below
@@ -1716,7 +1984,55 @@ IssuingLemma ==
 \* ClusterQueue.
 StickyLemma == \A c \in CQs : sticky[c] # None => CQOf(sticky[c]) = c
 
-SchedulerLemma == BookedLemma /\ CycleLemma /\ IssuingLemma /\ StickyLemma
+\* The queue holds only pending Workloads that a user created, and no entry
+\* of the cycle: the scheduler popped the entries, and only one entry of a
+\* ClusterQueue is in a cycle, so no bulk move reaches another entry. The
+\* entries, the booked entries, the preemptor of the writes and the sticky
+\* preemptors are Workloads that a user created. The worker marks the pop
+\* epoch only during a cycle. StrictFIFO has no inadmissible list, no
+\* bulk move and no sticky preemptor.
+QueueLemma ==
+    /\ inadm \subseteq {w \in Workloads : Arrived(w) /\ Pending(w)}
+    /\ \A i \in DOMAIN cycle : Arrived(cycle[i].w) /\ cycle[i].w \notin inadm
+    /\ \A w \in booked : Arrived(w)
+    /\ issuer # None => Arrived(issuer)
+    /\ \A c \in CQs : sticky[c] # None => Arrived(sticky[c])
+    /\ retried => cycle # <<>>
+    /\ ~BestEffort => inadm = {} /\ bulkMoved = {} /\ \A c \in CQs : sticky[c] = None
+
+\* The hashes of the bulk-move map that no Workload of the inadmissible
+\* list has: old hashes of Workloads whose priority changed after the bulk
+\* move.
+StaleHashes ==
+    {b \in bulkMoved : \A v \in inadm : <<CQOf(v), Hash(v)>> # b}
+
+\* Each Workload of the inadmissible list has its hash in the bulk-move map:
+\* a NoFit head puts both there, and the worker clears both. Each hash of
+\* the map has the count of a Workload of its ClusterQueue. Each priority
+\* change leaves at most one old hash: the hash of the changed Workload.
+\* The induction does not need this bound, but it removes start states of
+\* the inductive checks.
+BulkLemma ==
+    /\ \A w \in inadm : <<CQOf(w), Hash(w)>> \in bulkMoved
+    /\ \A b \in bulkMoved :
+           \E v \in Workloads : CQOf(v) = b[1] /\ count[v] = b[2][1]
+    /\ Cardinality(StaleHashes) <= prioChanges
+
+SchedulerLemma ==
+    BookedLemma /\ CycleLemma /\ IssuingLemma /\ StickyLemma /\ QueueLemma /\ BulkLemma
+
+\* A Workload that a user did not create yet has the initial state: the
+\* scheduler took no step for it, and its priority did not change. The
+\* induction does not need this lemma (the queue has only the Workloads
+\* that a user created), but it removes start states of the inductive
+\* checks.
+ArrivalLemma ==
+    \A w \in Workloads :
+        ~Arrived(w) =>
+            /\ ~reserved[w] /\ admission[w] = 0 /\ ~admitted[w]
+            /\ ~evicted[w] /\ ~finished[w] /\ retained[w] = 0
+            /\ suspended[w] /\ ~jobDone[w] /\ running[w] = 0
+            /\ prio[w] = Prio(w)
 
 \* The Job of a pending elastic Workload is not done. IndBody of Lifecycle
 \* has this fact only for a Workload that is not a slot: a slot of a
@@ -1735,12 +2051,14 @@ ContractRunOnlyWhenAdmitted    == Contract!RunOnlyWhenAdmitted
 ContractConditionsConsistent   == Contract!ConditionsConsistent
 
 \* An inductive invariant: TypeOK, the lemmas of the contract (IndBody of
-\* Lifecycle), the lemmas of the scheduler, the lemma of the elastic
-\* Workload, and the floor of a partial preemption.
+\* Lifecycle), the lemmas of the scheduler and the queue, the lemma of the
+\* elastic Workload, the lemma of the creation, and the floor of a partial
+\* preemption.
 \* MCPreemption.inductive.cfg and MCPreemption.inductive-partial.cfg check
 \* it.
 IndInv ==
-    TypeOK /\ Contract!IndBody /\ SchedulerLemma /\ ElasticLemma /\ RetainedWithinFloor
+    /\ TypeOK /\ Contract!IndBody /\ SchedulerLemma /\ ElasticLemma /\ ArrivalLemma
+    /\ RetainedWithinFloor
 
 -----------------------------------------------------------------------------
 (* Refinement of the contract and the properties of steps                  *)
