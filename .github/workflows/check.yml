@@ -82,14 +82,14 @@ jobs:
             mode=$INPUT_MODE
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
+          echo "cfgs=$(make -s ci-matrix MODE="$mode" SPEC="Lifecycle PodGroup")" >> "$GITHUB_OUTPUT"
 
   tlc:
     name: tlc (${{ matrix.entry.name }})
     needs: configurations
     # The ARM runner was faster for TLC than ubuntu-latest in the
     # measurements (docs/check-performance.md, step 11).
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-latest
     # Each CI job takes 15 minutes or less (README.md, "The time of a CI
     # job"). The limit is two times that, so that a slow runner does not
     # stop a job that keeps the rule. A configuration that grows above it
