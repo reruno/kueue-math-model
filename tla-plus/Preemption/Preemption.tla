@@ -141,6 +141,17 @@
 (*       change: the priority order w1 < w3 < w2 is enough. Override: no   *)
 (*       PreemptionsStop in a configuration that can reach this order.     *)
 (*       Configuration: finding-reclaim-any-loop.                          *)
+(*   P3. ShrinkRequeues: the elastic ungater lowers the admitted count of  *)
+(*       a partial target (ReleaseReclaimedQuota), and the quota above the *)
+(*       new count is free at once. The Workload event handler sends a     *)
+(*       request to the requeue worker only if a count of spec.podSets     *)
+(*       goes down (shouldRequeueInadmissibleWorkloads), and the ungater   *)
+(*       writes only status.admission. So a Workload in the inadmissible   *)
+(*       list that fits the freed quota waits until another event of the   *)
+(*       Cohort. It breaks InadmissibleRetried. Override:                  *)
+(*       ShrinkRequeues <- ShrinkRequeuesAlways, or no                     *)
+(*       InadmissibleRetriedIfFair with the gate on. Configuration:        *)
+(*       finding-shrink-stays-inadmissible.                                *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors; 3 and 6 also add some):       *)
 (*   1. One Cohort with one level, no borrowing limit, no lending limit,   *)
@@ -1594,16 +1605,23 @@ ReleaseAfterEviction(w) ==
     /\ retryReq' = TRUE
     /\ UNCHANGED <<schedVars, prioVars, arrived, bulkMoved, retried>>
 
+\* The Workload event handler of a finished Workload asks the requeue
+\* worker to move the inadmissible Workloads of the Cohort back to the
+\* heap. It is a named guard.
+\* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
+\* @code: pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
+FinishRequeues == TRUE
+
 \* The job reconciler finishes the Workload. The Workload event handler
 \* removes it from the queue and asks the requeue worker to move the
-\* inadmissible Workloads of the Cohort back to the heap.
+\* inadmissible Workloads of the Cohort back to the heap (FinishRequeues).
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
 \* @code: pkg/workload.Finish
 \* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
 MarkFinished(w) ==
     /\ Contract!MarkFinished(w)
     /\ inadm' = inadm \ {w}
-    /\ retryReq' = TRUE
+    /\ retryReq' = (retryReq \/ FinishRequeues)
     /\ UNCHANGED <<retained, schedVars, prioVars, arrived, bulkMoved, retried>>
 
 \* The ungater removes the scheduling gate of a Pod of the elastic Job only
@@ -1651,12 +1669,28 @@ ReclaimPod(w) ==
 \* @code: pkg/controller/elasticjobs.elasticJobUngater.releaseReclaimedQuota
 ReleasedCount(w) == Max(Min(admission[w], running[w]), retained[w])
 
+\* The Workload event handler asks the requeue worker to move the
+\* inadmissible Workloads back after the release of ReleaseReclaimedQuota.
+\* The update goes from admitted to admitted, so the handler calls
+\* shouldRequeueInadmissibleWorkloads. That function compares the counts
+\* of spec.podSets (ExtractPodSetCountsFromWorkload) and
+\* status.reclaimablePods, not status.admission, so it returns false, and
+\* the handler only updates the cache. This is open finding P3 (see the
+\* header). The configurations that check InadmissibleRetriedIfFair with
+\* the gate on override it (MCPreemption: ShrinkRequeuesAlways).
+\* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
+\* @code: pkg/controller/core.shouldRequeueInadmissibleWorkloads
+\* @code: pkg/workload.ExtractPodSetCountsFromWorkload
+ShrinkRequeues == FALSE
+
 \* The elastic ungater lowers the admitted count of an admitted Workload
 \* with a pending request to ReleasedCount, in one status patch. The quota
-\* above it is free at once. The ungater skips a finished or evicted
-\* Workload (shouldUngate, IsEvicted). In the contract, this is
-\* ShrinkAdmission. The step writes the admission itself, so that a broken
-\* ReleasedCount shows as a violation of the contract.
+\* above it is free at once: the event handler updates the cache. The
+\* ungater skips a finished or evicted Workload (shouldUngate, IsEvicted).
+\* In the contract, this is ShrinkAdmission. The step writes the admission
+\* itself, so that a broken ReleasedCount shows as a violation of the
+\* contract. The event handler sends no request to the requeue worker
+\* (ShrinkRequeues, open finding P3).
 \* @code: pkg/controller/elasticjobs.elasticJobUngater.Reconcile
 \* @code: pkg/controller/elasticjobs.elasticJobUngater.releaseReclaimedQuota
 ReleaseReclaimedQuota(w) ==
@@ -1664,8 +1698,9 @@ ReleaseReclaimedQuota(w) ==
     /\ admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ ReleasedCount(w) < admission[w]
     /\ admission' = [admission EXCEPT ![w] = ReleasedCount(w)]
+    /\ retryReq' = (retryReq \/ ShrinkRequeues)
     /\ UNCHANGED <<count, reserved, admitted, evicted, finished, retained,
-                   jobVars, schedVars, prioVars, queueVars>>
+                   jobVars, schedVars, prioVars, arrived, inadm, bulkMoved, retried>>
 
 -----------------------------------------------------------------------------
 (* Priority changes                                                        *)
@@ -2131,5 +2166,31 @@ ShrinkFairness(w) ==
 PartialPreemptionCompletesIfFair ==
     \A w \in Workloads :
         ShrinkFairness(w) => ((PendingShrink(w) /\ ~finished[w]) ~> ~PendingShrink(w) \/ finished[w])
+
+\* The free quota of the Cohort covers the Workload w: its count fits in
+\* the nominal quota of the Cohort minus the charges of the scheduler cache
+\* (QuotaFits outside a cycle, ClusterQueueSnapshot.Available without
+\* limits).
+FitsFree(w) == count[w] <= TotalNominal - SumOver(ChargeFn, Workloads)
+
+\* A Workload in the inadmissible list does not wait there for good while
+\* the free quota covers it: the requeue worker moves it back to the heap,
+\* or the quota is used again. Controllers checks the same rule with the
+\* informer copy (InadmissibleRetried of Controllers); this spec checks it
+\* with the preemption steps, the partial preemption and the priority
+\* changes.
+\* Origin: upstream intent (BestEffortFIFO retries an inadmissible Workload
+\* when the quota that blocked it becomes free:
+\* QueueAssociatedInadmissibleWorkloadsAfter, pkg/cache/queue/manager.go;
+\* the scale-down trigger of shouldRequeueInadmissibleWorkloads, PR #6395,
+\* moves the inadmissible Workloads when an elastic Workload frees quota).
+InadmissibleRetried ==
+    \A w \in Workloads :
+        (w \in inadm /\ FitsFree(w)) ~> (w \notin inadm \/ ~FitsFree(w))
+
+\* InadmissibleRetried under the weak fairness of the requeue worker only.
+\* The other steps need no fairness: a Job can run for good, and the rule
+\* must hold also then. The configurations check it under Spec.
+InadmissibleRetriedIfFair == WF_vars(RetryInadmissible) => InadmissibleRetried
 
 =============================================================================

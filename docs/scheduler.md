@@ -45,20 +45,29 @@ scheduler:
 The preemption targets come from the classical target search of Kueue
 (model limit 2). The search is in the shared module
 `tla-plus/PreemptionTargets.tla`, and `Preemption` uses the same module.
+`Setup` gives the search the real values of the preemption policies:
+`withinClusterQueue` (`Never`, `LowerPriority` or
+`LowerOrNewerEqualPriority`), `reclaimWithinCohort`, and
+`borrowWithinCohort` with its `maxPriorityThreshold`. `Setup.rank` is the
+creation order of the Workloads. The search uses it as the queue order
+timestamp of `LowerOrNewerEqualPriority`.
 
 ## The target search
 
 The preemption oracle (`PreemptionOracle.SimulatePreemption`) runs the
 classical search of `Preemptor.getTargets` for one flavor and one count.
 `Oracle` gives one result for each order of the candidates. A search is a
-record `[w, f, n]`: the preemptor, the flavor and the count. The spec
-gives the shared module the parts that read its quota tree:
+record `[w, f, n, need, req]`: the preemptor, the flavor, the count, the
+resources that need preemption (`frsNeedPreemption`), and the resources
+that the search must fit (the request). The spec gives the shared module
+the parts that read its quota tree:
 
 | Part | Operator | Kueue code |
 |---|---|---|
 | The class of the ClusterQueue of a candidate: the same ClusterQueue, the hierarchy class, the priority class, or none. The walk goes from the parent of the preemptor ClusterQueue to the root. A ClusterQueue of another subtree is a candidate only if it and each Cohort between it and the lowest common ancestor use more than their quota. The class is `hierarchy` if the preemptor has the advantage before this ancestor. | `ClassIn`, `AdvAt`, `BelowOver` | `collectHierarchicalReclaimCQs`, `collectSubtreeCQs`, `QuantitiesFitInQuota`, `IsWithinNominalInResources` |
 | The bucket of a ClusterQueue of another subtree is valid while the same nodes still use more than their quota in the current snapshot. | `BucketValidIn` | `isAnyNodeBelowAncestorWithinNominal`, `advanceToEligible` |
-| The preemptor fits: the count is available, and an attempt without borrowing also needs no borrowing. | `QuotaFitsIn` | `workloadQuotaFits` |
+| The preemptor fits: each resource of the request is available, and an attempt without borrowing also needs no borrowing. | `QuotaFitsIn` | `workloadQuotaFits` |
+| A candidate uses at least one resource that needs preemption. | `UsesNeeded` | `WorkloadUsesResources` |
 | The snapshot without the targets. | `SimRemoveIn` | `SimulateWorkloadRemoval` |
 
 The shared module gives the variant (`classifyPreemptionVariant`), the
@@ -66,9 +75,34 @@ candidate order of the cache iterator, the attempts with and without
 borrowing (`classicalPreemptionStrategy`), the walk and the fill-back.
 No targets give `NoCandidates`, or `NoFit` for the call of
 `canPreemptWithinClusterQueue`. A target in the same ClusterQueue gives
-`Preempt`, else `Reclaim`. The final targets of the entry are the
-targets of the oracle: Kueue computes them again with the same snapshot
-and the same order.
+`Preempt`, else `Reclaim`. The oracle searches for one resource of the
+flavor (`need = req = {r}`).
+
+The planner (`nativePlanner.Plan`, `PlanOf`) computes the final targets
+of an assignment in the mode `Preempt`. Its search needs preemption for
+each resource in the mode `Preempt`, also `NoCandidates`
+(`flavorResourcesNeedPreemption`), and it must fit all the requested
+resources. If the Workload requests one resource, this search is the
+search of the oracle with the same snapshot and the same order, so the
+final targets are the targets of the oracle. Without final targets, the
+entry is `NoCandidates`.
+
+## More than one resource
+
+`Setup.resources` are the resources of the one resource group, and
+`Setup.request[w][r]` is the request of one Pod. The quota tree, the
+usage and the snapshot are for a flavor-resource pair `<<f, r>>`
+(`FRs`). The flavor assigner evaluates each requested resource of a
+flavor (`ResResults`, `fitsResourceQuota`). The flavor gets the worst
+preemption mode and the deepest borrowing level of its resources
+(`FlavorResults`, `evaluateFlavorResources`, PR #18823). So the scarce
+(dominant) resource of the Workload decides the mode of the flavor. The
+fit check of `processEntry`, the booking and the reservation of
+capacity use all the resources of the assignment.
+
+The contract counts Pods. Each Pod requests at least 1 of a resource, so
+the contract quota is the sum of the nominal quota of all flavors and
+resources (`TotalQuota`).
 
 ## Why this level of abstraction
 
@@ -156,16 +190,31 @@ The setups are in `MCScheduler.tla`:
   setup of the finding S1.
 - `SetupTree`: a hierarchical Cohort with a Cohort that has its own
   quota and a Cohort with a `borrowingLimit`.
+- `SetupRes`: two resources (`cpu` and `mem`), one Cohort with `cqA`
+  (2 cpu, 2 mem) and `cqB` (1 cpu, 1 mem, no Workloads), one flavor.
+  `w1` (1 cpu, 2 mem), `w2` (1 cpu, 1 mem, count 2, minCount 1) and `w3`
+  (1 cpu, no mem) are in `cqA`. `SetupResLend` gives `cqB` 2 cpu.
+  `SetupResInd` has only `w1` and `w2`, for the inductive check.
+- `SetupPolicies`: one Cohort with `cqA` and `cqB`, one flavor, nominal
+  1 each. `cqA` preempts in its queue with `LowerOrNewerEqualPriority`.
+  `cqB` reclaims and preempts while it borrows, with a
+  `maxPriorityThreshold` of 0. `w2` (`cqA`, 2 Pods) can borrow the quota
+  of `cqB`. Then `w1` (`cqA`, the same priority, older) can preempt it,
+  and the threshold keeps `w2` from the borrowing preemption of `w3`
+  (`cqB`, a higher priority).
 
 | Configuration | Setup | Distinct states | Result |
 |---|---|---|---|
 | `MCScheduler.cfg` | `SetupFlat`, with evictions | 6,620 | No error: 5 Scheduler invariants, `IndInv`, the contract invariants, `ContractSpec` and 2 step properties. |
 | `MCScheduler.three.cfg` | `SetupThree` | 40,900 | No error. |
 | `MCScheduler.tree.cfg` | `SetupTree` | 2,720 | No error. |
+| `MCScheduler.policies.cfg` | `SetupPolicies` | 1,175 | No error. |
+| `MCScheduler.resources.cfg` | `SetupRes` | 2,720 | No error. |
+| `MCScheduler.inductive-resources.cfg` | `SetupResInd` | 3,828 start states | No error: `IndInv` is inductive with two resources. |
 | `MCScheduler.progress.cfg` | `SetupFlat`, no evictions, `FairSpec` | 424 | No error: `ContractProgress`. |
 | `MCScheduler.inductive.cfg` | `SetupFlat` with 2 Workloads | 5,368 start states | No error: `IndInv` is inductive. |
-| 5 broken configurations | `SetupFlat` or `SetupInd` | 2 to 34,549 | Each fails on its own property, as expected. `broken-inductive-lemma` removes the lemma `GrantWithinBounds`. |
-| 7 witness configurations | `SetupFlat` or `SetupTree` | 2 to 49 | Each scenario is reachable: borrowing, partial admission, the second flavor, a Job that runs with a partial admission, a Cohort that borrows from its parent, two admissions in one cycle, a reclaim with a hierarchical advantage (`witness-hierarchy-target`). |
+| 6 broken configurations | `SetupFlat`, `SetupInd` or `SetupRes` | 2 to 34,549 | Each fails on its own property, as expected. `broken-inductive-lemma` removes the lemma `GrantWithinBounds`. `broken-one-resource` checks only the quota of cpu (`CheckedRes <- CheckedResCpu`). |
+| 12 witness configurations | `SetupFlat`, `SetupTree`, `SetupPolicies`, `SetupRes` or `SetupResLend` | 2 to 49 | Each scenario is reachable: borrowing, partial admission, the second flavor, a Job that runs with a partial admission, a Cohort that borrows from its parent, two admissions in one cycle, a reclaim with a hierarchical advantage (`witness-hierarchy-target`), a target of the same priority that is newer (`witness-newer-equal`), a candidate that the `maxPriorityThreshold` keeps from the borrowing preemption (`witness-threshold-block`), a preemption for memory while the cpu fits (`witness-preempt-other-fits`), final targets of the planner that differ from the targets of the oracle of one resource (`witness-planner-targets`), and a Workload with a lower priority that is not a candidate, because it requests no memory (`witness-unused-resource`). |
 | `MCScheduler.finding-fit-after-other-preemptions.cfg` | `SetupThree`, S1 on | 12 | Fails on `CohortQuotaSafety`, as expected. |
 
 ## Open finding S1
@@ -192,12 +241,17 @@ correct configurations turn S1 off with `FitsRemovesIfPreempting`, and
 
 The header of `Scheduler.tla` lists them. In short:
 
-1. One resource, one PodSet, one resource group. All ClusterQueues list
-   the flavors in the same order.
-2. The preemption targets come from the classical search. Not modeled:
-   fair sharing, the `maxPriorityThreshold` of `borrowWithinCohort`, the
-   policy `LowerOrNewerEqualPriority`, partial preemption and priority
-   changes. Every order of the candidates with the same key is possible.
+1. One PodSet and one resource group. The group can have more than one
+   resource. All ClusterQueues list the flavors in the same order. Not
+   modeled: two PodSets in a Workload (the PodSet groups, a flavor for
+   each PodSet, and the reducer over more than one PodSet).
+2. The preemption targets come from the classical search, with the
+   policies of `Setup`. The queue order timestamp is the creation order
+   (`Setup.rank`), because the spec has no eviction by a PodsReady
+   timeout or an AdmissionCheck. Not modeled: fair sharing, partial
+   preemption and priority changes. Every order of the candidates with
+   the same key is possible. With more than one resource, the search of
+   the planner takes its own order: a superset of the code.
 3. The heads are any set with at most one Workload for each ClusterQueue.
    The FIFO timestamps are free.
 4. The flavor scan state is free (a superset of the code).

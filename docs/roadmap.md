@@ -15,7 +15,7 @@ the level below it.
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 18 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 9 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
-| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 3 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`), 9 model limits (`docs/preemption.md`). |
+| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 4 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`; P3, the release of a partial preemption does not retry the inadmissible Workloads), 9 model limits (`docs/preemption.md`). |
 
 ### Level 1: the contract (done)
 
@@ -694,9 +694,8 @@ The open finding S1 and the model limits 1 to 6 are in the header of
 
 Not done yet:
 
-- More than one resource and more than one PodSet (model limit 1).
-- The real candidate rules of the preemption (from the Preemption spec)
-  in place of the superset of `Candidate` (model limit 2).
+- More than one PodSet in a Workload (model limit 1). More than one
+  resource in a resource group is done (`MCScheduler.resources.cfg`).
 - The fair sharing order of the entries (the hierarchical tournament;
   `Preemption` has it for one Cohort level), the refill pass and the
   preemption limits.
@@ -769,6 +768,14 @@ controller (KEP-7990) changes it between two cycles, a bounded number of
 times. `PreemptionsStop` checks that a finite number of changes starts
 only a finite number of preemptions.
 
+The inadmissible list: `InadmissibleRetriedIfFair` checks that a Workload
+in the inadmissible list does not wait there for good while the free
+quota covers it (`InadmissibleRetried` of `Controllers` checks the same
+rule with the informer copy). With partial preemption, TLC found the open
+finding P3: the elastic ungater lowers `status.admission`, and
+`shouldRequeueInadmissibleWorkloads` compares only the counts of
+`spec.podSets`, so no event moves the inadmissible Workloads back.
+
 Not done yet:
 
 - Partial preemption with more than one opted-in Workload, the re-growth
@@ -783,10 +790,11 @@ Not done yet:
   is in `docs/preemption.md`).
 - The preemption limits and a hierarchical Cohort.
 - The target search in `Scheduler`: done for the classical algorithm
-  (the shared module `PreemptionTargets`). Not done: the
-  `maxPriorityThreshold` and the policy `LowerOrNewerEqualPriority` in
-  `Setup`, fair sharing and partial preemption in `Scheduler`, and a
-  hierarchical Cohort in `Preemption`.
+  (the shared module `PreemptionTargets`), with all the policies of the
+  API in `Setup` (`LowerOrNewerEqualPriority` and the
+  `maxPriorityThreshold`, `MCScheduler.policies.cfg`). Not done: fair
+  sharing and partial preemption in `Scheduler`, and a hierarchical
+  Cohort in `Preemption`.
 - Priority changes in `Scheduler`, and the gate
   `PrioritizePreemptorWorkloads` (Alpha, off).
 - The queue in `Preemption`: done for one queueing strategy for all

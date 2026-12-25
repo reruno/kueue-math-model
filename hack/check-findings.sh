@@ -32,6 +32,7 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
     /^[A-Z]/ { inv = 0; prop = 0 }
     inv && $1 == "PodCapacitySafety" { podcap = 1 }
     prop && $1 == "PreemptionsStop" { stop = 1 }
+    prop && $1 == "InadmissibleRetriedIfFair" { retry = 1 }
     END {
       # The findings of Scheduler (S1). The other findings are not in its
       # configurations.
@@ -41,17 +42,20 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         exit
       }
       # The findings of Preemption: S1 of Scheduler, in the operator
-      # ReserveFits, P1 and P2. Preemption does not extend Controllers, so
-      # it has none of the other findings. P1 and P2 are preemption loops:
-      # they break only PreemptionsStop. P1 needs Fair Sharing and the
-      # strategy LessThanInitialShare. P2 needs the classical preemption,
-      # a Cohort, reclaimWithinCohort Any, and the priority order of
-      # PrioLoop (fixed, or reached by priority changes).
+      # ReserveFits, P1, P2 and P3. Preemption does not extend Controllers,
+      # so it has none of the other findings. P1 and P2 are preemption
+      # loops: they break only PreemptionsStop. P1 needs Fair Sharing and
+      # the strategy LessThanInitialShare. P2 needs the classical
+      # preemption, a Cohort, reclaimWithinCohort Any, and the priority
+      # order of PrioLoop (fixed, or reached by priority changes). P3 needs
+      # the gate PartialPreemption, and it breaks only
+      # InadmissibleRetriedIfFair.
       if (FILENAME ~ /MCPreemption/) {
         if (ov["ReserveFits"] != "ReserveFitsWithTargets") f = f " S1"
         if (c["FairSharing"] == "TRUE" && ov["FsStrategies"] != "StrategiesFinal" && stop) f = f " P1"
         if (c["FairSharing"] != "TRUE" && c["ReclaimPolicy"] == "\"Any\"" && ov["CQOf"] != "CQOfOne" &&
             (ov["Prio"] == "PrioLoop" || c["PrioBudget"] != "0") && stop) f = f " P2"
+        if (c["PartialPreemption"] == "TRUE" && ov["ShrinkRequeues"] != "ShrinkRequeuesAlways" && retry) f = f " P3"
         print f
         exit
       }
