@@ -85,9 +85,10 @@ priority changes: the values that a change can set (`PrioValues`), the
 largest number of changes in a run (`PrioBudget`; 0 keeps the
 priorities fixed), and the gate `PriorityBoost`.
 
-The elastic Workload is the one slot of the elastic Job of the contract
-(`ElasticSlices <- <<Elastic>>`). Its Job does not scale, so the contract
-facts `count` and `parallelism` stay equal, as for the other Jobs.
+The elastic Workload is the one slot of one elastic Job of the contract
+(`ElasticSlices <- <<<<Elastic>>>>`: one Job with one slot). Its Job
+does not scale, so the contract facts `count` and `parallelism` stay
+equal, as for the other Jobs.
 
 ## The steps
 
@@ -414,8 +415,8 @@ also add behaviors: a release can count earlier than in Kueue.
    in the next cycle.
 4. No second pass, no preemption gate. (The refill pass needs Fair
    Sharing.)
-5. Partial preemption: at most one Workload opts in, because the
-   contract has one elastic Job. Its Job has one slot and does not
+5. Partial preemption: at most one Workload opts in (`Elastic`), the
+   one elastic Job of this spec. Its Job has one slot and does not
    scale, so a shrunk Workload does not grow back (no scale-up slice).
    The floor is at least 1: a floor of 0 needs a second PodSet. No
    `WaitForPodsReady` (each Workload counts as ready), no MultiKueue, no

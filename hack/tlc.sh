@@ -40,7 +40,7 @@ set -u
 # The liveness properties. In quick mode, TLC does not check them. If a
 # new liveness property is not in this list, quick mode fails on it,
 # because the state search alone cannot check it.
-LIVENESS='CacheReleasesQuota|FinalizersReleased|WorkloadCreated|CacheReleasesQuotaIfFair|ContractDeactivationFreesQuota|ContractDeactivationFreesQuotaIfFair|ContractDeletionFreesQuota|ContractDeletionFreesQuotaIfFair|ContractEvictionCompletes|ContractEvictionCompletesIfFair|ContractJobCompletionFreesQuota|ContractJobCompletionFreesQuotaIfFair|ContractProgress|DeactivationFreesQuota|DeletionFreesQuota|EvictionCompletes|InadmissibleRetried|InadmissibleRetriedIfSchedulerFair|JobCompletionFreesQuota|Progress|RemoteCleanup|RemoteCleanupIfStable|ContractEvictionCompletesIfStable|ContractJobCompletionFreesQuotaIfStable|ContractDeactivationFreesQuotaIfStable'
+LIVENESS='CacheReleasesQuota|FinalizersReleased|WorkloadCreated|CacheReleasesQuotaIfFair|ContractDeactivationFreesQuota|ContractDeactivationFreesQuotaIfFair|ContractDeletionFreesQuota|ContractDeletionFreesQuotaIfFair|ContractEvictionCompletes|ContractEvictionCompletesIfFair|ContractJobCompletionFreesQuota|ContractJobCompletionFreesQuotaIfFair|ContractProgress|DeactivationFreesQuota|DeletionFreesQuota|EvictionCompletes|InadmissibleRetried|InadmissibleRetriedIfSchedulerFair|JobCompletionFreesQuota|Progress|RemoteCleanup|RemoteCleanupIfStable|ContractEvictionCompletesIfStable|ContractJobCompletionFreesQuotaIfStable|ContractDeactivationFreesQuotaIfStable|SlicesConverge|ReplacementResolves'
 
 is_expect() { case $1 in *.broken-*|*.witness-*|*.finding-*) return 0;; esac; return 1; }
 is_long() { grep -q '^\\\* long:' "$1"; }
