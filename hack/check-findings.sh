@@ -87,12 +87,17 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         print f
         exit
       }
-      # The findings of PodGroup (PG1). PodGroup does not extend
+      # The findings of PodGroup (PG1, PG2, PG3). PodGroup does not extend
       # Controllers, so the findings of Controllers do not apply. PG1 needs
-      # WorkloadDeletion.
+      # WorkloadDeletion. PG2 is a model requirement, as 7 of Controllers:
+      # it is on when a configuration has single Pods and checks
+      # PodCapacitySafety. PG3 needs PodLag.
       if (FILENAME ~ /MCPodGroup/) {
         if (c["WorkloadDeletion"] != "FALSE" &&
             ov["DeletionWaitsForPods"] != "NoRunningPods") f = f " PG1"
+        if (c["Singles"] != "" && c["Singles"] != "{}" && podcap) f = f " PG2"
+        if (c["PodLag"] == "TRUE" &&
+            ov["ReleaseFromList"] != "ReleaseReadsCurrent") f = f " PG3"
         print f
         exit
       }

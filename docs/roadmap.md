@@ -866,25 +866,39 @@ What the spec has:
   (`Pod.Finished`, `Pod.Finalize`), the Workload deletion, and the
   finalization of a group whose Pods are all deleting
   (`FinalizeTerminatingPodGroups`).
+- Single Pods (the constant `Singles`): a Workload for each Pod,
+  `Pod.IsActive` always false, the parked Workload
+  (`SkipReassignmentForPodOwnedWorkloads`), the finalizer of a deleted
+  Pod, and the orphan finish (`FinishOrphanedWorkloads`).
+- The informer lag of the Pods of a group (the constant `PodLag`): the
+  job reconciler reads an informer copy of the Pods, the write kinds of
+  the Pod writes, and the store `finalizedPods` of the expectations
+  (`PendingOps`).
+- Fast admission (the constant `FastGroups`): the job reconciler creates
+  the Workload with the first runnable Pod.
 - The properties `UngatedWithinCount`, `UngateOnlyWhenAdmitted`,
-  `FinalizersReleased` and `WorkloadCreated`, and all contract
+  `FinalizersReleased`, `WorkloadCreated`, `DeletedSingleNotRequeued`,
+  `StoppedSingleFinishes` and `PodCapacitySafety`, and all contract
   properties.
 
-The open finding PG1 and the model limits are in the header of
+The open findings PG1, PG2 and PG3 and the model limits are in the header of
 `PodGroup.tla`.
 
 Not done yet:
 
-- Single Pods (a separate Workload for each Pod, `IsActive` always
-  false).
-- Serving groups, fast admission, unretriable groups, several roles.
+- The user deletes a single Pod. It needs a contract step for the
+  deletion of a Job (an open question in `docs/pod-group.md`).
+- Serving groups, several roles.
+- Unretriable groups. They need a contract step for a Job that is done
+  without a running Pod (an open question in `docs/pod-group.md`).
 - ReclaimablePods. It needs a change of the contract: the charge becomes
   `admission - reclaimable` (an open question in `docs/pod-group.md`).
 - The grace period of a terminating Pod (`PodActivity`). It needs a
   decision about `CapacitySafety` for Pods that are stuck in Terminating
   (an open question in `docs/pod-group.md`).
-- The informer lag and the expectations of the excess Pods (a spec that
-  extends `Controllers`).
+- The informer lag of the Workload in the job reconciler, the
+  intermediate versions of a Pod in the informer, and the informer lag
+  of a single Pod.
 
 ### Level 3: MultiKueue (in progress)
 
