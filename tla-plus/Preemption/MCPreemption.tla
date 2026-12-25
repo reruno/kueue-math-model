@@ -121,6 +121,11 @@ StrategyAny(st, pNew, tOld, tNew) == TRUE
 \* repeatedly"), so the property applies after the last change only.
 PrioChangeAlways == TRUE
 
+\* A NoFit head of a StrictFIFO ClusterQueue goes to the inadmissible
+\* list, as with BestEffortFIFO.
+\* MCPreemption.broken-strict-requeue.cfg: StrictFIFOOrder must fail.
+NoFitToHeapNever == FALSE
+
 -----------------------------------------------------------------------------
 (* Witnesses: each property is FALSE in a scenario that must be reachable *)
 
@@ -216,6 +221,38 @@ NoStickyBelowPending ==
         /\ sticky[c] # None /\ Pending(sticky[c])
         /\ \E w \in PendingIn(c) : w # sticky[c] /\ prio[w] > prio[sticky[c]]
 
+\* With StrictFIFO, the head of a ClusterQueue does not fit and has no
+\* candidates, while a newer pending Workload of the same ClusterQueue
+\* fits the free quota: the head blocks it.
+NoStrictBlock ==
+    ~\E i \in DOMAIN cycle :
+        /\ QueueingStrategy = "StrictFIFO"
+        /\ ~cycle[i].fit /\ cycle[i].targets = NoTargets
+        /\ \E v \in PendingIn(CQOf(cycle[i].w)) :
+               v # cycle[i].w /\ QuotaFits(v, ChargeFn, TRUE)
+
+\* With BestEffortFIFO, a Workload gets its reservation while a Workload of
+\* the same ClusterQueue that comes first in the queue order waits in the
+\* inadmissible list. An action property.
+NoSkipOfInadmissible ==
+    [][\A w \in Workloads :
+          ~reserved[w] /\ reserved'[w] =>
+              ~\E v \in inadm : CQOf(v) = CQOf(w) /\ QueueBefore(v, w)]_vars
+
+\* The requeue worker ran after the pop of the cycle, and the next entry
+\* is NoFit: it goes back to the heap, not to the inadmissible list.
+NoRetryAfterPop ==
+    ~(retried /\ \E i \in NextIdx : EntryReady /\ NoFitEntry(cycle[i]))
+
+\* A Workload of the heap goes to the inadmissible list because a NoFit
+\* head of its ClusterQueue has the same hash (the bulk move). An action
+\* property: the Workload is pending, a user created it, and it is not an
+\* entry of the cycle.
+NoBulkMove ==
+    [][\A v \in Workloads :
+          /\ v \notin inadm /\ v \in inadm' /\ Arrived(v) /\ Pending(v)
+          => \E i \in DOMAIN cycle : cycle[i].w = v]_vars
+
 -----------------------------------------------------------------------------
 (* Inductive check *)
 
@@ -228,7 +265,7 @@ MapsOn(D) ==
 \* that did not book its usage; an entry that fits has no targets; the
 \* targets have a reservation or are evicted.
 IndEntries ==
-    LET P == {w \in Workloads : Pending(w)} \ booked
+    LET P == {w \in Workloads : Arrived(w) /\ Pending(w)} \ booked
         H == {t \in Workloads : reserved[t] \/ evicted[t]}
     IN  {[w |-> w, fit |-> TRUE, targets |-> NoTargets] : w \in P}
         \cup UNION {{[w |-> w, fit |-> FALSE, targets |-> T] : T \in MapsOn(H \ {w})} :
@@ -240,6 +277,25 @@ IndCycles ==
                \A i, k \in 1..n : i # k => CQOf(s[i].w) # CQOf(s[k].w)} :
            n \in 0..Cardinality(CQs)}
 
+\* The inadmissible lists that QueueLemma allows: pending Workloads that a
+\* user created and that are not entries of the cycle; none with
+\* StrictFIFO.
+IndInadm ==
+    IF BestEffort
+    THEN SUBSET ({w \in Workloads : Arrived(w) /\ Pending(w)} \ {cycle[i].w : i \in DOMAIN cycle})
+    ELSE {{}}
+
+\* The bulk-move maps that BulkLemma allows: the hashes of the inadmissible
+\* Workloads, and, after the priority changes, at most one old hash of a
+\* Workload for each change.
+IndBulk ==
+    LET base  == {<<CQOf(v), Hash(v)>> : v \in inadm}
+        extra == IF prioChanges = 0 THEN {}
+                 ELSE {<<CQOf(v), <<count[v], q>>>> : v \in Workloads, q \in Priorities}
+    IN  IF BestEffort
+        THEN {base \cup X : X \in {Y \in SUBSET extra : Cardinality(Y) <= prioChanges}}
+        ELSE {{}}
+
 \* All states that satisfy IndInv. TLC enumerates the variables of the
 \* contract first, then each variable of the scheduler with its lemma. The
 \* cycle and the writes come only from the values that the lemmas allow,
@@ -249,7 +305,11 @@ IndInit ==
     /\ retained \in [Workloads -> 0..MaxCount]
     /\ \A w \in Workloads : retained[w] \in RetainedValues(w)
     /\ RetainedWithinFloor
-    /\ booked \in SUBSET {w \in Workloads : Pending(w)}
+    /\ prio \in [Workloads -> Priorities]
+    /\ prioChanges \in 0..PrioBudget
+    /\ arrived \in 0..Cardinality(Workloads)
+    /\ ArrivalLemma
+    /\ booked \in SUBSET {w \in Workloads : Arrived(w) /\ Pending(w)}
     /\ cycle \in IndCycles
     /\ cyclePreempted \in MapsOn(Workloads)
     /\ BookedLemma
@@ -259,8 +319,12 @@ IndInit ==
     /\ IssuingLemma
     /\ sticky \in [CQs -> Workloads \cup {None}]
     /\ StickyLemma
-    /\ prio \in [Workloads -> Priorities]
-    /\ prioChanges \in 0..PrioBudget
+    /\ inadm \in IndInadm
+    /\ bulkMoved \in IndBulk
+    /\ retryReq \in BOOLEAN
+    /\ retried \in IF cycle = <<>> THEN {FALSE} ELSE BOOLEAN
+    /\ QueueLemma
+    /\ BulkLemma
     /\ TypeOK
 
 =============================================================================
