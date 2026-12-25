@@ -23,6 +23,8 @@
 (*   - more than one ResourceFlavor, flavor assignment and flavor          *)
 (*     fungibility (whenCanBorrow, whenCanPreempt; gate FlavorFungibility, *)
 (*     Beta, on);                                                          *)
+(*   - two independent PodSets with fixed counts. The flavor assigner      *)
+(*     includes the first PodSet's request in the second quota check;      *)
 (*   - partial admission (gate PartialAdmission, Beta, on): a PodSet with  *)
 (*     a minCount gets a smaller count if the full count cannot fit        *)
 (*     (the binary search of PodSetReducer);                               *)
@@ -61,13 +63,9 @@
 (*       finding-fit-after-other-preemptions.                              *)
 (*                                                                         *)
 (* Model limits (each one removes or adds behaviors):                      *)
-(*   1. One PodSet and one resource group. The group can have more than    *)
-(*      one resource (Setup.resources), and each Pod has a request for     *)
-(*      each resource (Setup.request). All ClusterQueues list the flavors  *)
-(*      in the same order (Setup.flavors). Not modeled: two PodSets in a   *)
-(*      Workload (the PodSet groups, a flavor for each PodSet, and the     *)
-(*      reducer over more than one PodSet), and more than one resource     *)
-(*      group.                                                             *)
+(*   1. One resource group. With two PodSets, both use the same Pod        *)
+(*      requests and have fixed counts. The model checks independent       *)
+(*      groups, without preemption or saved scan state.                    *)
 (*   2. The preemption targets come from the classical search              *)
 (*      (PreemptionTargets): the hierarchical classes of the ClusterQueues *)
 (*      (collectHierarchicalReclaimCQs), the candidate order, the attempts *)
@@ -147,8 +145,9 @@ CONSTANT
     \*   borrowingLimit[n][f][r], lendingLimit[n][f][r]: {} if not set,
     \*     else {k} for the limit k.
     \*   queue[w]: the ClusterQueue of w (through its LocalQueue).
-    \*   count[w], minCount[w]: spec.podSets[0].count and minCount. Without
-    \*     a minCount, minCount[w] = count[w].
+    \*   count[w], minCount[w]: total request and minimum Pod counts.
+    \*   secondCount[w] (optional): count of the second, independent PodSet.
+    \*     With two PodSets, minCount[w] = count[w].
     \*   request[w][r]: the request of one Pod of w for the resource r; 0
     \*     if the Pod does not request r. Each Workload requests at least
     \*     one resource.
@@ -184,8 +183,7 @@ MaxCount == Setup.maxCount
 \* quota and the usage are for one pair.
 FRs == Flavors \X Res
 
-\* The value of parent[n] for a node without a parent, and of flavor[w]
-\* for a Workload without a cache entry.
+\* The absent parent and the absent flavor.
 NoParent == "none"
 NoFlavor == "none"
 
@@ -212,10 +210,34 @@ QueueOf(w) == Setup.queue[w]
 Prio(w)    == Setup.priority[w]
 CountOf(w) == Setup.count[w]
 
+\* The fixed count of the second PodSet, or 0 for one PodSet.
+SecondCount(w) ==
+    IF "secondCount" \in DOMAIN Setup THEN Setup.secondCount[w] ELSE 0
+
+\* A cache entry has one flavor per assigned PodSet.
+CacheFlavors ==
+    LET maxSets == IF "secondCount" \in DOMAIN Setup THEN 2 ELSE 1
+    IN  UNION {[1..k -> Flavors] : k \in 0..maxSets}
+
 \* The request of one Pod of w for the resource r, and the resources that
 \* w requests.
 Req(w, r)  == Setup.request[w][r]
 ReqRes(w)  == {r \in Res : Req(w, r) > 0}
+
+\* The total units of a flavor and resource for a complete assignment.
+AssignedUsage(w, n, fs, fr) ==
+    LET q(i) == IF i = 1 THEN n - SecondCount(w) ELSE SecondCount(w)
+    IN  Req(w, fr[2]) * SumOver([i \in DOMAIN fs |-> q(i)],
+                               {i \in DOMAIN fs : fs[i] = fr[1]})
+
+ASSUME
+    "secondCount" \in DOMAIN Setup =>
+        /\ Cardinality(CQs) = 1 /\ Cohorts = {}
+        /\ ~Setup.scanState /\ ~Setup.evictions
+        /\ \A c \in CQs : Setup.withinCQ[c] = "Never"
+                          /\ Setup.reclaim[c] = "Never" /\ ~Setup.borrowWithin[c]
+        /\ \A w \in W : SecondCount(w) \in 0..(CountOf(w) - 1)
+                           /\ Setup.minCount[w] = CountOf(w)
 
 \* The nominal quota of the node n for the flavor-resource pair fr.
 NominalOf(n, fr) == Setup.nominal[n][fr[1]][fr[2]]
@@ -259,7 +281,7 @@ VARIABLES
     \* @writes: call pkg/cache/scheduler.Cache.DeleteWorkload
     grant,       \* grant[w]: the Pod count of the entry; 0 if w has no
                  \* entry.
-    flavor       \* flavor[w]: the flavor of the entry, or NoFlavor.
+    flavor       \* flavor[w]: the flavors of the entry, in PodSet order.
 
 wlVars    == <<reserved, admission, evicted, finished>>
 jobVars   == <<suspended, jobDone, parallelism, running>>
@@ -346,8 +368,8 @@ InCache(w) == grant[w] > 0
 \* the count of each entry times the request of one Pod. e is the state
 \* of the cache (SchedEnv).
 UsageIn(e, S, c, fr) ==
-    SumOver([v \in S |-> e.grant[v] * Req(v, fr[2])],
-            {v \in S : QueueOf(v) = c /\ e.flavor[v] = fr[1]})
+    SumOver([v \in S |-> AssignedUsage(v, e.grant[v], e.flavor[v], fr)],
+            {v \in S : QueueOf(v) = c})
 
 \* The usage of the ClusterQueues in the scheduler cache. A finished
 \* Workload has no entry.
@@ -552,7 +574,8 @@ Classic == INSTANCE PreemptionTargets WITH
     PrioOf            <- LAMBDA e, w : Prio(w),
     IsEvicted         <- LAMBDA e, w : e.evicted[w],
     InSnap            <- LAMBDA e, p, t, S : /\ e.grant[t] > 0 /\ t \notin S.gone
-                                             /\ e.flavor[t] = p.f /\ UsesNeeded(p, t),
+                                             /\ p.f \in {e.flavor[t][i] : i \in DOMAIN e.flavor[t]}
+                                             /\ UsesNeeded(p, t),
     Class             <- ClassIn,
     BucketValid       <- BucketValidIn,
     QuotaFits         <- QuotaFitsIn,
@@ -598,7 +621,10 @@ RAsg(m, b, T) == [mode |-> m, borrow |-> b, targets |-> T]
 \* preemption targets. The mode is the worst mode of the resources, and the
 \* borrowing level is the deepest one (evaluateFlavorResources).
 Asg(w, f, n, m, b, R, T) ==
-    [w |-> w, f |-> f, n |-> n, mode |-> m, borrow |-> b, res |-> R, targets |-> T]
+    [w |-> w, f |-> f, f2 |-> NoFlavor, n |-> n, mode |-> m,
+     borrow |-> b, res |-> R, targets |-> T]
+
+AssignmentFlavors(a) == IF a.f2 = NoFlavor THEN <<a.f>> ELSE <<a.f, a.f2>>
 
 \* The result of the preemption oracle for n Pods of w in the flavor f and
 \* the resource r (PreemptionOracle.SimulatePreemption): one result for
@@ -721,6 +747,29 @@ Search(pf, lo, hi) ==
     ELSE LET h == (lo + hi) \div 2
          IN  IF ~CanFit(pf[h]) THEN Search(pf, h + 1, hi) ELSE Search(pf, lo, h)
 
+\* The next independent PodSet sees the quota for the earlier PodSet.
+\* @code: pkg/scheduler/flavorassigner.FlavorAssigner.AssignFlavors
+\* @code: pkg/scheduler/flavorassigner.Assignment.append
+WithFirstPodSet(sn, a) ==
+    LET c == QueueOf(a.w)
+    IN  [sn EXCEPT !.u[c] =
+            [fr \in FRs |-> sn.u[c][fr] +
+                (IF fr[1] = a.f THEN a.n * Req(a.w, fr[2]) ELSE 0)]]
+
+\* The flavor assigner visits the two groups in order. With preemption
+\* disabled, both groups must fit before the scheduler can admit w.
+\* @code: pkg/scheduler/flavorassigner.Assignment.RepresentativeMode
+TwoPodSetPlans(sn, w, fl) ==
+    LET n1 == CountOf(w) - SecondCount(w)
+        n2 == SecondCount(w)
+        Scan(s, n) == ScanFrom(s, w, n, fl, 1, NoAsg(w, n))
+    IN  UNION {IF a.mode # FitM THEN {NoAsg(w, CountOf(w))}
+               ELSE {IF b.mode # FitM THEN NoAsg(w, CountOf(w))
+                     ELSE [Asg(w, a.f, CountOf(w), FitM, Max(a.borrow, b.borrow),
+                               [r \in {} |-> 0], {}) EXCEPT !.f2 = b.f]
+                     : b \in Scan(WithFirstPodSet(sn, a), n2)}
+               : a \in Scan(sn, n1)}
+
 \* The possible plans for w with the flavors fl: the full count, or with
 \* partial admission the largest count that the binary search finds
 \* (computeAssignmentPlan, PodSetReducer.Reduce). With one PodSet,
@@ -728,6 +777,7 @@ Search(pf, lo, hi) ==
 \* @code: pkg/scheduler.Scheduler.computeAssignmentPlan
 \* @code: pkg/scheduler/flavorassigner.PodSetReducer.Reduce
 Plans(sn, w, fl) ==
+    IF SecondCount(w) > 0 THEN TwoPodSetPlans(sn, w, fl) ELSE
     LET delta  == CountOf(w) - ReduceFloor(w)
         PS(i)  == UNION {PlanOf(sn, a) :
                              a \in ScanFrom(sn, w, CountOf(w) - i, fl, 1, NoAsg(w, CountOf(w) - i))}
@@ -799,7 +849,10 @@ SnapOf(acc) ==
 \* The usage of the assignment e: fr -> the quantity for its count, for
 \* each resource that the flavor assigner assigned
 \* (Assignment.Usage.Quota.Assigned).
-UsageOf(e) == [fr \in {<<e.f, r>> : r \in CheckedRes(e.w)} |-> e.n * Req(e.w, fr[2])]
+UsageOf(e) ==
+    LET fs == AssignmentFlavors(e)
+    IN  [fr \in {<<fs[i], r>> : i \in DOMAIN fs, r \in CheckedRes(e.w)} |->
+            AssignedUsage(e.w, e.n, fs, fr)]
 
 \* The cycle books the usage U (fr -> quantity) of the entry e (bookUsage,
 \* AddUsage).
@@ -815,14 +868,25 @@ Book(acc, e, U) ==
 \* @code: pkg/scheduler.simulatePreemptions
 FitsRemoves(acc, e) == acc.preempted \cup e.targets
 
+\* All flavor-resource pairs in U fit in the snapshot of c.
+QuotaFits(u, c, U) ==
+    \A fr \in DOMAIN U : U[fr] <= Available(u, c, fr)
+
+\* A Fit nomination for two PodSets fits their combined request.
+\* Origin: observed behavior (AssignFlavors passes the accumulated usage
+\* to each independent group).
+TwoPodSetNominationsFit ==
+    \A w \in W : Queued(w) /\ SecondCount(w) > 0 =>
+        \A e \in Nominations(w) :
+            e.mode = FitM => QuotaFits(Snap0.u, QueueOf(w), UsageOf(e))
+
 \* The entry e fits in the snapshot of the cycle (checkFits,
 \* ClusterQueueSnapshot.Fits).
 \* @code: pkg/scheduler.fits
 \* @code: pkg/cache/scheduler.ClusterQueueSnapshot.Fits
 FitsNow(acc, e) ==
     LET u == SimRemove(SnapOf(acc), FitsRemoves(acc, e)).u
-        U == UsageOf(e)
-    IN  \A fr \in DOMAIN U : U[fr] <= Available(u, QueueOf(e.w), fr)
+    IN  QuotaFits(u, QueueOf(e.w), UsageOf(e))
 
 \* The quota that an entry in the mode Preempt without targets reserves in
 \* the snapshot (quotaResourcesToReserve).
@@ -901,7 +965,7 @@ Cycle ==
             new == {e.w : e \in A}
         IN  /\ A # {}
             /\ grant'  = [w \in W |-> IF w \in new THEN EntryOf(A, w).n ELSE grant[w]]
-            /\ flavor' = [w \in W |-> IF w \in new THEN EntryOf(A, w).f ELSE flavor[w]]
+            /\ flavor' = [w \in W |-> IF w \in new THEN AssignmentFlavors(EntryOf(A, w)) ELSE flavor[w]]
             /\ UNCHANGED <<wlVars, jobVars>>
 
 \* The admission patch of an assumed Workload commits: QuotaReserved,
@@ -976,7 +1040,7 @@ StopJob(w) ==
 ReleaseAfterEviction(w) ==
     /\ Contract!ReleaseAfterEviction(w)
     /\ grant'  = [grant  EXCEPT ![w] = 0]
-    /\ flavor' = [flavor EXCEPT ![w] = NoFlavor]
+    /\ flavor' = [flavor EXCEPT ![w] = <<>>]
 
 \* The job reconciler sets Finished for a done Job. The cache drops the
 \* finished Workload.
@@ -985,7 +1049,7 @@ ReleaseAfterEviction(w) ==
 MarkFinished(w) ==
     /\ Contract!MarkFinished(w)
     /\ grant'  = [grant  EXCEPT ![w] = 0]
-    /\ flavor' = [flavor EXCEPT ![w] = NoFlavor]
+    /\ flavor' = [flavor EXCEPT ![w] = <<>>]
 
 \* @env: kubernetes: the Job controller creates a Pod, up to
 \*       spec.parallelism (Controller.manageJob).
@@ -1017,7 +1081,7 @@ Init ==
     /\ parallelism = [w \in W |-> CountOf(w)]
     /\ running     = [w \in W |-> 0]
     /\ grant       = [w \in W |-> 0]
-    /\ flavor      = [w \in W |-> NoFlavor]
+    /\ flavor      = [w \in W |-> <<>>]
 
 \* All Workloads are finished: the expected terminal state.
 Done == \A w \in W : finished[w]
@@ -1058,7 +1122,7 @@ TypeOK ==
     /\ parallelism \in [W -> 1..MaxCount]
     /\ running     \in [W -> 0..MaxCount]
     /\ grant       \in [W -> 0..MaxCount]
-    /\ flavor      \in [W -> Flavors \cup {NoFlavor}]
+    /\ flavor      \in [W -> CacheFlavors]
 
 \* No tree uses more than its quota: the usage of a root node for a
 \* flavor is at most its subtree quota. For a ClusterQueue without a
@@ -1102,8 +1166,10 @@ LendingLimitSafety ==
 \* pods ... between minCount and count").
 GrantWithinBounds ==
     \A w \in W :
-        /\ InCache(w) <=> flavor[w] # NoFlavor
-        /\ InCache(w) => grant[w] \in MinCountOf(w)..CountOf(w)
+        /\ InCache(w) <=> flavor[w] # <<>>
+        /\ InCache(w) =>
+              /\ grant[w] \in MinCountOf(w)..CountOf(w)
+              /\ Len(flavor[w]) = (IF SecondCount(w) = 0 THEN 1 ELSE 2)
 
 \* The cache charges each Workload with a reservation that is not finished,
 \* with the admitted count. The usage of the API server is at most the

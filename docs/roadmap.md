@@ -752,8 +752,8 @@ The open finding S1 and the model limits 1 to 6 are in the header of
 
 Not done yet:
 
-- More than one PodSet in a Workload (model limit 1). More than one
-  resource in a resource group is done (`MCScheduler.resources.cfg`).
+- PodSet groups and partial admission across PodSets. The model checks
+  two independent, fixed-count PodSets in `MCScheduler.two-podsets.cfg`.
 - The fair sharing order of the entries (the hierarchical tournament;
   `Preemption` has it for one Cohort level), the refill pass and the
   preemption limits.
