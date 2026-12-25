@@ -1362,6 +1362,9 @@ Init ==
     /\ created      = [w \in Workloads |-> Contract!CreatedAtStart(w)]
     /\ replFor      = [w \in Workloads |-> NoSlice]
     /\ checks       = [w \in Workloads |-> PendingChecks]
+    \* Before seen: Obj(w) reads bo.
+    /\ bo           = [w \in Workloads |-> "none"]
+    /\ rqCount      = [w \in Workloads |-> 0]
     /\ suspended    = [j \in Jobs |-> TRUE]
     /\ stopping     = [j \in Jobs |-> FALSE]
     /\ running      = [j \in Jobs |-> 0]
@@ -1387,8 +1390,6 @@ Init ==
     /\ cqStop       = "None"
     /\ restarts     = 0
     /\ orphan       = [w \in Workloads |-> {}]
-    /\ bo           = [w \in Workloads |-> "none"]
-    /\ rqCount      = [w \in Workloads |-> 0]
 
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
