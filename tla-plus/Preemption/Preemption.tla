@@ -166,8 +166,8 @@
 (*      release during the cycle only in the next cycle.                   *)
 (*   4. No second pass, no preemption gate. (The refill pass needs Fair    *)
 (*      Sharing.)                                                          *)
-(*   5. Partial preemption: at most one Workload opts in (Elastic), as the *)
-(*      contract has one elastic Job. Its Job has one slot and does not    *)
+(*   5. Partial preemption: at most one Workload opts in (Elastic), the    *)
+(*      one elastic Job of this spec. Its Job has one slot and does not    *)
 (*      scale, so a shrunk Workload does not grow back (no scale-up        *)
 (*      slice). The floor (MinRetained) is at least 1: a floor of 0 needs  *)
 (*      a second PodSet. No WaitForPodsReady (each Workload counts as      *)
@@ -455,7 +455,7 @@ Contract == INSTANCE Lifecycle WITH
     Quota            <- TotalNominal,
     nominalQuota     <- TotalNominal,
     WorkloadDeletion <- FALSE,
-    ElasticSlices    <- IF Elastic = None THEN <<>> ELSE <<Elastic>>,
+    ElasticSlices    <- IF Elastic = None THEN <<>> ELSE <<<<Elastic>>>>,
     active           <- [x \in Workloads |-> TRUE],
     deleting         <- [x \in Workloads |-> FALSE],
     created          <- [x \in Workloads |-> TRUE],
