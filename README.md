@@ -30,7 +30,7 @@ the Kueue code and to the
 | 3. Features | `tla-plus/ConcurrentAdmission/`: Concurrent Admission (gate `ConcurrentAdmission`, Alpha): the variant controller, the Variant Workloads of each Parent Workload, the migration modes, the copy of the admission to the Parent, the eviction and the deactivation of Parents and Variants. Refines the contract (`docs/concurrent-admission.md`). | In progress: 5 open findings (CA1 to CA5), 7 model limits. |
 | 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Partial preemption of one elastic Workload (gate `PartialPreemption`). Fair Sharing: the target search of `fairPreemptionStrategy` with the DRS, the weights, the two strategies and the final check, and the entry order of the fair sharing iterator. Refines the contract (`docs/preemption.md`). | In progress: 2 open findings (S1 of `Scheduler`, also here; P1, the Fair Sharing loop of issue #21486), 7 model limits. |
 | 3. Features | `tla-plus/TAS/`: Topology-Aware Scheduling: the topology assignment (required and preferred levels), the TAS cache with the residual Pods, the topology ungater, node failure and node replacement, the fail-fast eviction, and the spreading rule (`TASTopologySpreading`). Refines the contract (`docs/tas.md`). | In progress: 3 open findings (T1 to T3), 8 model limits. |
-| 3. Features | `tla-plus/PodGroup/`: the plain Pod group integration: the group Workload, the scheduling gate `kueue.x-k8s.io/admission` and the finalizer `kueue.x-k8s.io/managed`, the creation of the Workload, the excess and the replaced Pods, the ungating, the eviction stop and the release, the finish, the Workload deletion, and single Pods (a Workload for each Pod, the orphan finish, the parked Workload). Refines the contract (`docs/pod-group.md`). Later: serving groups, fast admission, several roles. | In progress: 2 open findings (PG1, PG2), 9 model limits. |
+| 3. Features | `tla-plus/PodGroup/`: the plain Pod group integration: the group Workload, the scheduling gate `kueue.x-k8s.io/admission` and the finalizer `kueue.x-k8s.io/managed`, the creation of the Workload, the excess and the replaced Pods, the ungating, the eviction stop and the release, the finish, the Workload deletion, and single Pods (a Workload for each Pod, the orphan finish, the parked Workload), the informer lag of the Pods and the expectations of the job reconciler. Refines the contract (`docs/pod-group.md`). Later: serving groups, fast admission, several roles. | In progress: 3 open findings (PG1, PG2, PG3), 9 model limits. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. CI checks the traces of Kueue main each night (`.github/workflows/trace.yml`). |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
@@ -389,7 +389,9 @@ run on 2026-12-25:
 | Configuration | Bounds | Distinct states | Result |
 |---|---|---|---|
 | `MCPodGroup.cfg` | 2 groups of count 1, quota 1, up to 2 Pods for each group, Pod and Workload deletion | 444,354 | No error: `UngatedWithinCount`, `IndInv`, the contract invariants, `ContractSpec`, `UngateOnlyWhenAdmitted` and 4 step properties of the contract. |
-| `MCPodGroup.two.cfg` | 2 groups, counts 1..2, quota 2, up to 2 Pods for each group, Workload deletion | 1,285,613 | No error. |
+| `MCPodGroup.two-0.cfg` | 2 groups of count 1, quota 2, up to 2 Pods for each group, Workload deletion (a part of the split by the start counts) | 694,431 | No error. 7 min 54 s on a slow runner. |
+| `MCPodGroup.two-1.cfg` | the same, one group of count 1 and one group of count 2 | 437,242 | No error. |
+| `MCPodGroup.two-2.cfg` | the same, 2 groups of count 2 | 153,940 | No error. |
 | `MCPodGroup.group.cfg` | 1 group, counts 1..3, up to 4 Pods, with AdmissionChecks, Pod and Workload deletion | 81,155 | No error. |
 | `MCPodGroup.liveness.cfg` | 1 group, counts 1..2, up to 3 Pods, Pod and Workload deletion | 12,152 | No error: `FinalizersReleased`, `WorkloadCreated` and the 4 liveness properties of the contract. |
 | `MCPodGroup.progress.cfg` | 2 groups and 1 single Pod, counts 1..2, quota 2, up to 3 Pods, no disruptions | 86,592 | No error: `Progress` and no deadlock. |
@@ -398,9 +400,11 @@ run on 2026-12-25:
 | `MCPodGroup.single-liveness.cfg` | 2 single Pods, quota 1 | 264 | No error: `StoppedSingleFinishes`, `FinalizersReleased`, `WorkloadCreated` and the 4 liveness properties of the contract. |
 | `MCPodGroup.inductive-single.cfg` | 1 single Pod, with AdmissionChecks | 1,206 | No error: `IndInv` is inductive. |
 | `MCPodGroup.inductive.cfg` | 1 group, counts 1..2, up to 2 Pods, with AdmissionChecks | 15,158 | No error: `IndInv` is inductive. |
+| `MCPodGroup.lag.cfg` | 1 group, counts 1..2, quota 2, up to 3 Pods, Pod deletion, the informer lag of the Pods (`PodLag`) | 132,810 | No error: `UngatedWithinCount`, `IndInv`, the contract invariants, `ContractSpec` and the step properties. |
+| `MCPodGroup.lag-liveness.cfg` | 1 group of count 1, up to 2 Pods, Pod deletion, `PodLag` | 5,589 | No error: `FinalizersReleased`, `WorkloadCreated` and 3 liveness properties of the contract. |
 | 7 broken configurations | 1 group or 2 single Pods | 2 to 15,803 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
-| 7 witness configurations | 1 group or 2 single Pods | 3 to 296 | Each scenario is reachable, as expected. |
-| 2 finding configurations | 2 groups of count 1 or 2 single Pods, quota 1 | 584 to 3,411 | PG1 breaks `ContractCapacitySafety`, and PG2 breaks `PodCapacitySafety`, as expected. |
+| 9 witness configurations | 1 group or 2 single Pods | 3 to 296 | Each scenario is reachable, as expected. |
+| 3 finding configurations | 1 or 2 groups, or 2 single Pods, quota 1 | 26 to 3,411 | PG1 breaks `ContractCapacitySafety`, PG2 breaks `PodCapacitySafety`, and PG3 breaks `ContractSpec`, as expected. |
 
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
@@ -525,7 +529,7 @@ Workloads w1 and w2 and the nodes n1 to n3.
 
 ### Open findings of `PodGroup`
 
-`PodGroup` models the plain Pod group integration and single Pods. In 2
+`PodGroup` models the plain Pod group integration and single Pods. In 3
 cases, the code breaks a rule of the spec. The header of
 `tla-plus/PodGroup/PodGroup.tla` explains them. The reports are local
 drafts in `findings/`.
@@ -534,6 +538,7 @@ drafts in `findings/`.
 |---|---|---|---|
 | PG1 | `finding-workload-deletion` | The Pod of g1 runs. The user deletes the Workload of g1. The job reconciler deletes the Pod, removes its finalizer, and removes the finalizer of the Workload in the same reconcile. The quota is free while the Pod still runs. The scheduler admits g2, and its Pod runs too. The same root cause as finding 8, but Kubernetes does not block it for Pods. | `ContractCapacitySafety` (model requirement) |
 | PG2 | `finding-single-terminating` | The single Pod of s1 runs. The scheduler evicts s1. In one reconcile, the job reconciler deletes the Pod and releases the quota, because `Pod.IsActive` is always false for a single Pod. The scheduler admits s2, and its Pod runs while the deleted Pod of s1 still runs. The same class as finding 7. | `PodCapacitySafety` (model requirement) |
+| PG3 | `finding-stale-release` | The job reconciler ungates the Pod of g1. The scheduler evicts g1 before the informer delivers the ungate, so the list of `Pod.Load` has the Pod as gated. `Pod.Stop` skips the Pod, `Pod.IsActive` is false, and the job reconciler releases the quota. The ungated Pod can run without quota. The same class as finding 4. | `ContractSpec` |
 
 ## What the models represent
 

@@ -84,6 +84,43 @@ path of a group of count 1:
 - The single Pod has no excess Pods, no replaced Pods and no
   `FinalizeTerminatingGroup`.
 
+### The informer lag of the Pods
+
+The job reconciler does not read the API server. `Pod.Load` lists the
+Pods of the group from the informer cache of the manager, and each
+decision of the reconcile uses that list. With the constant `PodLag`, the
+list can be older than the API server:
+
+- `lag[g]` is a bag of the Pods whose copy is old. Each element is
+  `<<c, v, e>>`: the state `c` in the API server (or `Gone`), the copy `v`
+  in the list (or `NotSeen` for a new Pod), and `e`, the expectation of
+  the store `finalizedPods`. All other Pods have a current copy.
+- `List(g)` is the list of Load. The guards of the job reconciler read it
+  (`LNum`, `IsActive`, `IsSuspended`, `ListFinished`, the ranks of the
+  excess Pods). The contract mapping reads the API server (`pods`).
+- `HandleEvent` delivers the current version of one Pod. The Pod event
+  handler marks the Pod as observed: every Pod that the store expects has
+  no finalizer, or it is gone.
+- The store `finalizedPods`: `removeExcessPods` and `finalizePods` expect
+  the event of each Pod that they change (`ExpectUIDs`). Until the event
+  handler observes all of them, `FindMatchingWorkloads` returns
+  `errPendingOps`, and the reconcile of a group with a Workload stops
+  (`PendingOps`).
+
+The write kinds of the job reconciler on the Pods, from the code at the
+pin:
+
+| Write | Kind | Model |
+|---|---|---|
+| The removal of the gate (`Pod.Run`) | `clientutil.Patch`, strict, no retry | Only a Pod with a current copy (a conflict otherwise). |
+| The removal of the finalizer (`removePodFinalizers`) | `clientutil.Patch`, strict, `WithRetryOnConflict` (the retry gets the Pod again from the cache) | Applies to the current Pod (`KueueUnfin`). |
+| The deletion (`Pod.Stop`, `removeExcessPods`) | `client.Delete` without a precondition | Applies to the current Pod (`KueueDelete`, `KueueExcess`). |
+
+The `PodLag` configurations do not delete the Workload. A Pod that the
+list does not have yet would keep its finalizer after the deletion, and a
+later reconcile would create a second Workload of the group. The model has
+one Workload for each group.
+
 ## The abstraction
 
 The spec does not name each Pod. Each Pod has a phase, a
@@ -197,12 +234,15 @@ of the earlier admission keeps the finalizer), `witness-workload-removed`
 (the API server removes a deleted Workload), `witness-finalized-finish`
 (Kueue removes the finalizers of a finished group),
 `witness-single-orphan` (Kueue finishes the Workload of a stopped single
-Pod with `OwnerNotFound`) and `witness-single-failed` (a Failed single Pod
-finishes its Workload).
+Pod with `OwnerNotFound`), `witness-single-failed` (a Failed single Pod
+finishes its Workload), `witness-pending-ops` (the store `finalizedPods`
+stops the reconcile of a group) and `witness-stale-stop` (the job
+reconciler deletes a Running Pod that the list has as Pending).
 
 The configurations `single`, `mixed`, `single-liveness` and
 `inductive-single` check the single Pods. `mixed` has a group and a single
-Pod together. `progress` has two groups and one single Pod.
+Pod together. `progress` has two groups and one single Pod. The configurations `lag`
+and `lag-liveness` check the informer lag (`PodLag = TRUE`).
 
 ## The open findings
 
@@ -229,6 +269,23 @@ Pod, so the correct configurations check `PodCapacitySafety` only in
 `finding-single-terminating`. The draft report is
 `findings/2026-12-25-podgroup-single-terminating.md`.
 
+| # | Finding configuration | Trace (sequence of events) | Rule that fails |
+|---|---|---|---|
+| PG3 | `finding-stale-release` | The job reconciler ungates the Pod of g1. The scheduler evicts g1 before the informer delivers the ungate, so the list of `Pod.Load` has the Pod as gated. `Pod.Stop` skips the Pod, `Pod.IsActive` is false, and the job reconciler releases the quota. The ungated Pod can run without quota. | `ContractSpec` (the release step of the contract needs `running = 0` and a Job that is not done) |
+
+PG3 is a read-after-write window of the informer cache. The release after
+eviction (`reconcileEvicted`) uses the list of `Pod.Load` for
+`Pod.Stop` and `Pod.IsActive`, and it does not read the Pods again. Three
+cases break the contract: a Pod that Kueue ungated is gated in the list
+(`Pod.Stop` skips it), a Running Pod is Pending in the list (`Pod.Stop`
+deletes it, but `Pod.IsActive` is `FALSE`), or the group succeeded and
+the list does not show it. The description of the merged PR
+https://github.com/kubernetes-sigs/kueue/pull/17053 names this window
+for Pod groups and says that a fix is a separate change. The correct
+`PodLag` configurations turn PG3 off with the override
+`ReleaseReadsCurrent`. The draft report is
+`findings/2026-12-25-podgroup-stale-release.md`.
+
 ## The limits
 
 The header of `PodGroup.tla` lists the model limits. The most important
@@ -244,7 +301,11 @@ ones:
 3. ReclaimablePods: the Succeeded Pods of a running group still use the
    quota. In Kueue, `reconcileReclaimablePods` frees it. The contract has
    no reclaimable Pods (limit 1 of `Lifecycle`).
-4. No informer lag, no expectations, no API errors.
+4. The informer lag (`PodLag`) covers the Pods of a group only. The job
+   reconciler reads the current Workload. The informer delivers only the
+   last version of a Pod. The Pods of a single Pod have no lag. With
+   `PodLag`, the user does not delete the Workload. The model has no age
+   of a Pod (`ExcessHandles`). No API errors.
 5. A deleted Pod ends before its grace period ends. In Kueue, a Pod after
    its grace period is not active (`PodActivity`).
 6. One step does the two API calls for one excess Pod.

@@ -671,12 +671,16 @@ What the spec has:
   `Pod.IsActive` always false, the parked Workload
   (`SkipReassignmentForPodOwnedWorkloads`), the finalizer of a deleted
   Pod, and the orphan finish (`FinishOrphanedWorkloads`).
+- The informer lag of the Pods of a group (the constant `PodLag`): the
+  job reconciler reads an informer copy of the Pods, the write kinds of
+  the Pod writes, and the store `finalizedPods` of the expectations
+  (`PendingOps`).
 - The properties `UngatedWithinCount`, `UngateOnlyWhenAdmitted`,
   `FinalizersReleased`, `WorkloadCreated`, `DeletedSingleNotRequeued`,
   `StoppedSingleFinishes` and `PodCapacitySafety`, and all contract
   properties.
 
-The open findings PG1 and PG2 and the model limits are in the header of
+The open findings PG1, PG2 and PG3 and the model limits are in the header of
 `PodGroup.tla`.
 
 Not done yet:
@@ -689,8 +693,9 @@ Not done yet:
 - The grace period of a terminating Pod (`PodActivity`). It needs a
   decision about `CapacitySafety` for Pods that are stuck in Terminating
   (an open question in `docs/pod-group.md`).
-- The informer lag and the expectations of the excess Pods (a spec that
-  extends `Controllers`).
+- The informer lag of the Workload in the job reconciler, the
+  intermediate versions of a Pod in the informer, and the informer lag
+  of a single Pod.
 
 ## Quality checks for each spec
 
