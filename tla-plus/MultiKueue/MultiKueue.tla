@@ -40,7 +40,11 @@
 (* the manager Jobs are its Jobs. The running Pods of the contract are     *)
 (* status.active of the manager Job: the copy of the remote Job. The real  *)
 (* Pods on the workers (rpods, orphans) are facts of this spec only. The   *)
-(* contract has AdmissionChecks: the MultiKueue check.                     *)
+(* contract has AdmissionChecks: the MultiKueue check. Each manager Job    *)
+(* has an external controller (Lifecycle!ExternalJobs): the copy of        *)
+(* status.active can rise while the manager Job is suspended, and the copy *)
+(* of the terminal condition can come while status.active is 0. Each       *)
+(* configuration sets ExternalJobs <- [Lifecycle] ManagerJobs.             *)
 (*                                                                         *)
 (* Open findings. The correct configurations turn each one off with an     *)
 (* override from MCMultiKueue.tla. The reports are drafts in findings/.    *)
@@ -54,19 +58,6 @@
 (*        remote objects (branch 2). No override: a fix needs a design     *)
 (*        change, so only the finding configuration checks                *)
 (*        RemoteRunsOnlyWhileCharged.                                      *)
-(*   MK2. CompleteCopyAllowed (contract gap): the remote Job can complete  *)
-(*        before SyncJob copies a running Pod to the manager Job. Then     *)
-(*        SyncJob copies the terminal condition while status.active of the *)
-(*        manager Job is 0. Lifecycle!JobComplete needs running > 0.       *)
-(*        Override: CompleteCopyAfterRun.                                  *)
-(*   MK3. SyncedActive (contract gap): while the manager Job and the       *)
-(*        remote Job are both suspended, SyncJob copies status.active of   *)
-(*        the remote Job. The worker can start the remote Job before the   *)
-(*        manager Workload is admitted. If the worker then evicts its      *)
-(*        copy, the stopped remote Job still has a running Pod, and the    *)
-(*        copy raises status.active of the suspended manager Job.          *)
-(*        Lifecycle!PodStart needs a Job that is not suspended. Override:  *)
-(*        SyncedActiveNoRise.                                              *)
 (*   MK4. RemoteJobGone: the manager deletes the remote Job with           *)
 (*        background propagation, and then at once the remote Workload.    *)
 (*        The worker frees the quota while the Pods of the deleted Job     *)
@@ -92,6 +83,10 @@
 (*        admit their copies again, two workers can run the Job. Override: *)
 (*        NoCreateForEvicted.                                              *)
 (* The finding configurations are listed in hack/check-findings.sh.        *)
+(* MK2 and MK3 were gaps of the contract, not findings: the copy of the    *)
+(* terminal condition while status.active is 0, and the rise of the copy   *)
+(* of status.active while the manager Job is suspended. Lifecycle allows   *)
+(* both for a Job with an external controller (ExternalJobs).              *)
 (*                                                                         *)
 (* Known behavior, not a finding: a lost worker (Disconnect) keeps its     *)
 (* Pods running. After workerLostTimeout the manager evicts the Workload   *)
@@ -276,6 +271,7 @@ vars       == <<mgrVars, mkVars, jobVars, remoteVars, podVars, conn>>
 \* The contract. The manager Workloads and Jobs are the Workloads and Jobs
 \* of Lifecycle. running is status.active of the manager Job.
 Contract == INSTANCE Lifecycle WITH
+    nominalQuota     <- Quota,
     AdmissionChecks  <- TRUE,
     WorkloadDeletion <- FALSE,
     ElasticSlices    <- <<>>,
@@ -432,12 +428,6 @@ DeleteWanted(w, c) ==
 \* @code: pkg/controller/jobs/job.Job.IsActive
 ManagerJobInactive(w) == suspended[w] /\ running[w] = 0
 
-\* SyncJob copies the terminal condition of the remote Job, whatever the
-\* value of status.active of the manager Job. Contract gap MK2. Override:
-\* CompleteCopyAfterRun.
-\* @code: pkg/controller/jobs/job.mergeJobStatus
-CompleteCopyAllowed(w) == TRUE
-
 \* The remote Job of w on c is gone, so SyncJob creates a new one, and the
 \* controller deletes the remote Workload. The delete with background
 \* propagation removes the Job object at once; its Pods run until the
@@ -445,11 +435,6 @@ CompleteCopyAllowed(w) == TRUE
 \* RemoteJobGoneAfterPods.
 \* @code: pkg/controller/jobs/job.multiKueueAdapter.DeleteRemoteObject
 RemoteJobGone(w, c) == rjob[w, c] = "None"
-
-\* The value of status.active that SyncJob copies from the remote Job on
-\* c. Contract gap MK3. Override: SyncedActiveNoRise.
-\* @code: pkg/controller/jobs/job.mergeJobStatus
-SyncedActive(w, c) == rpods[w, c]
 
 \* SyncJob creates the remote Job when none exists. It does not examine the
 \* status of the manager Job. Open finding MK6. Override:
@@ -481,7 +466,7 @@ CopyAllowed(w, c) == ~suspended[w] \/ rjob[w, c] \in {"Suspended", "Done"}
 CopyNeeded(w, c) ==
     /\ rjob[w, c] # "None" /\ ~jobDone[w]
     /\ CopyAllowed(w, c)
-    /\ SyncedActive(w, c) # running[w] \/ rjob[w, c] = "Done"
+    /\ rpods[w, c] # running[w] \/ rjob[w, c] = "Done"
 
 -----------------------------------------------------------------------------
 (* Initial state: the job reconciler created a Workload for each suspended *)
@@ -689,17 +674,23 @@ MKCreateRemoteJob(w, c) ==
     /\ UNCHANGED <<mgrVars, mkVars, jobVars, remoteVars, rpods, orphans, conn>>
 
 \* SyncJob, the copy path: the controller copies the status of the remote
-\* Job on c to the manager Job (determineStatusUpdate). The API server
-\* rejects a status that removes the terminal condition of a done Job.
+\* Job on c to the manager Job (determineStatusUpdate): status.active and
+\* the terminal condition. The API server rejects a status that removes
+\* the terminal condition of a done Job. The copy can raise status.active
+\* of a suspended manager Job (both Jobs are suspended), and it can copy
+\* the terminal condition while status.active of the manager Job is 0
+\* (the remote Job completed before any copy of a running Pod). The
+\* contract allows both for a Job with an external controller
+\* (Lifecycle!PodMayStart, Lifecycle!CanComplete).
 \* @code: pkg/controller/admissionchecks/multikueue.wlReconciler.reconcileRemoteFinished
 \* @code: pkg/controller/admissionchecks/multikueue.wlReconciler.reconcileRemoteEviction
 \* @code: pkg/controller/admissionchecks/multikueue.wlReconciler.reconcileAdmittingRemote
 \* @code: pkg/controller/jobs/job.multiKueueAdapter.SyncJob
+\* @code: pkg/controller/jobs/job.mergeJobStatus
 MKCopyStatus(w, c) ==
     /\ c \in SyncTargets(w)
     /\ CopyNeeded(w, c)
-    /\ rjob[w, c] = "Done" => CompleteCopyAllowed(w)
-    /\ running' = [running EXCEPT ![w] = SyncedActive(w, c)]
+    /\ running' = [running EXCEPT ![w] = rpods[w, c]]
     /\ jobDone' = [jobDone EXCEPT ![w] = rjob[w, c] = "Done"]
     /\ UNCHANGED <<mgrVars, mkVars, suspended, remoteVars, podVars, conn>>
 

@@ -27,8 +27,9 @@ the current state.
 
 | Property | Kind | Rule |
 |---|---|---|
-| `QuotaSafety` | invariant | The charged quota never exceeds the nominal quota. |
-| `CapacitySafety` | invariant | The running Pods never exceed the nominal quota. |
+| `QuotaSafety` | invariant | The charged quota never exceeds the nominal quota. Only without quota changes. |
+| `CapacitySafety` | invariant | The running Pods never exceed the nominal quota, or the charged quota after a decrease of the quota. |
+| `ReserveWithinQuota` | step property | The charged quota rises only to a value within the current nominal quota. With quota changes, this replaces `QuotaSafety`. |
 | `RunOnlyWithinAdmission` | invariant | Pods run only while their quota is charged, up to the admitted count. |
 | `RunOnlyWhenAdmitted` | invariant | A Job runs only for an admitted Workload, or while Kueue stops it after an eviction. |
 | `ConditionsConsistent` | invariant | `Admitted` needs `QuotaReserved`; `QuotaReserved` and `status.admission` agree. `Finished` does not need a done Job: a permanent start failure sets `Finished` (reason `FailedToStart`). |
@@ -46,6 +47,43 @@ the current state.
 | `EvictionResetsChecks` | step property | Each eviction sets all AdmissionChecks to `Pending` (`ResetChecksOnEviction`). |
 | `RetryEvictsWorkload` | liveness | A reserved Workload with a `Retry` check is eventually evicted, unless the check changes. |
 | `RejectedDeactivates` | liveness | An active Workload with a `Rejected` check and a reservation or an eviction is eventually deactivated. |
+
+Quota changes (`QuotaValues`, default `{Quota}`): the variable
+`nominalQuota` is the nominal quota of the ClusterQueue now. A user, or a
+DynamicQuotaOrchestrator through `status.effectiveQuotas`, sets a value
+of `QuotaValues` at any time (`ChangeQuota`). `Fits` uses the current
+value. Kueue does not evict an admitted Workload when the quota goes
+below the usage: the ClusterQueue event handler only updates the cache
+and requeues the inadmissible Workloads (`ClusterQueueReconciler.Update`,
+the integration test "Should reclaim quota only through preemption after
+nominal quota is reduced below usage", PR #15620, and PR #14598). So
+`QuotaSafety` holds only without quota changes. The rules with quota
+changes are `ReserveWithinQuota` (a new reservation fits the current
+quota) and `CapacitySafety` (the running Pods stay within the nominal
+quota or within the charged quota). `IndInv` bounds the usage by the
+largest value of the quota (`UsageBound`). The configurations
+`MCLifecycle.quota.cfg`, `MCLifecycle.quota-liveness.cfg` and
+`MCLifecycle.inductive-quota.cfg` check it. The lower-level and feature
+specs keep the quota constant (`nominalQuota <- Quota`).
+
+A Job with an external controller (`ExternalJobs`, default `{}`): the
+Job has `spec.managedBy: kueue.x-k8s.io/multikueue`, so its Pods run in a
+worker cluster, and `running` is the copy of `status.active` of the remote
+Job. For such a Job, the contract allows two more steps, and keeps all
+rules for the other Jobs:
+
+- `PodMayStart`: the copy of `status.active` can rise while the Job is
+  suspended, up to the admitted count. The quota must be charged.
+- `CanComplete`: the copy of the terminal condition can come while
+  `status.active` is 0, while the quota is charged.
+
+To keep `RunOnlyWithinAdmission`, `FailToStart` and `UnreserveOnQueueStop`
+wait for a copy of 0 (`ExternalDrained`, a model requirement). The lemma of
+`IndInv` about a Workload that is not admitted, and `DrainLemma`, do not
+apply to such a Job. `MCLifecycle.external.cfg` (safety) and
+`MCLifecycle.inductive-external.cfg` check it, with one external Job and
+normal Jobs. The liveness of such a Job depends on the worker cluster, so
+`MultiKueue` checks it.
 
 For deactivation, `QuotaSafety` and `CapacitySafety` are model
 requirements, not confirmed upstream intent. The scheduler cache drops an
@@ -407,6 +445,15 @@ a time, from the top:
      LocalQueue.
    - The configurations with the stop policies do not track the check
      states, and the inductive check uses one Workload.
+   - The nominal quota of the ClusterQueue is constant
+     (`nominalQuota <- Quota`). `Lifecycle` models a change of the quota
+     (`ChangeQuota`). In `Controllers`, a change needs the quota in the
+     API server and in the scheduler cache (the ClusterQueue event handler
+     updates the cache), and the requeue of the inadmissible Workloads on
+     each change of the quota (`ClusterQueueReconciler.Update`,
+     `Manager.UpdateClusterQueue`). The new variable touches each step of
+     the spec, so it is not done yet. The feature specs also keep the
+     quota constant.
    - Without the stop policies and without the tracked check states,
      `UnreserveOnQueueStop` does not have the guard of the reconcile path
      (an active Workload without `DeactivationTarget`, or an evicted one).
@@ -842,18 +889,20 @@ mapping to the code, the findings and the limits.
   is one write of one component, and each component reads the current
   state. The guards follow the order of the branches of
   `reconcileGroup`.
-- The contract did not change. The manager Workloads and Jobs are the
-  Workloads and Jobs of `Lifecycle`, with `AdmissionChecks = TRUE`. The
-  running Pods of the contract are `status.active` of the manager Job:
-  the copy of the remote Job.
+- The manager Workloads and Jobs are the Workloads and Jobs of
+  `Lifecycle`, with `AdmissionChecks = TRUE`. The running Pods of the
+  contract are `status.active` of the manager Job: the copy of the remote
+  Job. Each manager Job has an external controller
+  (`ExternalJobs <- [Lifecycle] ManagerJobs` in each configuration).
 - New rules: `WorkerQuotaSafety`, `WorkerCapacitySafety`,
   `AtMostOneWorkerRuns`, `DoneJobNotRerun`, `RemoteRunsOnlyWhileCharged`
   (only in the finding configuration of MK1), `MKConsistent`, and the liveness property
   `RemoteCleanup`. `RemoteLemma` and `ManagerLemma` are the new lemmas of
   `IndInv`.
-- The open findings MK1 to MK7 are in the header of the spec and in the
-  README. MK2 and MK3 are gaps of the contract (see "Open questions" in
-  `docs/multikueue.md`).
+- The open findings MK1 and MK4 to MK7 are in the header of the spec and
+  in the README. MK2 and MK3 were gaps of the contract. The contract now
+  allows them for a Job with an external controller (`ExternalJobs`), and
+  their drafts are rejected.
 
 Not done yet:
 

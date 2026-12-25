@@ -30,6 +30,12 @@ ShortRun == TLCGet("level") <= ShortRunDepth
 Symmetry == Permutations(Workloads) \cup Permutations(Workers)
 WorkloadSymmetry == Permutations(Workloads)
 
+\* Each manager Job has spec.managedBy kueue.x-k8s.io/multikueue. Each
+\* configuration replaces Lifecycle!ExternalJobs with this
+\* (ExternalJobs <- [Lifecycle] ManagerJobs), so that the contract allows
+\* the copies of SyncJob (MKCopyStatus).
+ManagerJobs == Workloads
+
 -----------------------------------------------------------------------------
 (* Contract overrides: each one turns one open finding off *)
 
@@ -37,14 +43,6 @@ WorkloadSymmetry == Permutations(Workloads)
 \* cannot start again needs a design change (docs/multikueue.md, open
 \* question 4). Only MCMultiKueue.finding-release-before-remote-stops.cfg
 \* checks RemoteRunsOnlyWhileCharged.
-
-\* MK2: SyncJob copies the terminal condition only after it copied a
-\* running Pod.
-CompleteCopyAfterRun(w) == running[w] > 0
-
-\* MK3: SyncJob does not raise status.active of a suspended manager Job.
-SyncedActiveNoRise(w, c) ==
-    IF suspended[w] THEN Min(rpods[w, c], running[w]) ELSE rpods[w, c]
 
 \* MK4: the remote Job is gone only after its Pods stop (as with
 \* foreground propagation).
