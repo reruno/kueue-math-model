@@ -186,4 +186,138 @@ NoProbeAdmitted == ~\E w \in Slots : probeLvl[w] # 0 /\ admitted[w]
 \* (issue #19351).
 NoRejectedResize == ~(Kind = "resize" /\ ~ResizeAccepted(Sel, parallelism[EJ]))
 
+
+-----------------------------------------------------------------------------
+(* Inductive check *)
+
+\* A lemma of ElasticIndInv that a broken inductive configuration removes
+\* (StatusLemmaOf <- NoStatusLemma, so ElasticStatusLemma is TRUE). TLC
+\* must find a violation of ElasticIndInv: the lemma is necessary.
+NoStatusLemma(sa, r, g) == TRUE
+
+\* The objects of one slot that satisfy ObjLemma: the candidates for the
+\* object and for its informer copy.
+IndObjs == {o \in CopyType : ObjLemma(o)}
+
+\* The records of the slot w that satisfy SlotLemmas, without a copy of a
+\* replaced slot (replTarget = {}, finishing = FALSE). TLC filters the
+\* records without the informer copy first (SlotObjLemmas), then adds each
+\* copy and filters again. The first slot always exists.
+\* The dummy argument stops TLC from computing the set at the start of each
+\* run (see LocalStates in MCControllers.tla).
+IndSlotStates(w, unused) ==
+    LET objs  == {o \in IndObjs : SliceIndex(w) = 1 => o.created}
+        part  == {o @@
+                  [replFor |-> rf, queue |-> q, cache |-> k, inflight |-> f,
+                   copyCount |-> n, preemptExpected |-> pe] :
+                      o \in objs, rf \in IF SliceIndex(w) = 1 THEN {NoSlice}
+                                         ELSE {NoSlice} \cup {v \in Slots : SliceIndex(v) < SliceIndex(w)},
+                      q \in QueueStates, k \in CacheStates, f \in BOOLEAN,
+                      n \in 0..MaxCount, pe \in BOOLEAN}
+        good  == {x \in part : SlotObjLemmas(x)}
+    IN  {r \in {x @@ [seen |-> c, stale |-> st, genCurrent |-> g,
+                      replTarget |-> {}, finishing |-> FALSE] :
+                    x \in good, c \in IndObjs, st \in BOOLEAN, g \in BOOLEAN} :
+            SlotLemmas(r)}
+
+\* The record of the slot w before its creation (as in ElasticInit).
+IndNewSlot(w) ==
+    NewObj @@ [replFor |-> NoSlice, queue |-> "none", cache |-> "none",
+               inflight |-> FALSE, copyCount |-> 0, preemptExpected |-> FALSE,
+               seen |-> NewObj, stale |-> FALSE, genCurrent |-> FALSE,
+               replTarget |-> {}, finishing |-> FALSE]
+
+\* The records of the elastic Job that satisfy ElasticJobLemmas and
+\* ElasticStatusLemma (StatusLemmaOf).
+IndJobStates ==
+    {j \in [suspended: BOOLEAN, stopping: BOOLEAN, running: 0..MaxCount,
+            gated: 0..MaxCount, jobDone: BOOLEAN, parallelism: 1..MaxCount,
+            statusActive: 0..MaxCount] :
+        /\ StatusLemmaOf(j.statusActive, j.running, j.gated)
+        /\ j.jobDone => j.gated = 0 /\ j.running = 0
+        /\ j.stopping => j.suspended
+        /\ j.suspended /\ ~j.stopping => j.statusActive = 0
+        /\ j.running + j.gated <= MaxCount}
+
+\* Sets the variables from the records: f maps each slot to its record, j
+\* is the record of the elastic Job.
+IndAssign(f, j, sc, bm) ==
+    /\ count        = [w \in Workloads |-> f[w].count]
+    /\ active       = [w \in Workloads |-> f[w].active]
+    /\ reserved     = [w \in Workloads |-> f[w].reserved]
+    /\ admission    = [w \in Workloads |-> f[w].admission]
+    /\ admitted     = [w \in Workloads |-> f[w].admitted]
+    /\ evicted      = [w \in Workloads |-> f[w].evicted]
+    /\ finished     = [w \in Workloads |-> f[w].finished]
+    /\ deleting     = [w \in Workloads |-> FALSE]
+    /\ gone         = [w \in Workloads |-> FALSE]
+    /\ dt           = [w \in Workloads |-> FALSE]
+    /\ created      = [w \in Workloads |-> f[w].created]
+    /\ replFor      = [w \in Workloads |-> f[w].replFor]
+    /\ suspended    = [x \in Jobs |-> j.suspended]
+    /\ stopping     = [x \in Jobs |-> j.stopping]
+    /\ running      = [x \in Jobs |-> j.running]
+    /\ jobDone      = [x \in Jobs |-> j.jobDone]
+    /\ statusActive = [x \in Jobs |-> j.statusActive]
+    /\ terminating  = [x \in Jobs |-> 0]
+    /\ parallelism  = [x \in Jobs |-> j.parallelism]
+    /\ queue        = [w \in Workloads |-> f[w].queue]
+    /\ bulkMoved    = bm
+    /\ cache        = [w \in Workloads |-> f[w].cache]
+    /\ inflight     = [w \in Workloads |-> f[w].inflight]
+    /\ older        = [w \in Workloads |-> {}]
+    /\ copyDT       = [w \in Workloads |-> FALSE]
+    /\ copyCount    = [w \in Workloads |-> f[w].copyCount]
+    /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
+    /\ seen         = [w \in Workloads |-> f[w].seen]
+    /\ stale        = [w \in Workloads |-> f[w].stale]
+    /\ hist         = [w \in Workloads |-> <<>>]
+    /\ cqObj        = "live"
+    /\ cqMem        = "active"
+    /\ gated        = [x \in Jobs |-> j.gated]
+    /\ genCurrent   = [w \in Workloads |-> f[w].genCurrent]
+    /\ probeLvl     = [w \in Workloads |-> 0]
+    /\ minCount     = [w \in Workloads |-> 0]
+    /\ seenMin      = [w \in Workloads |-> 0]
+    /\ replTarget   = [w \in Workloads |-> f[w].replTarget]
+    /\ finishing    = [w \in Workloads |-> f[w].finishing]
+    /\ scales       = sc
+
+\* The slots after the first one.
+LaterSlots == {w \in Slots : SliceIndex(w) > 1}
+
+\* The start states with one created slot: all states that satisfy
+\* ElasticIndInv in which only the first slot exists (model limit 8 of
+\* ElasticJob), split by the reservation of the first slot (res), so that
+\* each part takes less than 15 minutes in CI. The records satisfy the
+\* lemmas of one slot and of the Job, so TLC filters only with the lemmas
+\* that relate them (the count of the current generation, the bulk-move
+\* map and ElasticCrossLemmas). TLC also checks ElasticIndInv in each
+\* start state (an invariant of the configuration).
+IndInitOneSlot(res) ==
+    LET s1 == {r \in IndSlotStates(EJ, 0) : r.reserved = res} IN
+    \E r \in s1, j \in IndJobStates :
+        /\ r.genCurrent => r.count = j.parallelism
+        /\ \E sc \in 0..ScaleBudget,
+              bm \in IF r.queue = "inadm" /\ r.cache = "none"
+                     THEN SUBSET {<<n, NoSlice>> : n \in 1..MaxCount}
+                     ELSE {{}} :
+               /\ IndAssign([w \in Workloads |-> IF w = EJ THEN r ELSE IndNewSlot(w)],
+                            j, sc, bm)
+               /\ ElasticCrossLemmas
+
+IndInitPending  == IndInitOneSlot(FALSE)
+IndInitReserved == IndInitOneSlot(TRUE)
+
+\* One step from each start state of IndInitOneSlot. A state in which a
+\* later slot exists only stutters: TLC checks ElasticIndInv in it (an
+\* invariant of the configuration), but does not take a step from it.
+\* The other states are start states, which TLC already checked. So TLC
+\* checks exactly one step from each start state.
+IndNextOneSlot ==
+    \/ /\ ~\E w \in LaterSlots : created[w]
+       /\ ElasticNext
+    \/ /\ \E w \in LaterSlots : created[w]
+       /\ UNCHANGED allVars
+
 =============================================================================
