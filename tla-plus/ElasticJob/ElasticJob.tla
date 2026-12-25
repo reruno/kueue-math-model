@@ -598,7 +598,7 @@ FinishReplaced(w) ==
        THEN UNCHANGED <<wlVars, stale, hist>>
        ELSE /\ finished' = [finished EXCEPT ![r] = TRUE]
             /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                           deleting, gone, dt, checks, created, replFor>>
+                           deleting, gone, dt, checks, created, replFor, boVars>>
             /\ MarkWrite(r)
     /\ finishing'  = [finishing  EXCEPT ![w] = FALSE]
     /\ replTarget' = [replTarget EXCEPT ![w] = {}]

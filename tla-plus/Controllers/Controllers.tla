@@ -142,6 +142,22 @@
 (*      for a Rejected check. It breaks the model rule                     *)
 (*      DeactivationTargetKept. Override: NoFitKeepsDT. Configuration:     *)
 (*      finding-nofit-removes-target.                                      *)
+(*  19. RequeueFindsCQ: with two LocalQueues and the stop policies, a      *)
+(*      Workload of a stopped LocalQueue frees quota, and the queue        *)
+(*      manager does not move the inadmissible Workloads of the other      *)
+(*      LocalQueue back to the heap: it finds no LocalQueue of the         *)
+(*      Workload. It breaks InadmissibleRetried. Override:                 *)
+(*      RequeueFindsCQAlways. Configuration:                               *)
+(*      finding-requeue-after-lq-stop.                                     *)
+(*  20. TakeoverLags: a warm follower takes the lease before its informer  *)
+(*      delivers a reservation that the old leader committed. Its          *)
+(*      scheduler does not wait for a sync, and admits another Workload    *)
+(*      into the same quota. It breaks QuotaSafety. Override:              *)
+(*      TakeoverLagsNever. Configuration: finding-takeover-lag.            *)
+(*  21. OrphanPatchesStay: an admission patch that the manager sent before *)
+(*      its restart commits after the new manager admitted another         *)
+(*      Workload. It breaks QuotaSafety. Override: OrphanPatchesStayNever. *)
+(*      Configuration: finding-late-patch-after-restart.                   *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors, so TLC can miss an issue):    *)
 (*   1. Admission patches: more than one patch of a Workload can be in     *)
@@ -165,9 +181,9 @@
 (*      moves them some time after the request; the model moves them at    *)
 (*      once, and the pop cycle of a NoFit is one step (RejectNoFit). The  *)
 (*      triggers that need state that the model does not have are out of   *)
-(*      scope (see RetryInadmissible). The requeue backoff is out of       *)
-(*      scope: the model has no requeueState. No periodic timer moves them *)
-(*      back (see RequeueOnPatchFail). SchedulingEquivalenceHashing (Beta, *)
+(*      scope (see RetryInadmissible). The requeue backoff of              *)
+(*      WaitForPodsReady is in the configurations backoff* only (see 8).   *)
+(*      No periodic timer moves them back (see RequeueOnPatchFail). SchedulingEquivalenceHashing (Beta, *)
 (*      on by default): the scheduling hash of a Workload is its count and *)
 (*      its annotation replacement-for (Hash). The other fields of the     *)
 (*      hash are the same for all Workloads in this scope.                 *)
@@ -196,7 +212,8 @@
 (*      stays until status.active = 0, and finding 8 needs                 *)
 (*      StopWaitsForPods = FALSE. The model has no other integration       *)
 (*      (JobSet, Pod groups), where the API server rule does not apply.    *)
-(*   7. Queues: one LocalQueue and one ClusterQueue. The ClusterQueue is  *)
+(*   7. Queues: one ClusterQueue, and one LocalQueue by default (the      *)
+(*      configurations queue-stop-two-lq* have two). The ClusterQueue is   *)
 (*      not created again after its deletion. By default, the stop policy  *)
 (*      is not a variable: a stop can happen at any time                   *)
 (*      (UnreserveOnQueueStop, and Evict for HoldAndDrain). The            *)
@@ -205,17 +222,23 @@
 (*      reconciler act on them. Limits there: the model does not track the *)
 (*      Requeued condition (a Workload that HoldAndDrain evicted waits for *)
 (*      Requeued=True after the restart), the deletion of the LocalQueue,  *)
-(*      a stop of a deleted ClusterQueue, and a second LocalQueue (the     *)
-(*      requeue triggers of the Workloads of a stopped LocalQueue do not   *)
-(*      reach the other LocalQueues of the ClusterQueue). These            *)
-(*      configurations do not track the check states. Without the stop     *)
-(*      policies and the tracked check states, UnreserveOnQueueStop does   *)
-(*      not need the reconcile path of an active Workload without          *)
-(*      DeactivationTarget, or of an evicted one (QueueBlocks).            *)
-(*   8. WaitForPodsReady: backoffLimitCount = 0 only, so a PodsReady       *)
-(*      timeout sets DeactivationTarget and never evicts. The model does   *)
-(*      not track PodsReady (a timeout can happen at any time for an       *)
-(*      admitted Workload), requeueState, the backoff, or Requeued.        *)
+(*      and a stop of a deleted ClusterQueue. These configurations do not  *)
+(*      track the check states.                                            *)
+(*   8. WaitForPodsReady: by default, backoffLimitCount = 0, so a          *)
+(*      PodsReady timeout sets DeactivationTarget and never evicts. The    *)
+(*      configurations backoff* set backoffLimitCount = 1 (BackoffLimit):  *)
+(*      a timeout evicts and requeues the Workload with a backoff          *)
+(*      (TimeoutEvict, ClearRequeueAt, BackoffFinished), and the next one  *)
+(*      deactivates it. The model does not track PodsReady (a timeout can  *)
+(*      happen at any time for an admitted Workload), the time (the end of *)
+(*      a backoff is a step), the backoff duration, the timestamp mode     *)
+(*      Creation, a null backoffLimitCount (no limit), recoveryTimeout,    *)
+(*      or maximumExecutionTimeSeconds. Requeued=False is tracked only     *)
+(*      after a PodsReady timeout (bo): after the other evictions that are *)
+(*      not preemptions, Kueue also sets Requeued=False, and the model     *)
+(*      requeues at once (errata draft                                     *)
+(*      2026-12-25-controllers-requeue-after-check-eviction). The backoff  *)
+(*      configurations have no AdmissionChecks, stop policies or restart.  *)
 (*   9. The informer: with WatchHistory > 0, it delivers each write as its *)
 (*      own update (hist, HandleEvent), as a watch without errors does. It *)
 (*      keeps at most WatchHistory older objects of each Workload. If a    *)
@@ -228,6 +251,14 @@
 (*      configurations use 0, and the inductive check covers only 0. The   *)
 (*      informer store and the handler change in one step: no controller   *)
 (*      reads a store that is newer than the last handled event.           *)
+(*  10. Restart of the manager (MaxRestarts, the restart configurations):  *)
+(*      most one restart. Only the admission patches outlive the old       *)
+(*      manager (orphan); the other writes of the old manager are done     *)
+(*      before it stops. The new leader of a change of the leader gets the *)
+(*      copies of the old leader, as one possible lag (two informers are   *)
+(*      not separate). The restart configurations have no stop policies,   *)
+(*      deletion, WaitForPodsReady or tracked check states. ElasticJob has *)
+(*      no restart.                                                        *)
 (*                                                                         *)
 (* Deadlock check: in Spec and FairSpec, every state has a successor. For  *)
 (* each w that is not gone, HandleEvent(w) is enabled if stale[w], and     *)
@@ -255,8 +286,9 @@
 
 \* The Kueue code below writes a fact of this spec, and the spec has no
 \* step for it on purpose. The drift tool does not report these writers.
-\* @not-modeled: pkg/controller/core.WorkloadPriorityClassReconciler.Reconcile:
-\*       the model has no priorities.
+\* This spec has no priorities. The step UpdatePriority of the Preemption
+\* spec covers the writer of spec.priority
+\* (WorkloadPriorityClassReconciler.Reconcile), so it needs no field here.
 \* @not-modeled: pkg/controller/core.deviceClassHandler.reconcileWorkloads:
 \*       the model has no DRA.
 \* @not-modeled: pkg/controller/core.resourceUpdatesHandler.queueReconcileForPending:
@@ -323,9 +355,10 @@ CONSTANTS
     WorkloadDeletion, \* TRUE if a user can delete a Workload object while
                       \* its Job stays (see Lifecycle).
     CQDeletion,       \* TRUE if a user can delete the ClusterQueue.
-    WaitForPodsReady, \* TRUE if WaitForPodsReady is on with
-                      \* requeuingStrategy.backoffLimitCount = 0: a PodsReady
-                      \* timeout sets DeactivationTarget.
+    WaitForPodsReady, \* TRUE if WaitForPodsReady is on. A PodsReady
+                      \* timeout evicts the Workload and requeues it with a
+                      \* backoff, or sets DeactivationTarget after
+                      \* BackoffLimit requeues (by default 0: at once).
     WatchHistory,     \* The largest number of older objects of one Workload
                       \* that the informer keeps to deliver one by one
                       \* (hist). 0: the informer delivers all stacked writes
@@ -368,6 +401,34 @@ StopPolicies == {}
 
 \* The model tracks the stop policies.
 TracksStop == StopPolicies # {}
+
+\* The LocalQueues. Each one points to the one ClusterQueue. By default,
+\* the model has one LocalQueue. The configurations queue-stop-two-lq*
+\* and finding-requeue-after-lq-stop have two
+\* (LocalQueues <- TwoLocalQueues, LQOf <- LQOfTwo in MCControllers.tla).
+LocalQueues == {"lq1"}
+
+\* The LocalQueue of w (spec.queueName). It never changes in the model.
+LQOf(w) == "lq1"
+
+\* The largest number of restarts of the Kueue manager in a run (Restart).
+\* By default (0), the manager does not restart. The configurations
+\* restart* allow one restart (MaxRestarts <- OneRestart).
+MaxRestarts == 0
+
+\* requeuingStrategy.backoffLimitCount of WaitForPodsReady: Kueue evicts
+\* and requeues a Workload after a PodsReady timeout at most this many
+\* times, then it deactivates the Workload. By default (0), the first
+\* timeout sets DeactivationTarget (TriggerDeactivation). The
+\* configurations backoff* set 1 (BackoffLimit <- OneBackoff). It has an
+\* effect only with WaitForPodsReady.
+BackoffLimit == 0
+
+\* The model tracks the requeue backoff of WaitForPodsReady.
+TracksBackoff == WaitForPodsReady /\ BackoffLimit > 0
+
+\* The states of the requeue backoff of a Workload (bo).
+BackoffStates == {"none", "wait", "off"}
 CQMemStates == {"active", "terminating", "none"}
 
 
@@ -522,12 +583,33 @@ VARIABLES
                    \*   the queue manager. "active", "terminating"
                    \*   (TerminateClusterQueue), "none" (the delete event
                    \*   removed it).
-    \* The stop policies of the queues (see StopPolicies). The model has one
-    \* LocalQueue, which points to the one ClusterQueue.
+    \* The stop policies of the queues (see StopPolicies). All LocalQueues
+    \* point to the one ClusterQueue.
     \* @writes: api kueue.x-k8s.io/LocalQueue
-    lqStop,        \* lqStop: spec.stopPolicy of the LocalQueue: "None",
+    lqStop,        \* lqStop[q]: spec.stopPolicy of the LocalQueue q: "None",
                    \*   "Hold" or "HoldAndDrain".
-    cqStop         \* cqStop: spec.stopPolicy of the ClusterQueue.
+    cqStop,        \* cqStop: spec.stopPolicy of the ClusterQueue.
+    \* The restarts of the Kueue manager (Restart).
+    \* @writes: none: the model counts the restarts to bound them.
+    restarts,      \* restarts: the number of restarts of the manager, or of
+                   \*   the changes of the leader, in this run.
+    \* @writes: none: the API server still processes the admission patches
+    \*       that the manager sent before its restart.
+    orphan,        \* orphan[w]: the copies (PatchCopyType) of the admission
+                   \*   patches of w that the manager sent before a restart,
+                   \*   and that the API server did not process yet. The new
+                   \*   manager does not know them (see OrphanPatchCommits).
+    \* The requeue backoff of WaitForPodsReady, in the Workload object
+    \* (status.requeueState and the condition Requeued). Always "none" and
+    \* 0 without TracksBackoff.
+    \* @writes: api kueue.x-k8s.io/Workload
+    bo,            \* bo[w]: "wait": status.requeueState.requeueAt is set.
+                   \*   "off": requeueAt is not set, and w waits for
+                   \*   Requeued=True: the release after the eviction
+                   \*   sets Requeued=False, and the Workload reconciler
+                   \*   did not set it to True yet. "none": no backoff.
+    rqCount        \* rqCount[w]: status.requeueState.count, 0 if
+                   \*   requeueState is not set.
 
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt, created, replFor, checks>>
@@ -535,7 +617,11 @@ jobVars   == <<suspended, stopping, running, jobDone, statusActive, terminating,
               parallelism>>
 schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
               preemptExpected>>
-cqVars    == <<cqObj, cqMem, lqStop, cqStop>>
+mgrVars   == <<restarts, orphan>>
+boVars    == <<bo, rqCount>>
+\* cqVars also holds the variables of the restart and of the backoff: few
+\* steps change them, and all other steps keep cqVars.
+cqVars    == <<cqObj, cqMem, lqStop, cqStop, mgrVars, boVars>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, hist, cqVars>>
 
 \* The variables that Lifecycle does not have, except stale and hist. A
@@ -567,7 +653,8 @@ CopyType ==
      gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      dt: IF DTPossible THEN BOOLEAN ELSE {FALSE},
      count: 0..MaxCount, admission: 0..MaxCount, created: BOOLEAN,
-     checks: [Checks -> CheckStates]]
+     checks: [Checks -> CheckStates],
+     bo: IF TracksBackoff THEN BackoffStates ELSE {"none"}]
 
 \* The copy of the scheduler for one admission patch: DeactivationTarget
 \* and the check states of the copy that the scheduler popped.
@@ -600,6 +687,11 @@ TerminatingPodsTotal == SumOver(terminating, Jobs)
 \* Note: IsAdmissible examines DeletionTimestamp.IsZero() (PR #21023).
 Admissible(w) == active[w] /\ created[w] /\ Pending(w) /\ ~deleting[w]
 
+\* The LocalQueue of w has a stop policy other than None. Then the queue
+\* manager has no LocalQueue of w: the LocalQueue controller removed it
+\* (Manager.DeleteLocalQueue, see SetLQStop).
+LQStopped(w) == lqStop[LQOf(w)] # "None"
+
 -----------------------------------------------------------------------------
 (* The informer copy (see docs/informer-copy.md)                           *)
 
@@ -612,7 +704,7 @@ Obj(w) ==
      evicted |-> evicted[w], finished |-> finished[w],
      deleting |-> deleting[w], gone |-> gone[w], dt |-> dt[w],
      count |-> count[w], admission |-> admission[w], created |-> created[w],
-     checks |-> checks[w]]
+     checks |-> checks[w], bo |-> bo[w]]
 
 \* The informer delivered the current object of w to the event handler.
 \* Else a write to w is not handled yet: the event handler gets the update
@@ -647,6 +739,17 @@ Delivered(w) == IF hist[w] = <<>> THEN Obj(w) ELSE Head(hist[w])
 CopyPending(c)    == ~c.reserved /\ ~c.finished
 CopyCharged(c)    == c.reserved /\ ~c.finished
 CopyAdmissible(c) == c.active /\ CopyPending(c) /\ ~c.deleting /\ ~c.gone
+
+\* The queue keeps the copy c of a Workload in the inadmissible list, and
+\* no move takes it back to the heap: the backoff of c did not end. For a
+\* copy without a reservation, "wait" means Requeued=False too (the
+\* release sets it), so the time does not matter. It is a separate
+\* operator, so that MCControllers.broken-backoff-ignored.cfg can replace
+\* it.
+\* @code: pkg/cache/queue.ClusterQueue.backoffWaitingTimeExpired
+\* Note: backoffWaitingTimeExpired returns false if Requeued=False, or if
+\*       requeueAt is in the future.
+Parked(c) == c.bo # "none"
 
 \* A strict write: the writer reads seen[w] and sends its resourceVersion
 \* (an update, a Server-Side Apply with a resourceVersion, or a merge
@@ -759,6 +862,27 @@ CacheAfterEvent(w) ==
     ELSE IF CopyCharged(seen[w]) THEN CacheOnPending(w)
     ELSE cache[w]
 
+\* The queue manager finds the ClusterQueue of w when the event of w asks
+\* it to move the inadmissible Workloads back to the heap. It looks up the
+\* LocalQueue of w in its own map, and returns early if the map has no
+\* LocalQueue: the LocalQueue controller removed it for a stop policy
+\* other than None (DeleteLocalQueue). The requeue worker then does not
+\* run, and the bulk-move map is not cleared. The cache update in the
+\* action of the call still happens.
+\* Open finding 19: with two LocalQueues, a Workload of a stopped
+\* LocalQueue frees quota (it finishes, becomes inactive, goes back to
+\* pending, or is deleted), and a Workload of the other LocalQueue waits in
+\* the inadmissible list while the quota is free. It breaks
+\* InadmissibleRetried. The same root cause as the open upstream issue
+\* https://github.com/kubernetes-sigs/kueue/issues/16526 (there, for a
+\* deleted LocalQueue). Override: RequeueFindsCQAlways.
+\* @code: pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
+\* @code: pkg/cache/queue.Manager.DeleteLocalQueue
+\* Note: QueueAssociatedInadmissibleWorkloadsAfter calls action, then
+\*       returns if m.localQueues[qKey] is nil, before
+\*       notifyRetryInadmissibleWithoutLock.
+RequeueFindsCQ(w) == ~LQStopped(w)
+
 \* An update from a copy with a reservation to a Workload with a
 \* reservation and a lower count. The earlier cases of handleUpdate take
 \* the finished, inactive and back-to-pending updates. The other trigger
@@ -781,11 +905,14 @@ ScaledDownWhileReserved(w) ==
 \* Note: handleFinishedOrInactiveWorkload and handleBackToPendingWorkload
 \*       both call QueueAssociatedInadmissibleWorkloadsAfter.
 \* An update from pending to pending or to reserved does not move them.
-\* The create event (seen[w] is not created) does not move them.
+\* The create event (seen[w] is not created) does not move them. The
+\* queue manager finds the ClusterQueue through the LocalQueue of w
+\* (RequeueFindsCQ).
 \* @code: pkg/controller/core.WorkloadReconciler.handleCreate
 RequeuesInadmissible(w) ==
     LET n == Delivered(w) IN
     /\ seen[w].created
+    /\ RequeueFindsCQ(w)
     /\ \/ n.gone \/ n.finished \/ ~n.active
        \/ CopyCharged(seen[w]) /\ CopyPending(n)
        \/ ScaledDownWhileReserved(w)
@@ -827,7 +954,10 @@ InadmissibleStays(w, n) == TRUE
 \* update from a finished copy takes the default branch of handleUpdate,
 \* which does not change the queue. A Workload that is not in the heap,
 \* and whose hash a NoFit moved to the inadmissible list (bulkMoved), goes
-\* to the inadmissible list (BestEffortFIFO).
+\* to the inadmissible list (BestEffortFIFO). A Workload whose backoff
+\* did not end (Parked) goes to the inadmissible list, if it is not in
+\* the heap. A change of the backoff (requeueState, Requeued) takes a
+\* Workload out of the inadmissible list (admissibilityStatusChanged).
 \* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
 \* @code: pkg/cache/queue.ClusterQueue.PushOrUpdate
 \* Note: PushOrUpdate examines HasInflight, admissibilityStatusChanged,
@@ -835,12 +965,14 @@ InadmissibleStays(w, n) == TRUE
 QueueAfterEvent(w) ==
     LET n == Delivered(w) IN
     IF queue[w] = "nom" THEN "nom"
-    ELSE IF n.gone \/ n.finished \/ ~n.active \/ cqMem = "none" \/ lqStop # "None" THEN "none"
+    ELSE IF n.gone \/ n.finished \/ ~n.active \/ cqMem = "none" \/ LQStopped(w) THEN "none"
     ELSE IF seen[w].finished THEN queue[w]
     ELSE IF ~(CopyAdmissible(n) /\ n.created) THEN "none"
     ELSE IF queue[w] = "out" THEN "out"
     ELSE IF queue[w] = "inadm" /\ CopyPending(seen[w])
-            /\ seen[w].evicted = n.evicted /\ InadmissibleStays(w, n) THEN "inadm"
+            /\ seen[w].evicted = n.evicted /\ seen[w].bo = n.bo
+            /\ InadmissibleStays(w, n) THEN "inadm"
+    ELSE IF queue[w] # "heap" /\ Parked(n) THEN "inadm"
     ELSE IF queue[w] # "heap" /\ Hash(n, w) \in bulkMoved THEN "inadm"
     ELSE "heap"
 
@@ -912,7 +1044,9 @@ StatusAfter(w, n) == IF JobStatusLag THEN statusActive[w] ELSE n
 \*       FailedAfterNomination is an immediate requeue
 \*       (RequeueIfNotPresent).
 RequeueAfterFail(w) ==
-    IF CopyAdmissible(seen[w]) /\ cqMem # "none" /\ lqStop = "None" THEN "heap" ELSE "none"
+    IF CopyAdmissible(seen[w]) /\ cqMem # "none" /\ ~LQStopped(w)
+    THEN IF Parked(seen[w]) THEN "inadm" ELSE "heap"
+    ELSE "none"
 
 \* The scheduler moves the inadmissible Workloads back to the heap when it
 \* removes the assumed entry of w after a failed patch. Kueue does not do
@@ -941,13 +1075,21 @@ RequeueAfterFail(w) ==
 \* Override for finding 6 off: RequeueOnPatchFailAlways.
 RequeueOnPatchFail(w) == FALSE
 
+\* The queue entry of v after a move of the inadmissible Workloads back to
+\* the heap: the move skips a Workload whose backoff did not end.
+\* @code: pkg/cache/queue.queueInadmissibleWorkloadsWithRetry
+\* Note: queueInadmissibleWorkloadsWithRetry skips a Workload if
+\*       !backoffWaitingTimeExpired.
+MoveBack(c, x) == IF x = "inadm" /\ ~Parked(c) THEN "heap" ELSE x
+
 \* The queue after a step of w: q for w. If move, the queue moves the
 \* inadmissible Workloads back to the heap, also w if q is "inadm" (the
-\* worker runs after the step of w).
-QueueMove(w, q, move) ==
+\* worker runs after the step of w). The queue holds the copy c of w
+\* after the step (the copy of the event in HandleEvent).
+QueueMove(w, c, q, move) ==
     [v \in Workloads |->
         LET x == IF v = w THEN q ELSE queue[v]
-        IN  IF move /\ x = "inadm" THEN "heap" ELSE x]
+        IN  IF move THEN MoveBack(IF v = w THEN c ELSE seen[v], x) ELSE x]
 
 \* The bulk-move map after a step: a move back to the heap clears it.
 \* @code: pkg/cache/queue.queueInadmissibleWorkloadsWithRetry
@@ -959,7 +1101,7 @@ BulkAfter(move) == IF move THEN {} ELSE bulkMoved
 \* Workloads move back if RequeueOnPatchFail(w) and the scheduler removes
 \* the assumed entry of w.
 QueueAfterFail(w, q) ==
-    QueueMove(w, q, RequeueOnPatchFail(w) /\ cache[w] = "assumed")
+    QueueMove(w, seen[w], q, RequeueOnPatchFail(w) /\ cache[w] = "assumed")
 
 \* The bulk-move map after a failed patch of w (see QueueAfterFail).
 BulkAfterFail(w) == BulkAfter(RequeueOnPatchFail(w) /\ cache[w] = "assumed")
@@ -970,7 +1112,7 @@ BulkAfterFail(w) == BulkAfter(RequeueOnPatchFail(w) /\ cache[w] = "assumed")
 \* @code: pkg/scheduler.Scheduler.requeueAndUpdate
 \* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
 \* Note: requeueAndUpdate calls RequeueWorkload.
-RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) /\ lqStop = "None" THEN "inadm" ELSE "none"
+RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) /\ ~LQStopped(w) THEN "inadm" ELSE "none"
 
 \* The queue after a pop of w that does not fit. If w goes to the
 \* inadmissible list, the queue also moves the Workloads in the heap with
@@ -1189,7 +1331,7 @@ PreemptionObserved(w) == ~preemptExpected[w]
 \*       ObservedUID after PushOrUpdate.
 EventObservesPreemption(w) ==
     LET n == Delivered(w) IN
-    n.gone \/ (~seen[w].finished /\ CopyAdmissible(n) /\ n.created /\ cqMem # "none" /\ lqStop = "None")
+    n.gone \/ (~seen[w].finished /\ CopyAdmissible(n) /\ n.created /\ cqMem # "none" /\ ~LQStopped(w))
 
 \* The copy of w that the job reconciler reads: the informer cache. Its
 \* reads go through the cached client, and it acts on them when it writes
@@ -1221,6 +1363,9 @@ Init ==
     /\ created      = [w \in Workloads |-> Contract!CreatedAtStart(w)]
     /\ replFor      = [w \in Workloads |-> NoSlice]
     /\ checks       = [w \in Workloads |-> PendingChecks]
+    \* Before seen: Obj(w) reads bo.
+    /\ bo           = [w \in Workloads |-> "none"]
+    /\ rqCount      = [w \in Workloads |-> 0]
     /\ suspended    = [j \in Jobs |-> TRUE]
     /\ stopping     = [j \in Jobs |-> FALSE]
     /\ running      = [j \in Jobs |-> 0]
@@ -1242,8 +1387,10 @@ Init ==
     /\ hist         = [w \in Workloads |-> <<>>]
     /\ cqObj        = "live"
     /\ cqMem        = "active"
-    /\ lqStop       = "None"
+    /\ lqStop       = [q \in LocalQueues |-> "None"]
     /\ cqStop       = "None"
+    /\ restarts     = 0
+    /\ orphan       = [w \in Workloads |-> {}]
 
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
@@ -1715,7 +1862,7 @@ HandleEvent(w) ==
     /\ hist'  = [hist  EXCEPT ![w] = IF @ = <<>> THEN @ ELSE Tail(@)]
     /\ stale' = [stale EXCEPT ![w] = hist[w] # <<>>]
     /\ cache' = [cache EXCEPT ![w] = CacheAfterEvent(w)]
-    /\ queue' = QueueMove(w, QueueAfterEvent(w), RequeuesInadmissible(w))
+    /\ queue' = QueueMove(w, Delivered(w), QueueAfterEvent(w), RequeuesInadmissible(w))
     /\ bulkMoved' = BulkAfter(RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
@@ -1773,30 +1920,36 @@ WatchRelist(w) ==
 RetryInadmissible ==
     /\ cqMem # "none"
     /\ (\E v \in Workloads : queue[v] = "inadm") \/ bulkMoved # {}
-    /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
+    /\ queue' = [v \in Workloads |-> MoveBack(seen[v], queue[v])]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
                    seen, stale, hist, cqVars>>
 
-\* The LocalQueue controller adds the LocalQueue to the queue manager again
-\* after its stop policy changes to None. The queue manager lists the
-\* Workloads of the LocalQueue from the informer cache (seen), and pushes
-\* each admissible one to the heap. It does not push a Workload that the
-\* scheduler checked out ("nom", "out"). It is a separate operator, so
-\* that MCControllers.broken-resume-adds-none.cfg can replace it.
+\* The LocalQueue controller adds the LocalQueue of v to the queue manager
+\* again after its stop policy changes to None. The queue manager lists
+\* the Workloads of the LocalQueue from the informer cache (seen), and
+\* pushes each admissible one to the heap, or to the inadmissible list if
+\* its backoff did not end. It does not push a Workload that the
+\* scheduler checked out ("nom", "out"). It does not move the
+\* inadmissible Workloads of the other LocalQueues. It is a separate
+\* operator, so that MCControllers.broken-resume-adds-none.cfg can
+\* replace it.
 ResumeQueue(v) ==
     IF queue[v] = "none" /\ CopyAdmissible(seen[v]) /\ seen[v].created /\ cqMem # "none"
-    THEN "heap" ELSE queue[v]
+    THEN IF Parked(seen[v]) THEN "inadm" ELSE "heap"
+    ELSE queue[v]
 
-\* A user changes spec.stopPolicy of the LocalQueue, and the LocalQueue
+\* A user changes spec.stopPolicy of the LocalQueue q, and the LocalQueue
 \* controller handles the update event. The Workload reconciler and the
 \* queue manager read the LocalQueue from the same informer, so the model
 \* has one step for the write and the event. If the new policy is not
 \* None, the queue manager removes the LocalQueue and its queued
 \* Workloads. Its requeues and its event handler then find no LocalQueue
-\* (see QueueAfterEvent, RequeueAfterFail and RequeueAfterNoFit). If the
-\* new policy is None, the queue manager adds the LocalQueue again
-\* (ResumeQueue).
+\* for these Workloads (see QueueAfterEvent, RequeueAfterFail,
+\* RequeueAfterNoFit and RequeueFindsCQ). If the new policy is None, the
+\* queue manager adds the LocalQueue again (ResumeQueue). The change of
+\* the policy does not move the inadmissible Workloads of the other
+\* LocalQueues.
 \* @env: user: a user changes spec.stopPolicy of the LocalQueue.
 \* @code: pkg/controller/core.LocalQueueReconciler.Update
 \* @code: pkg/cache/queue.Manager.DeleteLocalQueue
@@ -1807,16 +1960,17 @@ ResumeQueue(v) ==
 \*       ClusterQueue, but it does not remove their hashes from
 \*       hashToBulkMoveReason (bulkMoved). PushActiveIfNotPresent skips a
 \*       Workload that the scheduler checked out.
-SetLQStop(p) ==
+SetLQStop(q, p) ==
     /\ TracksStop
-    /\ p \in StopPolicies /\ p # lqStop
-    /\ lqStop' = p
+    /\ p \in StopPolicies /\ p # lqStop[q]
+    /\ lqStop' = [lqStop EXCEPT ![q] = p]
     /\ queue' = [v \in Workloads |->
-                   IF p # "None"
+                   IF LQOf(v) # q THEN queue[v]
+                   ELSE IF p # "None"
                    THEN IF queue[v] \in {"heap", "inadm"} THEN "none" ELSE queue[v]
                    ELSE ResumeQueue(v)]
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
-                   preemptExpected, seen, stale, hist, cqObj, cqMem, cqStop>>
+                   preemptExpected, seen, stale, hist, cqObj, cqMem, cqStop, mgrVars, boVars>>
 
 \* A user changes spec.stopPolicy of the ClusterQueue, and the
 \* ClusterQueue controller handles the update event. The cache marks a
@@ -1838,10 +1992,10 @@ SetCQStop(p) ==
     /\ cqObj = "live"
     /\ p \in StopPolicies /\ p # cqStop
     /\ cqStop' = p
-    /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
+    /\ queue' = [v \in Workloads |-> MoveBack(seen[v], queue[v])]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
-                   seen, stale, hist, cqObj, cqMem, lqStop>>
+                   seen, stale, hist, cqObj, cqMem, lqStop, mgrVars, boVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors. They are the    *)
@@ -1891,16 +2045,18 @@ NoCheckEviction(w) ==
     /\ ~(Contract!HasRejected(w) /\ active[w])
     /\ ~(Contract!HasRetry(w) /\ ~Contract!HasRejected(w) /\ ~evicted[w])
 
-\* The LocalQueue or the ClusterQueue has the stop policy HoldAndDrain.
-DrainPolicySet == "HoldAndDrain" \in {lqStop, cqStop}
+\* The LocalQueue of w or the ClusterQueue has the stop policy
+\* HoldAndDrain.
+DrainPolicySet(w) == "HoldAndDrain" \in {lqStop[LQOf(w)], cqStop}
 
-\* The LocalQueue or the ClusterQueue has a stop policy other than None.
-QueueStopped == lqStop # "None" \/ cqStop # "None"
+\* The LocalQueue of w or the ClusterQueue has a stop policy other than
+\* None.
+QueueStopped(w) == LQStopped(w) \/ cqStop # "None"
 
 \* The LocalQueue or the ClusterQueue of w has the stop policy
 \* HoldAndDrain. It is a separate operator, so that
 \* MCControllers.broken-drain-never.cfg can replace it.
-DrainsOnStop(w) == DrainPolicySet
+DrainsOnStop(w) == DrainPolicySet(w)
 
 \* The Workload reconciler evicts an admitted Workload, because its
 \* LocalQueue or its ClusterQueue has the stop policy HoldAndDrain. Only
@@ -1926,16 +2082,20 @@ DrainOnQueueStop(w) ==
 \* policy is not None, or the ClusterQueue is deleted. Without the stop
 \* policies (~TracksStop), a user can stop a queue at any time. The
 \* reconciler gets to the queue checks only for an active Workload
-\* without DeactivationTarget, or for an evicted one: for an inactive
-\* Workload that is not evicted, reconcileInactive evicts it first and
-\* sets its checks to Pending. The configurations without the stop
-\* policies and without the tracked check states do not have this
-\* guard, so that their state counts do not change (model limit 7). It
-\* is a separate operator, so that
+\* without DeactivationTarget, or for an evicted one: for an active
+\* Workload with DeactivationTarget, reconcileActive sets
+\* spec.active=false and returns; for an inactive Workload that is not
+\* evicted, reconcileInactive evicts it first and sets its checks to
+\* Pending. It is a separate operator, so that
 \* MCControllers.broken-stop-never-releases.cfg can replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.Reconcile
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileActive
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileInactive
+\* Note: Reconcile calls reconcileActive or reconcileInactive before
+\*       reconcileQuotaReserved.
 QueueBlocks(w) ==
-    /\ ~TracksStop \/ QueueStopped \/ cqObj # "live"
-    /\ (~TracksStop /\ ~TracksChecks) \/ (~dt[w] /\ (active[w] \/ evicted[w]))
+    /\ ~TracksStop \/ QueueStopped(w) \/ cqObj # "live"
+    /\ ~dt[w] /\ (active[w] \/ evicted[w])
 
 \* The Workload reconciler examines only w when it removes the reservation
 \* of w for a stopped queue. It does not examine the other slots of an
@@ -1971,6 +2131,10 @@ UnreserveOnQueueStop(w) ==
                    checks, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
+\* status.requeueState of w is set. After the backoff, requeueAt is not
+\* set, but the count stays.
+RequeueStateSet(w) == rqCount[w] > 0 \/ bo[w] = "wait"
+
 \* The Workload reconciler evicts an inactive Workload. In the same write,
 \* it removes DeactivationTarget and sets the checks to Pending. If the
 \* Workload is already evicted, it removes DeactivationTarget, and it sets
@@ -1985,15 +2149,26 @@ UnreserveOnQueueStop(w) ==
 \*       (strict), or clientutil.PatchStatus (strict). Evict calls
 \*       prepareForEviction, which calls ResetChecksOnEviction; the other
 \*       branch calls ResetChecksOnEviction in prepare.
+\* In the same write, it removes status.requeueState (count and
+\* requeueAt). An evicted Workload without DeactivationTarget, but with
+\* requeueState, gets only this change. Then a Workload that waited for its requeueAt waits for
+\* Requeued=True ("off"): the release after its eviction sets
+\* Requeued=False, and only reconcileActive sets it to True.
+\* Note: reconcileInactive also writes if wl.Status.RequeueState != nil,
+\*       and clears it in prepare ("Clear RequeueState using Merge Patch
+\*       instead of SSA").
 EvictInactive(w) ==
     /\ ~active[w] /\ ~finished[w]
-    /\ ~evicted[w] \/ dt[w]
+    /\ ~evicted[w] \/ dt[w] \/ RequeueStateSet(w)
     /\ StrictWrite(w)
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ dt'      = [dt      EXCEPT ![w] = FALSE]
-    /\ checks'  = [checks  EXCEPT ![w] = PendingChecks]
+    /\ checks'  = [checks  EXCEPT ![w] = IF ~evicted[w] \/ dt[w] THEN PendingChecks ELSE @]
+    /\ rqCount' = [rqCount EXCEPT ![w] = 0]
+    /\ bo'      = [bo      EXCEPT ![w] = IF @ = "wait" THEN "off" ELSE @]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, finished,
-                   deleting, gone, jobVars, schedVars, seen, cqVars>>
+                   deleting, gone, jobVars, schedVars, seen, cqObj, cqMem, lqStop, cqStop,
+                   mgrVars>>
     /\ MarkWrite(w)
 
 \* The controller of the AdmissionCheck c sets the state s of c in the
@@ -2087,9 +2262,19 @@ Reactivate(w) ==
     /\ UNCHANGED codeVars
     /\ MarkWrite(w)
 
-\* With WaitForPodsReady and backoffLimitCount = 0: the Pods of the
-\* admitted Workload are not ready in time, and the Workload reconciler
-\* sets DeactivationTarget. The write is a strict Server-Side Apply (with
+\* The next PodsReady timeout of w goes over backoffLimitCount
+\* (BackoffLimit): requeueState.count + 1 > backoffLimitCount. Then
+\* the Workload reconciler deactivates w, else it evicts and requeues w.
+\* It is a separate operator, so that
+\* MCControllers.broken-no-backoff-limit.cfg can replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.triggerDeactivation
+AtBackoffLimit(w) == rqCount[w] + 1 > BackoffLimit
+
+\* With WaitForPodsReady: the Pods of the admitted Workload are not ready
+\* in time, and the requeue count is at backoffLimitCount
+\* (AtBackoffLimit; with the default BackoffLimit 0, always). The
+\* Workload reconciler sets DeactivationTarget (reason
+\* RequeuingLimitExceeded). The write is a strict Server-Side Apply (with
 \* a resourceVersion) of the field manager kueue-admission.
 \* @code: pkg/controller/core.WorkloadReconciler.reconcileNotReadyTimeout
 \* @code: pkg/controller/core.WorkloadReconciler.triggerDeactivation
@@ -2097,11 +2282,83 @@ Reactivate(w) ==
 \*       SetDeactivationTarget.
 TriggerDeactivation(w) ==
     /\ WaitForPodsReady
+    /\ AtBackoffLimit(w)
     /\ admitted[w] /\ active[w] /\ ~evicted[w] /\ ~finished[w] /\ ~dt[w]
     /\ StrictWrite(w)
     /\ dt' = [dt EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, evicted,
                    finished, deleting, gone, checks, jobVars, schedVars, seen, cqVars>>
+    /\ MarkWrite(w)
+
+\* With WaitForPodsReady and a requeue count under backoffLimitCount: the
+\* Pods of the admitted Workload are not ready in time. The Workload
+\* reconciler evicts w (reason PodsReadyTimeout), and in the same write
+\* it adds 1 to requeueState.count and sets requeueState.requeueAt
+\* (Lifecycle!Evict). The model has no time: a timeout can happen at any
+\* time for an admitted Workload.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileNotReadyTimeout
+\* @code: pkg/workload.Evict
+\* @code: pkg/workload.UpdateRequeueState
+\* Note: reconcileNotReadyTimeout skips an inactive or evicted Workload.
+\*       It calls Evict with WithEvictCustomPrepare(UpdateRequeueState),
+\*       with the default options (strict).
+TimeoutEvict(w) ==
+    /\ TracksBackoff
+    /\ ~AtBackoffLimit(w)
+    /\ admitted[w] /\ active[w] /\ ~dt[w]
+    /\ Contract!Evict(w)
+    /\ StrictWrite(w)
+    /\ rqCount' = [rqCount EXCEPT ![w] = @ + 1]
+    /\ bo'      = [bo      EXCEPT ![w] = "wait"]
+    /\ UNCHANGED <<gone, dt, stopping, statusActive, terminating, schedVars, seen, cqObj, cqMem,
+                   lqStop, cqStop, mgrVars>>
+    /\ MarkWrite(w)
+
+\* The Workload reconciler acts on the backoff of an active w only after
+\* the release of the quota, and before it acts on DeactivationTarget.
+\* It is a separate operator, so that
+\* MCControllers.broken-backoff-never-ends.cfg can replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileActive
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileBackoff
+\* Note: reconcileActive handles DeactivationTarget first.
+\*       reconcileBackoff returns if HasQuotaReservation.
+BackoffActs(w) == active[w] /\ ~reserved[w] /\ ~finished[w] /\ ~dt[w] /\ ~gone[w]
+
+\* The time passes requeueAt of w. The Workload reconciler clears
+\* requeueAt. Requeued stays False (the release set it), so the queue
+\* keeps w in the inadmissible list. The time has no other effect in the
+\* model, so the model has one step for it and the write.
+\* @env: kubernetes: the clock passes status.requeueState.requeueAt.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileBackoff
+\* Note: reconcileBackoff calls PatchAdmissionStatus (strict), then
+\*       queues.AddOrUpdateWorkload with the new object. The new object
+\*       has Requeued=False, so PushOrUpdate keeps w in the inadmissible
+\*       list. The model leaves this to the event handler: the strict
+\*       write needs the current copy, and then the queue already keeps w
+\*       there (QueueAfterEvent).
+ClearRequeueAt(w) ==
+    /\ bo[w] = "wait" /\ BackoffActs(w)
+    /\ StrictWrite(w)
+    /\ bo' = [bo EXCEPT ![w] = "off"]
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, cqObj, cqMem, lqStop, cqStop, mgrVars,
+                   rqCount>>
+    /\ MarkWrite(w)
+
+\* The Workload reconciler sets Requeued=True on w: reason BackoffFinished
+\* after the backoff of a PodsReady timeout, or Reactivated after a
+\* deactivation. The update event takes w out of the inadmissible list
+\* to the heap (QueueAfterEvent).
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileActive
+\* @code: pkg/workload.SetRequeuedCondition
+\* Note: reconcileActive acts on Requeued=False with a reason that starts
+\*       with Deactivated, or with PodsReadyTimeout and no requeueAt in
+\*       the future. It calls PatchAdmissionStatus (strict).
+BackoffFinished(w) ==
+    /\ bo[w] = "off" /\ BackoffActs(w)
+    /\ StrictWrite(w)
+    /\ bo' = [bo EXCEPT ![w] = "none"]
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, cqObj, cqMem, lqStop, cqStop, mgrVars,
+                   rqCount>>
     /\ MarkWrite(w)
 
 \* The Workload reconciler sees DeactivationTarget (of a PodsReady timeout
@@ -2259,7 +2516,7 @@ DeleteCQ ==
     /\ CQDeletion
     /\ cqObj = "live"
     /\ cqObj' = "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqMem, lqStop, cqStop>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqMem, lqStop, cqStop, mgrVars, boVars>>
 
 \* The ClusterQueue reconciler marks the deleted ClusterQueue as
 \* terminating in the cache. In the same reconcile, it removes the
@@ -2273,7 +2530,7 @@ ReconcileDeletedCQ ==
     /\ cqMem = "active" \/ CQFinalizerFree
     /\ cqMem' = "terminating"
     /\ cqObj' = IF CQFinalizerFree THEN "gone" ELSE "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, lqStop, cqStop>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, lqStop, cqStop, mgrVars, boVars>>
 
 \* The delete event of the ClusterQueue. The cache and the queue manager
 \* remove the ClusterQueue and its Workloads.
@@ -2288,7 +2545,7 @@ HandleCQDelete ==
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, copyChecks, preemptExpected, seen, stale, hist,
-                   cqObj, lqStop, cqStop>>
+                   cqObj, lqStop, cqStop, mgrVars, boVars>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Kubernetes Job controller and the kubelet                *)
@@ -2357,6 +2614,156 @@ JobComplete(w) ==
                    cqVars>>
 
 -----------------------------------------------------------------------------
+(* The restart of the Kueue manager, and the change of the leader          *)
+
+\* The cache entry of w after the restart, from the copy c of the initial
+\* list: the event handler of the create event (handleCreate) adds a
+\* Workload with a reservation that is not finished to the cache. The
+\* cache adds no Workload to a ClusterQueue that it does not have. It is a
+\* separate operator, so that MCControllers.broken-restart-drops-cache.cfg
+\* can replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
+\* @code: pkg/cache/scheduler.Cache.addOrUpdateWorkloadWithoutLock
+\* @code: pkg/cache/scheduler.Cache.AddClusterQueue
+\* Note: handleCreate calls cache.AddOrUpdateWorkload for a Workload that
+\*       is not admissible. AddClusterQueue also adds the Workloads of the
+\*       ClusterQueue from the informer store.
+RestartCacheEntry(c) ==
+    IF CopyCharged(c) /\ c.created /\ ~c.gone /\ cqObj # "gone" THEN "synced" ELSE "none"
+
+\* The queue entry of w after the restart, from the copy c of the initial
+\* list: the event handler of the create event adds an admissible
+\* Workload to the queue, if the queue manager has its LocalQueue (a
+\* LocalQueue with a stop policy is not added, LocalQueueReconciler.Create)
+\* and its ClusterQueue. The new queue has no inadmissible list and no
+\* bulk-move map, so the Workload goes to the heap. It is a separate
+\* operator, so that MCControllers.broken-restart-drops-queue.cfg can
+\* replace it.
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
+\* @code: pkg/controller/core.LocalQueueReconciler.Create
+\* @code: pkg/controller/core.ClusterQueueReconciler.Create
+\* @code: pkg/cache/queue.Manager.AddOrUpdateWorkload
+RestartQueueEntry(w, c) ==
+    IF CopyAdmissible(c) /\ c.created /\ cqObj # "gone" /\ ~LQStopped(w)
+    THEN IF Parked(c) THEN "inadm" ELSE "heap"
+    ELSE "none"
+
+\* The new leader can take the lease while its informer did not deliver
+\* all writes yet. A follower runs the event handlers all the time, so
+\* the scheduler does not wait for a sync when the follower takes the
+\* lease (Scheduler.Start: "On a replica that was already running as a
+\* follower those handlers synced long before it took the lease, so there
+\* is no wait"). The model gives the new leader the copies of the old
+\* leader (seen, stale, hist), as one possible lag.
+\* Open finding 20: the old leader committed the reservation of w, and the
+\* informer of the new leader did not deliver it yet. The cache of the new
+\* leader does not charge w, and the scheduler admits another Workload
+\* into the quota of w. It breaks QuotaSafety. Override: TakeoverLagsNever.
+\* @code: pkg/scheduler.Scheduler.Start
+\* @code: pkg/cache/scheduler.Cache.WaitForInitialSync
+TakeoverLags == TRUE
+
+\* The admission patches that the manager sent before the restart stay in
+\* flight at the API server (orphan): the HTTP request does not end with
+\* the process or with the lease. The goroutine of the patch
+\* (admissionRoutineWrapper.Run) uses the context of the scheduling cycle,
+\* and the manager does not wait for it before it releases the lease.
+\* Open finding 21: after the restart, the new scheduler admits another
+\* Workload into the free quota, and then a patch of the old manager
+\* commits a reservation without a quota check. It breaks QuotaSafety.
+\* Override: OrphanPatchesStayNever (the patches in flight commit before
+\* the restart, or fail).
+\* @code: pkg/scheduler.Scheduler.admit
+OrphanPatchesStay == TRUE
+
+\* The admission patches of w in flight at the restart: the last one and
+\* the older ones.
+PatchesInFlight(w) == older[w] \cup (IF inflight[w] THEN {PatchCopy(w)} ELSE {})
+
+\* The Kueue manager restarts, or another replica takes the lease of the
+\* leader election. The new leader has none of the memory of the old one:
+\* its own informer copies, a new scheduler cache and a new queue (no
+\* assumed entries, no inadmissible list, no bulk-move map), no scheduling
+\* cycle, no goroutine of an admission patch, and an empty store of the
+\* preemption expectations. The API server keeps the Workloads, the Jobs,
+\* the Pods and the queues.
+\* The event handlers of the controllers fill the cache and the queue
+\* manager from the initial list of the informer (the create events). The
+\* scheduler waits for them before its first cycle (WaitForInitialSync on
+\* the sources of TrackInitialSync), so the model rebuilds the cache and
+\* the queue in the step (RestartCacheEntry, RestartQueueEntry). The
+\* reconcilers also start only after their sources synced. The cache adds
+\* the ClusterQueue if it exists (a deleted ClusterQueue that keeps its
+\* finalizer is active again until ReconcileDeletedCQ marks it
+\* terminating).
+\*   - fresh: a cold start. The informer lists the current objects.
+\*   - ~fresh: a warm follower takes the lease (TakeoverLags). Its
+\*     informer has the copies of the old leader.
+\* The admission patches in flight stay in flight (orphan) if
+\* OrphanPatchesStay. Else they end: each one committed before the step,
+\* or failed. The other writes of the old manager are strict or
+\* loose writes that the model makes in one step, so they committed
+\* before the restart, or failed.
+\* @env: kubernetes: the Pod of the Kueue manager restarts, or the leader
+\*       election gives the lease to another replica.
+\* @code: pkg/scheduler.Scheduler.Start
+\* @code: pkg/cache/scheduler.Cache.WaitForInitialSync
+\* @code: pkg/cache/scheduler.Cache.TrackInitialSync
+\* @code: pkg/scheduler.Scheduler.NeedLeaderElection
+\* Note: Start calls WaitForInitialSync, then starts the loop of schedule.
+Restart(fresh) ==
+    LET c == IF fresh THEN [w \in Workloads |-> Obj(w)] ELSE seen IN
+    /\ restarts < MaxRestarts
+    /\ fresh \/ TakeoverLags
+    /\ restarts' = restarts + 1
+    /\ seen'     = c
+    /\ stale'    = IF fresh THEN [w \in Workloads |-> FALSE] ELSE stale
+    /\ hist'     = IF fresh THEN [w \in Workloads |-> <<>>] ELSE hist
+    /\ cache'    = [w \in Workloads |-> RestartCacheEntry(c[w])]
+    /\ queue'    = [w \in Workloads |-> RestartQueueEntry(w, c[w])]
+    /\ bulkMoved' = {}
+    /\ orphan'   = [w \in Workloads |->
+                      IF OrphanPatchesStay THEN orphan[w] \cup PatchesInFlight(w) ELSE {}]
+    /\ inflight' = [w \in Workloads |-> FALSE]
+    /\ older'    = [w \in Workloads |-> {}]
+    /\ copyDT'   = [w \in Workloads |-> FALSE]
+    /\ copyChecks' = [w \in Workloads |-> PendingChecks]
+    /\ preemptExpected' = [w \in Workloads |-> FALSE]
+    /\ cqMem'    = IF cqObj = "gone" THEN "none" ELSE "active"
+    /\ UNCHANGED <<wlVars, jobVars, copyCount, cqObj, lqStop, cqStop, boVars>>
+
+\* An admission patch d of w that the manager sent before the restart
+\* commits at the API server, as an older patch does (OlderPatchCommits).
+\* The new manager did not send it, so its cache and its queue do not
+\* change: the event handler handles the write later.
+\* @env: kubernetes: the API server processes an admission patch that the
+\*       manager sent before its restart.
+\* Note: the patch is the loose Server-Side Apply of
+\*       Scheduler.patchWorkloadAdmission.
+OrphanPatchCommits(w, d) ==
+    /\ d \in orphan[w] /\ ~gone[w]
+    /\ PatchApplies(w)
+    /\ WriteReservationOf(w, count[w], d)
+    /\ orphan' = [orphan EXCEPT ![w] = @ \ {d}]
+    /\ UNCHANGED <<jobVars, schedVars, seen, cqObj, cqMem, lqStop, cqStop, restarts, boVars>>
+    /\ MarkWrite(w)
+
+\* An admission patch d of w that the manager sent before the restart
+\* does not commit: the API server rejects it, or the request ends.
+\* @env: kubernetes: the API server rejects an admission patch that the
+\*       manager sent before its restart, or the request ends.
+OrphanPatchEnds(w, d) ==
+    /\ d \in orphan[w]
+    /\ orphan' = [orphan EXCEPT ![w] = @ \ {d}]
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqObj, cqMem, lqStop, cqStop,
+                   restarts, boVars>>
+
+\* The steps of the restart.
+RestartStep ==
+    \/ \E fresh \in BOOLEAN : Restart(fresh)
+    \/ \E w \in Workloads : \E d \in orphan[w] : OrphanPatchCommits(w, d) \/ OrphanPatchEnds(w, d)
+
+-----------------------------------------------------------------------------
 (* Specification                                                           *)
 
 \* All Workloads are finished or gone. See Lifecycle!Terminate.
@@ -2387,6 +2794,7 @@ DisruptionStep(w) ==
     \/ StopJob(w) \/ PodStop(w) \/ PodGone(w) \/ ReleaseAfterEviction(w)
     \/ AssumeFails(w) \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
     \/ TriggerDeactivation(w) \/ DeactivateByTarget(w) \/ WatchRelist(w)
+    \/ TimeoutEvict(w) \/ ClearRequeueAt(w) \/ BackoffFinished(w)
     \/ \E c \in Checks, st \in CheckStates : SetCheckState(w, c, st)
     \/ EvictOnRetry(w) \/ ResetRetryChecks(w) \/ TargetOnReject(w)
     \/ DrainOnQueueStop(w)
@@ -2399,15 +2807,17 @@ CQStep == DeleteCQ \/ ReconcileDeletedCQ \/ HandleCQDelete
 \* Progress depends on the triggers of the Workload event handler.
 QueueStep == RetryInadmissible
 
-\* A user changes the stop policy of the LocalQueue or of the
+\* A user changes the stop policy of a LocalQueue or of the
 \* ClusterQueue.
-StopStep == \E p \in StopPolicies : SetLQStop(p) \/ SetCQStop(p)
+StopStep ==
+    \E p \in StopPolicies : SetCQStop(p) \/ \E q \in LocalQueues : SetLQStop(q, p)
 
 Next ==
     \/ \E w \in Workloads : ProgressStep(w) \/ DisruptionStep(w)
     \/ CQStep
     \/ QueueStep
     \/ StopStep
+    \/ RestartStep
     \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -2433,6 +2843,10 @@ ExtensionFairness ==
     /\ CQDeletion =>
            /\ WF_vars(ReconcileDeletedCQ)
            /\ WF_vars(HandleCQDelete)
+    /\ TracksBackoff =>
+           \A w \in Workloads :
+               /\ SF_vars(ClearRequeueAt(w))
+               /\ SF_vars(BackoffFinished(w))
 
 \* Fairness: the controllers keep working, as in Lifecycle!CleanupFairness.
 \* The steps that write the Workload get strong fairness: other writes to
@@ -2533,8 +2947,12 @@ TypeOK ==
     /\ \A w \in Workloads : Len(hist[w]) <= WatchHistory
     /\ cqObj        \in CQObjStates
     /\ cqMem        \in CQMemStates
-    /\ lqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    /\ lqStop       \in [LocalQueues -> IF TracksStop THEN StopPolicies ELSE {"None"}]
     /\ cqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    /\ restarts     \in 0..MaxRestarts
+    /\ orphan       \in [Workloads -> SUBSET PatchCopyType]
+    /\ bo           \in [Workloads -> IF TracksBackoff THEN BackoffStates ELSE {"none"}]
+    /\ rqCount      \in [Workloads -> Nat]
 
 \* The scheduler never sees more used quota than the nominal quota.
 \* Origin: upstream intent (the scheduler assumes a Workload only if it
@@ -2550,6 +2968,21 @@ SnapshotQuotaSafety == CacheUsage <= Quota
 CacheCoversReservations ==
     \A w \in Workloads : Charged(w) => cache[w] # "none"
 
+\* The cache charges exactly the Workloads that have a reservation in the
+\* API server, once the informer delivered all writes of a Workload and
+\* no admission patch of it is in flight. Also right after a restart: the
+\* scheduler starts only after the event handlers handled the initial
+\* list (Restart).
+\* Origin: upstream intent (PR #16630, "the first cycle sees every
+\* ClusterQueue, Cohort, ResourceFlavor, Topology, and admitted Workload
+\* that existed at startup", the comment of Scheduler.Start;
+\* https://github.com/kubernetes-sigs/kueue/pull/16630 for
+\* https://github.com/kubernetes-sigs/kueue/issues/16624).
+CacheMatchesAPI ==
+    \A w \in Workloads :
+        Synced(w) /\ ~inflight[w] /\ older[w] = {} /\ orphan[w] = {} /\ cqMem # "none"
+            => (cache[w] # "none" <=> Charged(w))
+
 \* An admissible Workload that no write and no patch waits for is in the
 \* queue: in the heap, in the inadmissible list, or popped in this cycle.
 \* If the queue loses it, it never gets a reservation again. This does not
@@ -2559,8 +2992,27 @@ CacheCoversReservations ==
 \* workload.IsAdmissible and Manager.requeueWorkloadLocked).
 QueueHoldsAdmissible ==
     \A w \in Workloads :
-        Admissible(w) /\ Synced(w) /\ ~inflight[w] /\ cqMem # "none" /\ lqStop = "None"
+        Admissible(w) /\ Synced(w) /\ ~inflight[w] /\ cqMem # "none" /\ ~LQStopped(w)
             => queue[w] \in {"heap", "inadm", "nom"}
+
+\* With the requeue backoff of WaitForPodsReady: Kueue does not reserve
+\* quota for a Workload again before its backoff ends. While bo[w] is not
+\* "none", w can only keep the reservation of the eviction that started
+\* the backoff.
+\* Origin: upstream intent (the API comment of backoffLimitCount in
+\* apis/config/v1beta2/configuration_types.go: "During this time, the
+\* workload is taken as an inadmissible and other workloads will have a
+\* chance to be admitted").
+BackoffBlocksReservation ==
+    \A w \in Workloads : bo[w] # "none" => ~reserved[w] \/ evicted[w]
+
+\* Kueue requeues a Workload after a PodsReady timeout at most
+\* backoffLimitCount times. Then it deactivates the Workload, so the loop
+\* of evictions and requeues ends. Only the deactivation (reconcileInactive)
+\* sets the count to 0 again.
+\* Origin: upstream intent (the API comment of backoffLimitCount: "Once
+\* the number is reached, the workload is deactivated").
+RequeueCountBounded == \A w \in Workloads : rqCount[w] <= BackoffLimit
 
 \* No Workload has a reservation in a ClusterQueue that the API server
 \* removed. The finalizer of the ClusterQueue exists for this rule.
@@ -2605,6 +3057,7 @@ Local(w) ==
      queue |-> queue[w], cache |-> cache[w], inflight |-> inflight[w],
      copyDT |-> copyDT[w], preemptExpected |-> preemptExpected[w],
      checks |-> checks[w], copyChecks |-> copyChecks[w],
+     bo |-> bo[w], rqCount |-> rqCount[w],
      seen |-> seen[w], stale |-> stale[w]]
 
 \* The object of a record r like Local(w), as Obj(w).
@@ -2612,7 +3065,8 @@ RecObj(r) ==
     [active |-> r.active, reserved |-> r.reserved, admitted |-> r.admitted,
      evicted |-> r.evicted, finished |-> r.finished, deleting |-> r.deleting,
      gone |-> r.gone, dt |-> r.dt, count |-> r.count,
-     admission |-> r.admission, created |-> r.created, checks |-> r.checks]
+     admission |-> r.admission, created |-> r.created, checks |-> r.checks,
+     bo |-> r.bo]
 
 \* The lemma "the cache charges every Workload whose informer copy has a
 \* reservation" for one Workload. r is a record like Local(w). With the
@@ -2675,6 +3129,38 @@ LocalLemmas(r) ==
     \* The preemptor.
     /\ r.preemptExpected => r.evicted
 
+\* The lemmas about the requeue backoff of one Workload. r is a record
+\* like Local(w). Only a PodsReady timeout of an admitted Workload starts
+\* a backoff (TimeoutEvict). It is a strict write, so the event handler
+\* handled the admitted copy before it, and the Workload is not in the
+\* queue and has no patch in flight. The queue then keeps the Workload in
+\* the inadmissible list until its backoff ends: no move takes a copy
+\* with a backoff back to the heap (Parked). Only the admission patch
+\* sets Evicted=False. It is a separate operator, so that
+\* MCControllers.broken-inductive-backoff-lemma.cfg can remove it. It does
+\* not read seen, so ObjInv has it.
+BackoffLemma(r) ==
+    /\ TracksBackoff \/ (r.bo = "none" /\ r.rqCount = 0)
+    /\ r.rqCount <= BackoffLimit
+    /\ r.bo = "wait" => r.rqCount > 0
+    /\ r.bo # "none" => r.evicted
+    /\ r.queue \in {"heap", "nom", "out"} \/ r.cache = "assumed" \/ r.inflight => r.bo = "none"
+
+\* One step of the backoff of a Workload, or no step.
+BackoffStep(a, b) ==
+    \/ a = b
+    \/ a = "none" /\ b = "wait"
+    \/ a = "wait" /\ b = "off"
+    \/ a = "off" /\ b = "none"
+
+\* The lemmas about the backoff in the informer copy. Only strict writes
+\* change the backoff, so the copy is at most one step behind the
+\* object. The queue holds the copy, so a Workload with a backoff in the
+\* inadmissible list has a copy with a backoff.
+BackoffCopyLemma(r) ==
+    /\ BackoffStep(r.seen.bo, r.bo)
+    /\ r.queue = "inadm" /\ r.bo # "none" => Parked(r.seen)
+
 \* The lemmas about the informer copy seen of one Workload. r is a record
 \* like Local(w). seen is the object that the event handler last handled.
 \* After it come at most one strict write (it needs ~stale) and any number
@@ -2731,8 +3217,8 @@ ChecksLemma(r) == ~r.inflight /\ r.queue # "nom" => r.copyChecks = PendingChecks
 \* All lemmas about one Workload.
 \* ObjInv(r) does not read seen, stale and the check states, so that MCControllers.tla can
 \* filter the records before it adds the copy.
-ObjInv(r)   == LocalLemmas(r) /\ StoppingLemma(r)
-LocalInv(r) == ObjInv(r) /\ ChecksLemma(r) /\ CopyLemmas(r) /\ CacheLemma(r)
+ObjInv(r)   == LocalLemmas(r) /\ StoppingLemma(r) /\ BackoffLemma(r)
+LocalInv(r) == ObjInv(r) /\ ChecksLemma(r) /\ CopyLemmas(r) /\ CacheLemma(r) /\ BackoffCopyLemma(r)
 
 \* The Workloads that keep a hash in the bulk-move map: a Workload with no
 \* cache entry that is in the inadmissible list or deleted. A NoFit adds
@@ -2785,7 +3271,7 @@ IndInvGlobal ==
     /\ cqMem = "terminating" => cqObj # "live"
     /\ cqObj = "gone" => cqMem # "active"
     \* The queue manager has no Workload of a stopped LocalQueue.
-    /\ lqStop # "None" => \A v \in Workloads : queue[v] \notin {"heap", "inadm"}
+    /\ \A v \in Workloads : LQStopped(v) => queue[v] \notin {"heap", "inadm"}
     /\ NoReservationInDeletedCQ
     /\ \A v, u \in Workloads : queue[v] = "nom" /\ queue[u] = "nom" => v = u
     \* Pop checks the quota in the snapshot. Until Assume, no step adds
@@ -2794,6 +3280,12 @@ IndInvGlobal ==
     /\ BulkLemma
     \* The informer keeps older objects only while the copy is stale.
     /\ \A v \in Workloads : hist[v] # <<>> => stale[v]
+    \* No admission patch of a manager before a restart is in flight: the
+    \* correct configurations end them at the restart (OrphanPatchesStay,
+    \* open finding 21).
+    /\ \A v \in Workloads : orphan[v] = {}
+    /\ BackoffBlocksReservation
+    /\ RequeueCountBounded
 
 \* An inductive invariant: it holds in Init, and every step from a state
 \* that satisfies it reaches a state that satisfies it. It holds for the
@@ -2877,8 +3369,8 @@ InadmissibleRetriedIfChecksFair ==
 \* evicts the admitted Workloads; the API comment of StopPolicy in
 \* apis/kueue/v1beta2/clusterqueue_types.go).
 DrainEvictsFor(w) ==
-    (admitted[w] /\ ~evicted[w] /\ ~finished[w] /\ DrainPolicySet)
-        ~> (evicted[w] \/ ~admitted[w] \/ finished[w] \/ ~active[w] \/ dt[w] \/ ~DrainPolicySet)
+    (admitted[w] /\ ~evicted[w] /\ ~finished[w] /\ DrainPolicySet(w))
+        ~> (evicted[w] \/ ~admitted[w] \/ finished[w] \/ ~active[w] \/ dt[w] \/ ~DrainPolicySet(w))
 
 \* With the stop policies: the Workload reconciler removes the reservation
 \* of a Workload that is not admitted while its LocalQueue or its
@@ -2889,8 +3381,34 @@ DrainEvictsFor(w) ==
 \* WorkloadReconciler.reconcileOnLocalQueueActiveState and
 \* reconcileOnClusterQueueActiveState).
 StopReleasesFor(w) ==
-    (reserved[w] /\ ~admitted[w] /\ ~finished[w] /\ QueueStopped)
-        ~> (~reserved[w] \/ admitted[w] \/ finished[w] \/ ~QueueStopped)
+    (reserved[w] /\ ~admitted[w] /\ ~finished[w] /\ QueueStopped(w))
+        ~> (~reserved[w] \/ admitted[w] \/ finished[w] \/ ~QueueStopped(w))
+
+\* With the requeue backoff: the backoff of an active Workload without a
+\* reservation ends, unless the Workload is deactivated, finishes or is
+\* deleted first. Else the Workload waits in the inadmissible list for
+\* good.
+\* Origin: upstream intent (the API comment of backoffLimitCount: the
+\* backoff duration is about "b*2^(n-1)+Rand"; after it, Kueue requeues
+\* the Workload).
+BackoffEndsFor(w) ==
+    (bo[w] # "none" /\ active[w] /\ ~reserved[w])
+        ~> (bo[w] = "none" \/ ~active[w] \/ finished[w] \/ deleting[w] \/ dt[w])
+
+\* With the requeue backoff, a Workload can wait in the inadmissible list
+\* for its backoff. It leaves the list after the Workload reconciler
+\* clears requeueAt and sets Requeued=True (strict writes), and the event
+\* handler handles the write.
+BackoffRequeueFairness ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(ClearRequeueAt(w))
+        /\ SF_vars(BackoffFinished(w))
+
+\* InadmissibleRetried under SchedulerFairness and BackoffRequeueFairness.
+\* The configurations with the requeue backoff check it.
+InadmissibleRetriedIfBackoffFair ==
+    SchedulerFairness /\ BackoffRequeueFairness => InadmissibleRetried
 
 \* InadmissibleRetried under SchedulerFairness. The correct
 \* configurations check it under Spec: it needs no fairness of
