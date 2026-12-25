@@ -37,6 +37,7 @@ type objectMeta struct {
 	ResourceVersion   string            `json:"resourceVersion"`
 	DeletionTimestamp *string           `json:"deletionTimestamp"`
 	Finalizers        []string          `json:"finalizers"`
+	Labels            map[string]string `json:"labels"`
 	Annotations       map[string]string `json:"annotations"`
 	OwnerReferences   []struct {
 		APIVersion string `json:"apiVersion"`
@@ -67,6 +68,11 @@ type container struct {
 	} `json:"resources"`
 }
 
+type admissionCheckState struct {
+	Name  string `json:"name"`
+	State string `json:"state"`
+}
+
 type workloadObj struct {
 	Metadata objectMeta `json:"metadata"`
 	Spec     struct {
@@ -83,8 +89,9 @@ type workloadObj struct {
 		} `json:"podSets"`
 	} `json:"spec"`
 	Status struct {
-		Conditions []condition `json:"conditions"`
-		Admission  *struct {
+		Conditions      []condition           `json:"conditions"`
+		AdmissionChecks []admissionCheckState `json:"admissionChecks"`
+		Admission       *struct {
 			ClusterQueue      string `json:"clusterQueue"`
 			PodSetAssignments []struct {
 				Count *int `json:"count"`

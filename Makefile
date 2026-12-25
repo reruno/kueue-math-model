@@ -307,6 +307,7 @@ $(DRIFT): hack/tools/go.mod $(wildcard hack/tools/drift/*.go)
 #   is relative to this folder.
 # - TRACE_PKG, TRACE_FOCUS, TRACE_LABELS: the test package and the Ginkgo
 #   filters. One package at a time: the tests and TLC share TLC_LOCK.
+# - TRACE_SPEC: Lifecycle (default) or PodGroup.
 # - TRACE_OUT: the audit logs (audit/), the traces and the results.
 # - TRACE_KNOWN: the known mismatches (writes of the tests, not of Kueue).
 #   They do not fail trace-check. TRACE_KNOWN= shows each one as a failure.
@@ -320,6 +321,7 @@ TRACE_DIR     = $(abspath $(TRACE_TREE))
 TRACE_PKG    ?= ./test/integration/singlecluster/controller/jobs/job/
 TRACE_FOCUS  ?= Interacting with scheduler
 TRACE_LABELS ?= !slow
+TRACE_SPEC   ?= Lifecycle
 TRACE_OUT    ?= $(CURDIR)/states/trace
 TRACE_KNOWN  ?= $(CURDIR)/hack/conformance/known-mismatches.txt
 # GOTMPDIR keeps the temporary build files on disk, as in make drift.
@@ -371,7 +373,7 @@ trace-run:
 # Convert the audit logs to traces, and check each trace with TLC.
 trace-check: $(TRACE) $(TLA_JAR)
 	@rm -rf $(TRACE_OUT)/traces
-	$(TRACE) convert -audit $(TRACE_OUT)/audit -out $(TRACE_OUT)/traces
+	$(TRACE) convert -spec $(TRACE_SPEC) -audit $(TRACE_OUT)/audit -out $(TRACE_OUT)/traces
 	flock $(TLC_LOCK) $(TRACE) check -traces $(TRACE_OUT)/traces -model $(CURDIR) -jar $(TLA_JAR) \
 	  $(if $(TRACE_KNOWN),-known $(TRACE_KNOWN))
 

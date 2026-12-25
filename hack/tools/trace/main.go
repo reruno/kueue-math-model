@@ -48,7 +48,16 @@ func cmdConvert(args []string) error {
 	fs := flag.NewFlagSet("convert", flag.ExitOnError)
 	audit := fs.String("audit", "", "a directory with audit logs (audit-*.log), one for each API server")
 	out := fs.String("out", "", "the output directory for the trace files")
+	spec := fs.String("spec", "Lifecycle", "the spec to check: Lifecycle or PodGroup")
 	fs.Parse(args)
+	convert := Convert
+	switch *spec {
+	case "Lifecycle":
+	case "PodGroup":
+		convert = convertPodGroups
+	default:
+		return fmt.Errorf("unknown trace spec %q", *spec)
+	}
 
 	logs, err := filepath.Glob(filepath.Join(*audit, "audit-*.log"))
 	if err != nil || len(logs) == 0 {
@@ -65,7 +74,7 @@ func cmdConvert(args []string) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", log, err)
 		}
-		for _, t := range Convert(fmt.Sprintf("a%d", i+1), events) {
+		for _, t := range convert(fmt.Sprintf("a%d", i+1), events) {
 			if t.Skip != "" {
 				skipped = append(skipped, fmt.Sprintf("%s: %s", t.Header.Trace, t.Skip))
 				continue
