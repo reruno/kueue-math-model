@@ -102,8 +102,8 @@ check-full: LINT_FLAGS := -strict
 check-full: lint findings tla
 
 # Check the open findings that each Controllers, ElasticJob, Scheduler,
-# ConcurrentAdmission, Preemption, TAS and MultiKueue configuration keeps
-# on.
+# ConcurrentAdmission, Preemption, TAS, PodGroup and MultiKueue
+# configuration keeps on.
 findings:
 	@hack/check-findings.sh
 
