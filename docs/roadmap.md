@@ -15,7 +15,7 @@ the level below it.
 | 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 14 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 7 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
-| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 3 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`), 8 model limits (`docs/preemption.md`). |
+| 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 3 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`), 9 model limits (`docs/preemption.md`). |
 
 ### Level 1: the contract (done)
 
@@ -568,7 +568,9 @@ Not done yet:
 `tla-plus/Preemption/Preemption.tla` models how the Kueue scheduler
 selects and evicts preemption targets: the classical target search, the
 scheduling cycle with the overlap recompute and the deferred fit, the
-eviction writes, and the sticky preemptor of the queue. It refines the
+eviction writes, the sticky preemptor, and the queue of each
+ClusterQueue (the queue order, the inadmissible list of BestEffortFIFO,
+the bulk move, the requeue worker, and StrictFIFO). It refines the
 contract directly, as `Controllers` does. The details, the properties and
 the configurations are in `docs/preemption.md`.
 
@@ -617,10 +619,11 @@ Not done yet:
   hierarchical Cohort in `Preemption`.
 - Priority changes in `Scheduler`, and the gate
   `PrioritizePreemptorWorkloads` (Alpha, off).
-- The inadmissible list in `Preemption`: the head of a ClusterQueue is
-  any pending Workload now. With priority changes in a Cohort, this
-  superset gives a false loop, so those configurations do not check
-  `PreemptionsStop` (`docs/preemption.md`, "The open finding P2").
+- The queue in `Preemption`: done for one queueing strategy for all
+  ClusterQueues. Not done: the requeue backoff, the second pass, the
+  namespace selector, an inactive ClusterQueue, the deletion of a
+  Workload, and the order of Admission Fair Sharing (model limit 9 in
+  `docs/preemption.md`).
 
 ### Level 3: TAS (in progress)
 

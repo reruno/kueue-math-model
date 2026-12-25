@@ -63,8 +63,14 @@ targets of an entry are a target map: each target with what it keeps
 | `cyclePreempted` | The target map of the entries of the cycle (`preemptedWorkloads`). |
 | `issuing`, `issuer` | The writes of `IssuePreemptions` that are not done (a target map), and their preemptor. |
 | `sticky` | For each ClusterQueue, the preemptor that the queue keeps at the head (`preemptorWorkload`, BestEffortFIFO). |
+| `arrived` | The number of Workloads that a user created, in the order of `Rank`. The queue has only these Workloads. |
+| `inadm` | The pending Workloads in the inadmissible list of their ClusterQueue (`inadmissibleWorkloads`, BestEffortFIFO). The heap of a ClusterQueue is not a variable: it is each other pending Workload that a user created (`Heap`). |
+| `bulkMoved` | The pairs of a ClusterQueue and a scheduling hash that the inadmissible list sends back to the heap at once (`hashToBulkMoveReason`): the count and the priority (`Hash`). |
+| `retryReq` | The requeue worker has a request to move the inadmissible Workloads back (`workqueueRequeuer`). |
+| `retried` | The requeue worker ran after the last pop of the heads (`queueInadmissibleCycle >= popCycle`), so a NoFit entry of this cycle goes back to the heap. |
 
-The constants give the bounds: the Workloads, the ClusterQueues
+The constants give the bounds: the queueing strategy of all
+ClusterQueues (`QueueingStrategy`, `BestEffortFIFO` or `StrictFIFO`), the Workloads, the ClusterQueues
 (`CQs`, `CQOf`, `Nominal`), the priorities at the creation (`Prio`), the creation order
 (`Rank`), the largest count, and the three preemption policies of the
 ClusterQueues (`WithinCQPolicy`, `ReclaimPolicy`, `BorrowPolicy` and
@@ -87,11 +93,14 @@ facts `count` and `parallelism` stay equal, as for the other Jobs.
 
 | Step | Kueue event | Code |
 |---|---|---|
-| `StartCycle` | The scheduler takes at most one head of each ClusterQueue (always the pending preemptor of a ClusterQueue), nominates each head (the flavor assigner, then the target search for a head that does not fit), and orders the entries. With Fair Sharing, the entries keep the queue order, and each step below takes the winner of the tournament (`NextIdx`). | `Scheduler.schedule`, `Scheduler.nominate`, `compareEntries`, `fairSharingIterator.pop` |
+| `Arrive(w)` | A user creates the next Workload, and the queue manager pushes it to the heap. The contract stutters: the Workload is pending in the contract from the start. | `handleCreate`, `Manager.AddOrUpdateWorkload` |
+| `StartCycle` | The queue manager pops the head of each ClusterQueue with a non-empty heap: the sticky preemptor, else the first Workload in the queue order (priority, then creation time). The scheduler nominates each head (the flavor assigner, then the target search for a head that does not fit), and orders the entries. With Fair Sharing, the entries keep the queue order, and each step below takes the winner of the tournament (`NextIdx`). | `Scheduler.schedule`, `Scheduler.nominate`, `compareEntries`, `fairSharingIterator.pop` |
 | `ReserveEntry` | An entry that fits gets its quota reservation. | `Scheduler.admit` |
 | `PreemptEntry` | An entry with targets books its usage, and the queue keeps it as the preemptor. If its targets overlap the targets of an earlier entry, the scheduler searches again without those targets. | `processEntry`, `updateAssignmentIfNeeded`, `issuePreemptions` |
 | `DeferEntry` | The targets overlap, and the entry fits after the earlier preemptions. It books its usage and waits. | `deferUntilPreemptionsComplete` |
-| `RequeueEntry` | NoFit, no candidates, no targets after the recompute, or the entry no longer fits after the earlier entries of the cycle. | `blockPreempt`, `skipOverlappingOrNoLongerFits` |
+| `RequeueEntry` | The entry no longer fits after the earlier entries of the cycle. It goes back to the heap (`FailedAfterNomination`). | `skipOverlappingOrNoLongerFits`, `requeueAndUpdate` |
+| `RejectEntry` | NoFit, no candidates, or no targets after the recompute. With BestEffortFIFO, the entry goes to the inadmissible list, unless the requeue worker ran after the pop or its hash is bulk-moved. With StrictFIFO, it goes back to the heap. | `blockPreempt`, `requeueIfNotPresent`, `handleInadmissibleHash` |
+| `RetryInadmissible` | The requeue worker moves all inadmissible Workloads of the Cohort back to the heap and clears the bulk moves. A finished Workload, a release after an eviction, and a priority change of a reserved Workload send it a request. | `Manager.queueInadmissibleWorkloadsWithRetry`, `workqueueRequeuer` |
 | `IssueEviction(t)` | One eviction write of the preemptor. | `Preemptor.IssuePreemptions`, `workload.Evict` |
 | `SkipEviction(t)` | The target finished before its eviction write. | `Preemptor.IssuePreemptions` |
 | `IssuePartial(t)` | One partial preemption write: the retained count (only lower) and `PartiallyPreempted=True`. The quota stays charged. | `Preemptor.partiallyPreempt`, `setRetainedCount` |
@@ -242,7 +251,8 @@ The model has no step for these writers in `Controllers`:
 | `RetainedWithinFloor` | invariant | A retained count is never below `minRetainedCount`. | upstream intent (the Workload webhook, KEP-975) |
 | `PartialPreemptionCompletesIfFair` | liveness | Under the fairness of `ReclaimPod`, `ReleaseReclaimedQuota` and the cleanup steps, a pending shrink frees the quota above the retained count, or the Workload is evicted or finishes. | upstream intent (`partiallyPreempt`, the integration test of PR #14590) |
 | `FairTargetsJustified` | step property | With Fair Sharing, each target of another ClusterQueue of a new cycle has a reason: the preemptor stays in its nominal quota, or a configured strategy passes with all targets removed. The property restates KEP-1714 and does not use `FsTargets`. | upstream intent (KEP-1714 rules S2-a and S2-b, PR #16343) |
-| `IndInv` | inductive invariant | `TypeOK`, the lemmas of the contract, the lemmas of the scheduler (`BookedLemma`, `CycleLemma`, `IssuingLemma`, `StickyLemma`), `ElasticLemma` (the Job of a pending elastic Workload is not done), and `RetainedWithinFloor`. | model |
+| `StrictFIFOOrder` | step property | With StrictFIFO, each new cycle takes the head of each ClusterQueue: the pending Workload of the highest priority, then the oldest. A Workload that does not fit blocks the Workloads behind it. | upstream intent (the API documentation of `QueueingStrategy`) |
+| `IndInv` | inductive invariant | `TypeOK`, the lemmas of the contract, the lemmas of the scheduler (`BookedLemma`, `CycleLemma`, `IssuingLemma`, `StickyLemma`, `QueueLemma`, `BulkLemma`), `ArrivalLemma` (a Workload that a user did not create is pending and has no reservation), `ElasticLemma` (the Job of a pending elastic Workload is not done), and `RetainedWithinFloor`. | model |
 
 ## The configurations
 
@@ -254,53 +264,57 @@ keep their state counts. The configurations without priority changes set
 `PrioBudget = 0`, so they keep their state counts too, except the
 inductive checks: their start states now have each priority of
 `Priorities`. A Fair Sharing configuration with the default strategies
-does not check `PreemptionsStop` (open finding P1), and a Cohort
-configuration with priority changes does not check it either (the open
-finding P2 and a false loop of the head choice). The numbers are the TLC
-times from `make check-ci` on 2026-12-24 and 2026-12-25 (GitHub Actions;
+does not check `PreemptionsStop` (open finding P1), and
+`MCPreemption.priority-cohort-any.cfg` does not check it either (open
+finding P2). All configurations use BestEffortFIFO, except the
+StrictFIFO configurations. The numbers are the TLC times from
+`make check-ci` on 2026-12-25 (GitHub Actions;
 a local run is about two times faster).
 
 | Configuration | Bounds | Distinct states | Time | Result |
 |---|---|---|---|---|
-| `MCPreemption.cfg` | 1 ClusterQueue (nominal quota 2), 3 Workloads with the priorities 1, 2, 3, counts 1..2, `LowerPriority` | 5,941 | 3 s | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
-| `MCPreemption.cohort.cfg` | 2 ClusterQueues (nominal quota 1 each), 3 Workloads, `reclaimWithinCohort` and `borrowWithinCohort` `LowerPriority` | 5,418 | 3 s | No error. |
-| `MCPreemption.cohort-any.cfg` | the same, `reclaimWithinCohort: Any`, `borrowWithinCohort: Never` | 5,780 | 3 s | No error. |
-| `MCPreemption.three.cfg` | 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..3 | 729,403 | 1 min 41 s | No error: the safety properties and `ContractSpec`. |
-| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads, with AdmissionChecks | 133,904 | 19 s | No error: `IndInv` is inductive. The start states have each priority of `Priorities`. |
-| `MCPreemption.partial.cfg` | the bounds of `MCPreemption.cfg`, gate `PartialPreemption` on, "w1" is the elastic Workload with the floor 1 | 7,041 | 4 s | No error: the properties of `MCPreemption.cfg`, `RetainedWithinFloor`, `PartialPreemptionCompletesIfFair`. |
-| `MCPreemption.partial-gate-off.cfg` | the same, gate off | 5,941 | 4 s | No error. The gate off gives the same states as `MCPreemption.cfg`. |
-| `MCPreemption.partial-three.cfg` | the same, nominal quota 3, counts 1..3 | 27,274 | 8 s | No error. |
-| `MCPreemption.partial-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, gate on, "w1" is elastic | 6,334 | 3 s | No error. |
-| `MCPreemption.inductive-partial.cfg` | the bounds of `MCPreemption.inductive.cfg`, gate on, "w1" is elastic | 1,065,648 | 57 s | No error: `IndInv` is inductive. |
-| `MCPreemption.fair.cfg` | Fair Sharing, 2 ClusterQueues (nominal quota 1 each), "w1" and "w3" in "a", "w2" in "b", weights 1, the default strategies, `reclaimWithinCohort: Any` | 5,741 | 4 s | No error: the properties of `MCPreemption.cfg` without `PreemptionsStop`, and `FairTargetsJustified`. |
-| `MCPreemption.fair-weights.cfg` | the same, the weight of "a" is 2 | 6,843 | 3 s | No error. |
-| `MCPreemption.fair-zero-weight.cfg` | the same, the weight of "b" is 0 | 6,869 | 4 s | No error. |
-| `MCPreemption.fair-lender.cfg` | Fair Sharing, "a" and "b" have no nominal quota, "c" lends 4, "w1" and "w2" in "a", "w3" in "b", counts 1..3 | 21,267 | 8 s | No error. |
-| `MCPreemption.fair-lender-final.cfg` | the same, `LessThanOrEqualToFinalShare` only | 16,569 | 6 s | No error: also `PreemptionsStop`. |
-| `MCPreemption.fair-three.cfg` | Fair Sharing, 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..2 | 148,585 | 28 s | No error: the safety properties, `ContractSpec`, `PreemptsPerPolicy`, `FairTargetsJustified`. |
-| `MCPreemption.inductive-fair.cfg` | the bounds of `MCPreemption.inductive.cfg`, Fair Sharing | 133,904 | 20 s | No error: `IndInv` is inductive. |
-| `MCPreemption.priority.cfg` | the bounds of `MCPreemption.cfg`, at most 2 changes of a priority to 0 or 4, gate `PriorityBoost` on | 336,275 | 1 min 7 s | No error: the properties of `MCPreemption.cfg`. |
-| `MCPreemption.priority-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, the same changes | 272,333 | 50 s | No error: the properties of `MCPreemption.cohort.cfg` without `PreemptionsStop`. The head choice of the model gives a false loop here (see "The open finding P2"). |
-| `MCPreemption.priority-cohort-any.cfg` | the bounds of `MCPreemption.cohort-any.cfg`, the same changes | 210,391 | 46 s | No error, without `PreemptionsStop`: the changes reach the priorities of the open finding P2. |
-| `MCPreemption.priority-partial.cfg` | the bounds of `MCPreemption.partial.cfg`, at most 1 change | 77,135 | 21 s | No error: the properties of `MCPreemption.partial.cfg`. |
-| `MCPreemption.priority-fair.cfg` | the bounds of `MCPreemption.fair-lender-final.cfg`, at most 1 change | 138,250 | 33 s | No error: also `PreemptionsStop`. |
-| `MCPreemption.inductive-priority.cfg` | the bounds of `MCPreemption.inductive.cfg`, at most 1 change of a priority to 3 | 602,568 | 42 s | No error: `IndInv` is inductive. |
-| `MCPreemption.broken-fair-verify.cfg` | the bounds of `MCPreemption.fair-lender.cfg`, `FsVerify <- FsVerifyNone` | 755 | 4 s | Fails on `FairTargetsJustified`: without the final check, a target fails both strategies. |
-| `MCPreemption.broken-fair-strategy.cfg` | 2 Workloads, Fair Sharing, `StrategyPasses <- StrategyAny` | 498 | 3 s | Fails on `PreemptionsStop`: "w1" and "w2" preempt each other. |
-| `MCPreemption.broken-policy.cfg` | 1 ClusterQueue, 2 Workloads, `SatisfiesPolicy <- SatisfiesAny` | 70 | 3 s | Fails on `PreemptsPerPolicy`, as expected. |
-| `MCPreemption.broken-loop.cfg` | the same | 680 | 3 s | Fails on `PreemptionsStop`: two Workloads preempt each other. |
-| `MCPreemption.broken-inductive-lemma.cfg` | the same as the inductive check, `CycleLemma <- NoLemma` | 170,897 | 31 s | Fails on `IndInv`, as expected. |
-| `MCPreemption.broken-inductive-elastic-lemma.cfg` | the same as the partial inductive check, `ElasticLemma <- NoLemma` | 1,326,769 | 2 min 11 s | Fails on `IndInv`: `MarkFinished` finishes an entry of the cycle. |
-| `MCPreemption.broken-priority-flapping.cfg` | 1 ClusterQueue, 2 Workloads, priority changes without a bound (`PrioChangeAllowed <- PrioChangeAlways`) | 7,651 | 5 s | Fails on `PreemptionsStop`: the two Workloads preempt each other after each change (KEP-7990 accepts this). |
-| `MCPreemption.broken-floor.cfg` | 2 Workloads, gate on, floor 2, `PlanFloor <- FloorBelow` | 177 | 2 s | Fails on `RetainedWithinFloor`, as expected. |
-| `MCPreemption.broken-release.cfg` | 2 Workloads, gate on, `ReleasedCount <- ReleasedToTarget` | 207 | 2 s | Fails on `ContractRunOnlyWithinAdmission`: the ungater releases the quota of running Pods. |
-| `MCPreemption.broken-ungate-cap.cfg` | 2 Workloads, gate on, `UngateWithinRetained <- UngateAny` | 337 | 3 s | Fails on `PartialPreemptionCompletesIfFair`: the Job creates the evicted Pods again, and they start. |
-| 14 witness configurations | 2 or 3 Workloads | 18 to 4,805 | 1 to 5 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish, a partial preemption, a reservation next to a shrunk Workload. With Fair Sharing: a target in another ClusterQueue while the preemptor borrows (`witness-fair-preemption`), an entry before an entry of a higher priority (`witness-fair-order`), and a search whose targets the final check rejects (`witness-fair-rejected`). With priority changes: a preemption of a Workload that had a higher priority at the creation (`witness-priority-reversal`), and a sticky preemptor with a lower priority than a pending Workload (`witness-sticky-lower-priority`). |
-| `MCPreemption.finding-fit-uses-preempted-quota.cfg` | the same as `MCPreemption.three.cfg`, without the override | 32,329 | 20 s | Fails on `ContractQuotaSafety`: open finding S1. |
-| `MCPreemption.finding-fair-share-loop.cfg` | the same as `MCPreemption.fair-lender.cfg` | 21,267 | 6 s | Fails on `PreemptionsStop`: open finding P1. |
-| `MCPreemption.finding-reclaim-any-loop.cfg` | the same as `MCPreemption.cohort-any.cfg`, the priorities 0, 4 and 3 (`PrioLoop`) | 5,847 | 9 s | Fails on `PreemptionsStop`: open finding P2. |
+| `MCPreemption.cfg` | 1 ClusterQueue (nominal quota 2), 3 Workloads with the priorities 1, 2, 3, counts 1..2, `LowerPriority` | 15,584 | 7 s | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
+| `MCPreemption.cohort.cfg` | 2 ClusterQueues (nominal quota 1 each), 3 Workloads, `reclaimWithinCohort` and `borrowWithinCohort` `LowerPriority` | 9,820 | 5 s | No error. |
+| `MCPreemption.cohort-any.cfg` | the same, `reclaimWithinCohort: Any`, `borrowWithinCohort: Never` | 7,350 | 4 s | No error. |
+| `MCPreemption.three.cfg` | 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..3 | 1,400,360 | 3 min 30 s | No error: the safety properties and `ContractSpec`. |
+| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads, with AdmissionChecks | 440,760 | 50 s | No error: `IndInv` is inductive. The start states have each priority of `Priorities`. |
+| `MCPreemption.partial.cfg` | the bounds of `MCPreemption.cfg`, gate `PartialPreemption` on, "w1" is the elastic Workload with the floor 1 | 17,386 | 4 s | No error: the properties of `MCPreemption.cfg`, `RetainedWithinFloor`, `PartialPreemptionCompletesIfFair`. |
+| `MCPreemption.partial-gate-off.cfg` | the same, gate off | 15,584 | 6 s | No error. The gate off gives the same states as `MCPreemption.cfg`. |
+| `MCPreemption.partial-three.cfg` | the same, nominal quota 3, counts 1..3 | 63,562 | 20 s | No error. |
+| `MCPreemption.partial-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, gate on, "w1" is elastic | 10,504 | 6 s | No error. |
+| `MCPreemption.inductive-partial.cfg` | the bounds of `MCPreemption.inductive.cfg`, gate on, "w1" is elastic | 3,527,240 | 4 min 5 s | No error: `IndInv` is inductive. |
+| `MCPreemption.fair.cfg` | Fair Sharing, 2 ClusterQueues (nominal quota 1 each), "w1" and "w3" in "a", "w2" in "b", weights 1, the default strategies, `reclaimWithinCohort: Any` | 7,308 | 3 s | No error: the properties of `MCPreemption.cfg` without `PreemptionsStop`, and `FairTargetsJustified`. |
+| `MCPreemption.fair-weights.cfg` | the same, the weight of "a" is 2 | 7,246 | 3 s | No error. |
+| `MCPreemption.fair-zero-weight.cfg` | the same, the weight of "b" is 0 | 7,259 | 2 s | No error. |
+| `MCPreemption.fair-lender.cfg` | Fair Sharing, "a" and "b" have no nominal quota, "c" lends 4, "w1" and "w2" in "a", "w3" in "b", counts 1..3 | 40,332 | 10 s | No error. |
+| `MCPreemption.fair-lender-final.cfg` | the same, `LessThanOrEqualToFinalShare` only | 33,408 | 6 s | No error: also `PreemptionsStop`. |
+| `MCPreemption.fair-three.cfg` | Fair Sharing, 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..2 | 223,669 | 41 s | No error: the safety properties, `ContractSpec`, `PreemptsPerPolicy`, `FairTargetsJustified`. |
+| `MCPreemption.inductive-fair.cfg` | the bounds of `MCPreemption.inductive.cfg`, Fair Sharing | 440,760 | 35 s | No error: `IndInv` is inductive. |
+| `MCPreemption.priority.cfg` | the bounds of `MCPreemption.cfg`, at most 2 changes of a priority to 0 or 4, gate `PriorityBoost` on | 1,228,617 | 4 min 14 s | No error: the properties of `MCPreemption.cfg`. |
+| `MCPreemption.priority-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, the same changes | 634,177 | 1 min 11 s | No error: the properties of `MCPreemption.cohort.cfg`, also `PreemptionsStop`. |
+| `MCPreemption.priority-cohort-any.cfg` | the bounds of `MCPreemption.cohort-any.cfg`, the same changes | 411,531 | 1 min 19 s | No error, without `PreemptionsStop`: the changes reach the priorities of the open finding P2. |
+| `MCPreemption.priority-partial.cfg` | the bounds of `MCPreemption.partial.cfg`, at most 1 change | 226,291 | 40 s | No error: the properties of `MCPreemption.partial.cfg`. |
+| `MCPreemption.priority-fair.cfg` | the bounds of `MCPreemption.fair-lender-final.cfg`, at most 1 change | 361,182 | 1 min 25 s | No error: also `PreemptionsStop`. |
+| `MCPreemption.inductive-priority.cfg` | the bounds of `MCPreemption.inductive.cfg`, at most 1 change of a priority to 2 | 2,599,952 | 2 min 33 s | No error: `IndInv` is inductive. |
+| `MCPreemption.broken-fair-verify.cfg` | the bounds of `MCPreemption.fair-lender.cfg`, `FsVerify <- FsVerifyNone` | 2,614 | 4 s | Fails on `FairTargetsJustified`: without the final check, a target fails both strategies. |
+| `MCPreemption.broken-fair-strategy.cfg` | 2 Workloads, Fair Sharing, `StrategyPasses <- StrategyAny` | 736 | 2 s | Fails on `PreemptionsStop`: "w1" and "w2" preempt each other. |
+| `MCPreemption.broken-policy.cfg` | 1 ClusterQueue, 2 Workloads, `SatisfiesPolicy <- SatisfiesAny` | 102 | 2 s | Fails on `PreemptsPerPolicy`, as expected. |
+| `MCPreemption.broken-loop.cfg` | the same | 1,340 | 4 s | Fails on `PreemptionsStop`: two Workloads preempt each other. |
+| `MCPreemption.broken-inductive-lemma.cfg` | the same as the inductive check, `CycleLemma <- NoLemma` | 597,049 | 1 min 16 s | Fails on `IndInv`, as expected. |
+| `MCPreemption.broken-inductive-elastic-lemma.cfg` | the same as the partial inductive check, `ElasticLemma <- NoLemma` | 4,721,481 | 6 min 13 s | Fails on `IndInv`: `MarkFinished` finishes an entry of the cycle. |
+| `MCPreemption.broken-priority-flapping.cfg` | 1 ClusterQueue, 2 Workloads, priority changes without a bound (`PrioChangeAllowed <- PrioChangeAlways`) | 94,529 | 18 s | Fails on `PreemptionsStop`: the two Workloads preempt each other after each change (KEP-7990 accepts this). |
+| `MCPreemption.broken-floor.cfg` | 2 Workloads, gate on, floor 2, `PlanFloor <- FloorBelow` | 264 | 2 s | Fails on `RetainedWithinFloor`, as expected. |
+| `MCPreemption.broken-release.cfg` | 2 Workloads, gate on, `ReleasedCount <- ReleasedToTarget` | 306 | 3 s | Fails on `ContractRunOnlyWithinAdmission`: the ungater releases the quota of running Pods. |
+| `MCPreemption.strict.cfg` | the bounds of `MCPreemption.cfg`, StrictFIFO | 12,068 | 5 s | No error: the properties of `MCPreemption.cfg` and `StrictFIFOOrder`. |
+| `MCPreemption.strict-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, StrictFIFO | 8,000 | 2 s | No error: the properties of `MCPreemption.cohort.cfg` and `StrictFIFOOrder`. |
+| `MCPreemption.broken-strict-requeue.cfg` | 1 ClusterQueue, 2 Workloads, StrictFIFO, `NoFitToHeap <- NoFitToHeapNever` | 515 | 2 s | Fails on `StrictFIFOOrder`: a NoFit head goes to the inadmissible list, and the next Workload goes before it. |
+| `MCPreemption.broken-ungate-cap.cfg` | 2 Workloads, gate on, `UngateWithinRetained <- UngateAny` | 603 | 2 s | Fails on `PartialPreemptionCompletesIfFair`: the Job creates the evicted Pods again, and they start. |
+| 18 witness configurations | 2 or 3 Workloads | 22 to 11,653 | 2 to 5 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish, a partial preemption, a reservation next to a shrunk Workload. With Fair Sharing: a target in another ClusterQueue while the preemptor borrows (`witness-fair-preemption`), an entry before an entry of a higher priority (`witness-fair-order`), and a search whose targets the final check rejects (`witness-fair-rejected`). With priority changes: a preemption of a Workload that had a higher priority at the creation (`witness-priority-reversal`), and a sticky preemptor with a lower priority than a pending Workload (`witness-sticky-lower-priority`). The queue: a StrictFIFO head that blocks a newer Workload that fits (`witness-strict-blocks`), a reservation while an older Workload waits in the inadmissible list (`witness-inadmissible-skip`), a NoFit entry that goes back to the heap because the requeue worker ran after the pop (`witness-retry-after-pop`), and a Workload of the heap that the bulk move takes to the inadmissible list (`witness-bulk-move`). |
+| `MCPreemption.finding-fit-uses-preempted-quota.cfg` | the same as `MCPreemption.three.cfg`, without the override | 29,826 | 19 s | Fails on `ContractQuotaSafety`: open finding S1. |
+| `MCPreemption.finding-fair-share-loop.cfg` | the same as `MCPreemption.fair-lender.cfg` | 40,332 | 14 s | Fails on `PreemptionsStop`: open finding P1. |
+| `MCPreemption.finding-reclaim-any-loop.cfg` | the same as `MCPreemption.cohort-any.cfg`, the priorities 0, 4 and 3 (`PrioLoop`) | 7,852 | 11 s | Fails on `PreemptionsStop`: open finding P2. |
 
-The correct configurations add about 4.5 minutes of TLC time to
+The correct configurations add about 22 minutes of TLC time to
 `make check` in one runner.
 
 ## The open finding S1
@@ -347,35 +361,41 @@ With `reclaimWithinCohort: Any`, the classical preemption can go on
 without an end. The loop needs three Workloads with the priority order
 w1 < w3 < w2: "w1" (count 1) and "w3" (count 2) in "a", "w2" (count 2) in
 "b", a nominal quota of 1 for each ClusterQueue, and
-`borrowWithinCohort: Never`.
+`borrowWithinCohort: Never`. The trace of
+`MCPreemption.finding-reclaim-any-loop.cfg` follows the queue of Kueue:
+the queue order, the inadmissible list, and the requeue worker.
 
-1. "w2" borrows 1 from "a". "w3" has no targets (it still borrows after a
-   removal of "w2"), so it goes to the inadmissible list.
-2. "w1" is the head of "a". It fits in the nominal quota of "a", so it
-   has the hierarchical advantage, and `Any` accepts "w2". "w1" preempts
-   "w2".
-3. The release of "w2" moves "w3" back to the active queue. "w1" gets the
-   quota first: it does not borrow.
-4. "w3" preempts "w1" in "a" and needs to borrow 1.
-5. The release of "w1" frees the quota. "w2" and "w3" both borrow, so the
-   higher priority goes first: "w2" gets the quota. Then step 1 again.
+1. "w2" borrows 1 from "a". "w3" is the head of "a". It has no targets:
+   it still borrows after a removal of "w2". So it goes to the
+   inadmissible list (`RejectEntry`).
+2. "w1" is now the head of "a". It fits in the nominal quota of "a", so
+   it has the hierarchical advantage, and `Any` accepts "w2". "w1"
+   preempts "w2" and stays the sticky preemptor of "a".
+3. The release of "w2" sends a request to the requeue worker, and the
+   worker moves "w3" back to the heap. "w1" stays the head of "a": it is
+   the sticky preemptor. "w1" and "w2" both fit. "w1" goes first because
+   it does not borrow, and "w2" no longer fits (`RequeueEntry`).
+4. In the next cycle, "w2" has no targets ("w1" does not borrow), so it
+   goes to the inadmissible list. "w3" is the head of "a". It preempts
+   "w1" by priority and needs to borrow 1.
+5. The release of "w1" moves "w2" back. "w2" and "w3" both fit and both
+   borrow, so the higher priority goes first: "w2" gets the quota, and
+   "w3" no longer fits. Then step 1 again.
 
 TLC found it in `MCPreemption.priority-cohort-any.cfg`, after two priority
 changes. The loop needs no change: `MCPreemption.finding-reclaim-any-loop.cfg`
-has the priorities from the start (`PrioLoop`). Each step follows the
-inadmissible list of Kueue, not only the head choice of the model. The
-draft report is `findings/2026-12-25-preemption-reclaim-any-loop.md`. A Go
-integration test must confirm it.
+has the priorities from the start (`PrioLoop`). The draft report is
+`findings/2026-12-25-preemption-reclaim-any-loop.md`. A Go integration
+test must confirm it.
 
-`MCPreemption.priority-cohort.cfg` (`reclaimWithinCohort: LowerPriority`)
-also fails on `PreemptionsStop`, but its loop is false: the model takes
-"w1" as the head of "a" while "w3" (a higher priority) waits in the
-active queue after its eviction. Kueue takes "w3" first, "w2" goes before
-it, and the preemptions stop. The head of a ClusterQueue in the model is
-any pending Workload, a superset of the inadmissible list. So neither
-Cohort configuration with priority changes checks `PreemptionsStop`. A
-model of the inadmissible list (the active queue in priority order, the
-moves on a NoFit, and the requeue triggers) can check it again.
+Before the model of the queue, the head of a ClusterQueue was any pending
+Workload. Then `MCPreemption.priority-cohort.cfg`
+(`reclaimWithinCohort: LowerPriority`) failed on `PreemptionsStop` with a
+false loop: the model took "w1" as the head of "a" while "w3" (a higher
+priority) waited in the heap. With the queue order, the configuration
+checks `PreemptionsStop` and passes. `MCPreemption.priority-cohort-any.cfg`
+still does not check it, because its priority changes reach the
+priorities of P2.
 
 ## Model limits
 
@@ -411,10 +431,15 @@ also add behaviors: a release can count earlier than in Kueue.
    partial preemption (the plan of PR #18851 is not merged).
 8. Priority changes: at most `PrioBudget` changes in a run, to the values
    of `PrioValues`, between two cycles. No Pod PriorityClass and no
-   `PrioritizePreemptorWorkloads` (Alpha, off). The head of a
-   ClusterQueue does not follow the priority (a superset of the
-   inadmissible list), so the Cohort configurations with priority changes
-   do not check `PreemptionsStop` (see "The open finding P2").
+   `PrioritizePreemptorWorkloads` (Alpha, off).
+9. The queue: all ClusterQueues have the same `QueueingStrategy`. A user
+   creates each Workload once, in the order of `Rank`, and never deletes
+   it. No requeue backoff (`requeueState`), no namespace selector, no
+   inactive ClusterQueue, no second pass, no timed retry (`retryAt` needs
+   `ConfigurablePreemptions`). The requeue worker runs once for all
+   requests before it, and its Namespace reads do not fail. No Admission
+   Fair Sharing in the queue order. The informer delivers each Workload
+   event at once (`Controllers` models the informer delay).
 
 ## Admission Fair Sharing: design note
 
@@ -424,8 +449,9 @@ It changes two orders:
 
 1. The order of the queue of a ClusterQueue: the LocalQueue with the
    lower past usage first (`pkg/cache/queue/afs`). The model already
-   takes any pending Workload as the head of a ClusterQueue
-   (`HeadSets`), so it already covers this order.
+   takes the head of the queue order (`HeadOf`), so it does not cover
+   this order. A sound abstraction: any order of the LocalQueues in
+   each pop.
 2. The candidate order of the preemption in the ClusterQueue of the
    preemptor (`CandidatesOrdering`, step 2): the Workload of the
    LocalQueue with the higher usage first, before the priority. The
