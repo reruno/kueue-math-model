@@ -877,6 +877,22 @@ ElasticProgressSpec ==
     /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
     /\ WF_allVars(ElasticProgressJobStep)
 
+\* The runs without disruptions in which the Job does not have to
+\* complete: ElasticProgressSpec without the fairness of JobCompleteE. A Job
+\* can run for a long time, and its slots must still converge without the
+\* completion of the Job (SlicesConverge, ReplacementResolves). In
+\* ElasticProgressSpec, the completion of the Job finishes all slots, so
+\* these properties hold there also when the scale-up waits for good.
+ElasticRunJobStep ==
+    \/ \E w \in Slots : NormalizeFinish(w)
+    \/ ResizeSlice \/ CreateSlice \/ SelectedStart \/ FinishDoneJob
+    \/ PodCreate \/ Ungate \/ PodStopE
+
+ElasticRunSpec ==
+    /\ ElasticInit /\ [][ElasticProgressNext]_allVars
+    /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
+    /\ WF_allVars(ElasticRunJobStep)
+
 -----------------------------------------------------------------------------
 (* Invariants                                                              *)
 
@@ -904,6 +920,68 @@ ElasticTypeOK ==
            /\ Cardinality(replTarget[w]) <= 1
            /\ finishing[w] => replTarget[w] # {}
 
+
+-----------------------------------------------------------------------------
+(* Properties of the slots                                                 *)
+
+\* The slot w heads its chain: it has a quota reservation, it is not
+\* evicted, and no slot with a quota reservation replaces it. The running
+\* Pods of the Job belong to it.
+HeadsChain(w) ==
+    /\ Charged(w) /\ ~evicted[w]
+    /\ ~\E v \in Slots : replFor[v] = w /\ Charged(v)
+
+\* While the Job runs, Kueue never finishes the slot that heads the chain:
+\* it finishes only a slot that a slot with a quota reservation replaces, or
+\* an evicted slot. A finish for a permanent start error (FailToStart) needs
+\* a suspended Job, and the finish of the slots of a done Job needs a done
+\* Job.
+\* Origin: upstream intent. normalizeActiveSlices keeps "the admitted
+\* workload at the head of the replacement chain"
+\* (latestWithQuotaReservation) and finishes the other slices, and
+\* Scheduler.admit finishes the old slice "only after the replacement
+\* admission succeeds" (replaceWorkloadSlice, PR #11195 for issue #9015).
+\* PR #11198 (issue #11166) fixed a sort that made EnsureWorkloadSlices
+\* finish the wrong slice.
+FinishTargetsReplaced ==
+    [][\A w \in Slots :
+          HeadsChain(w) /\ ~suspended[EJ] /\ ~jobDone[EJ] => ~finished'[w]]_allVars
+
+\* A Pod that the ungater ungates runs within the granted count of the
+\* active slot (Lifecycle!Granted): the admitted count, capped at the
+\* count, of the latest slot that is admitted, not finished and not
+\* evicted. The ungater counts the Pods that run, so the running Pods stay
+\* within the grant after the step.
+\* Origin: upstream intent. podsToUngate counts the ungated Pods
+\* ("Already-ungated pods consume quota too") and ungates up to the
+\* granted count of the active slice (ExtractGrantedPodSetCounts, PR
+\* #14835: the ungater "never ungates more Pods than the admission
+\* actually granted").
+UngateWithinGrant ==
+    [][running'[EJ] > running[EJ] => running'[EJ] <= Contract!Granted(EJ)']_allVars
+
+\* The created slots that are not finished.
+OpenSlots == {w \in Slots : created[w] /\ ~finished[w]}
+
+\* Under ElasticRunSpec: the Job does not keep two open slots for good.
+\* The scheduler admits the new slot and finishes the old one, or the job
+\* reconciler finishes the extra slots.
+\* Origin: upstream intent. normalizeActiveSlices keeps at most one slice
+\* with a quota reservation and at most one pending replacement of it, and
+\* Scheduler.admit finishes the old slice after the admission of the new
+\* one ("The job reconciler handles recovery if finishing the old slice
+\* fails").
+SlicesConverge == (Cardinality(OpenSlots) > 1) ~> (Cardinality(OpenSlots) <= 1)
+
+\* Under ElasticRunSpec: a new slot that replaces another slot does not stay
+\* pending for good: the scheduler reserves quota for it, or Kueue finishes
+\* it. The snapshot gives the charge of the replaced slot to the new slot
+\* as a credit, so the new slot needs only the difference.
+\* Origin: upstream intent (ReplacedWorkloadSlice, the credit of the
+\* replaced slice in the flavor assigner, KEP-77).
+ReplacementResolvesFor(w) ==
+    (created[w] /\ replFor[w] # NoSlice /\ Pending(w)) ~> (reserved[w] \/ finished[w])
+ReplacementResolves == \A w \in Slots : ReplacementResolvesFor(w)
 
 -----------------------------------------------------------------------------
 (* Inductive invariant                                                     *)

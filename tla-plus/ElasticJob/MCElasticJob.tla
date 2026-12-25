@@ -130,6 +130,31 @@ CoveredBySmaller(w) ==
            /\ \/ EntryCharge(v) < EntryCharge(w)
               \/ EntryCharge(v) = EntryCharge(w) /\ SliceIndex(v) > SliceIndex(w)
 
+\* normalizeActiveSlices keeps only the selected slot: it finishes the
+\* latest slot with a reservation (latestWithQuotaReservation) while a
+\* pending replacement waits. MCElasticJob.broken-normalize-finishes-head.cfg:
+\* FinishTargetsReplaced must fail.
+NormFinishKeepsSelectedOnly ==
+    LET li == Listed IN
+    IF EvictedOwners = {} /\ Cardinality(li) > 1
+    THEN LET ns == NormSel IN {w \in li : w # ns}
+    ELSE {}
+
+\* The ungater ignores the admission: it ungates up to MaxCount Pods.
+\* MCElasticJob.broken-ungate-above-grant.cfg: UngateWithinGrant must fail.
+UngaterGrantIgnoresAdmission == IF UngaterActive = NoSlice THEN 0 ELSE MaxCount
+
+\* Kueue never finishes a replaced slot: neither the goroutine of the
+\* admission nor normalizeActiveSlices.
+\* MCElasticJob.broken-no-finish-replaced.cfg: SlicesConverge must fail.
+NeverFinishReplaced(r) == FALSE
+
+\* The snapshot gives no credit for the replaced slot. Then a scale-up
+\* does not fit while the old slot keeps its charge.
+\* MCElasticJob.broken-no-replaced-credit.cfg: ReplacementResolves must
+\* fail.
+NoReplacedCredit(w) == 0
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -180,6 +205,15 @@ NoPartialScaleUp ==
 \* A scale-up probe is admitted: Kueue created a new slot for the full
 \* count of a slot that was admitted with fewer Pods (probeLvl).
 NoProbeAdmitted == ~\E w \in Slots : probeLvl[w] # 0 /\ admitted[w]
+
+\* The Pods of the Job run up to the grant of a new slot, above the
+\* admission of the slot that it replaced: the ungater uses the grant of
+\* the new slot after a scale-up (UngateWithinGrant).
+NoRunAboveReplaced ==
+    ~\E w \in Slots :
+        LET r == replFor[w] IN
+        /\ r # NoSlice /\ admitted[w] /\ ~finished[w] /\ finished[r]
+        /\ running[EJ] > admission[r]
 
 \* The job reconciler must change the count of the selected slot, and the
 \* API server rejects the update: the new count is below the minCount
