@@ -31,6 +31,7 @@ the Kueue code and to the
 | 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Partial preemption of one elastic Workload (gate `PartialPreemption`). Fair Sharing: the target search of `fairPreemptionStrategy` with the DRS, the weights, the two strategies and the final check, and the entry order of the fair sharing iterator. Priority changes (`spec.priority`, `spec.priorityBoost`) with their effect on the queue order, the candidates and the policies. The classical target search is in the shared module `tla-plus/PreemptionTargets.tla`. Refines the contract (`docs/preemption.md`). | In progress: 3 open findings (S1 of `Scheduler`, also here; P1, the Fair Sharing loop of issue #21486; P2, a classical loop with `reclaimWithinCohort: Any`), 8 model limits. |
 | 3. Features | `tla-plus/TAS/`: Topology-Aware Scheduling: the topology assignment (required and preferred levels), the TAS cache with the residual Pods, the topology ungater, node failure and node replacement, the fail-fast eviction, and the spreading rule (`TASTopologySpreading`). Refines the contract (`docs/tas.md`). | In progress: 3 open findings (T1 to T3), 8 model limits. |
 | 3. Features | `tla-plus/PodGroup/`: the plain Pod group integration: the group Workload, the scheduling gate `kueue.x-k8s.io/admission` and the finalizer `kueue.x-k8s.io/managed`, the creation of the Workload, the excess and the replaced Pods, the ungating, the eviction stop and the release, the finish, and the Workload deletion. Refines the contract (`docs/pod-group.md`). Later: single Pods, serving groups, fast admission, several roles. | In progress: 1 open finding (PG1), 9 model limits. |
+| 3. Features | `tla-plus/MultiKueue/`: MultiKueue with the `batch/v1` Job adapter: one manager and two workers, the AllAtOnce and the incremental dispatcher, the remote Workloads and Jobs, the order of `reconcileGroup`, the status copy, the eviction on the manager and on a worker, the out-of-sync deletion, and a lost worker. Refines the contract (`docs/multikueue.md`). | In progress: 7 open findings (MK1 to MK7; MK2 and MK3 are gaps of the contract), 9 model limits. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. CI checks the traces of Kueue main each night (`.github/workflows/trace.yml`). |
 | Later | Gobra proofs for selected Go code. | Not started. |
 
@@ -400,6 +401,29 @@ run on 2026-12-25:
 | 5 witness configurations | 1 group | 3 to 296 | Each scenario is reachable, as expected. |
 | 1 finding configuration | 2 groups of count 1, quota 1 | 3,411 | PG1 breaks `ContractCapacitySafety`, as expected. |
 
+`MultiKueue` (open findings MK2 to MK7 turned off in the safety
+configurations, MK1 has no override; `docs/multikueue.md`). One manager
+Workload `j1`, count 1, manager quota 1, and workers `wk1` and `wk2` with
+quota for one Pod each, unless the table says else. The counts are from
+CI runs on 2026-12-25:
+
+| Configuration | Bounds | Distinct states | Result |
+|---|---|---|---|
+| `MCMultiKueue.cfg` | the AllAtOnce dispatcher, no lost worker | 4,866 | No error: `WorkerQuotaSafety`, `WorkerCapacitySafety`, `AtMostOneWorkerRuns`, `DoneJobNotRerun`, `MKConsistent`, `IndInv`, the contract invariants, `ContractSpec` and 4 step properties of the contract. |
+| `MCMultiKueue.incremental.cfg` | the incremental dispatcher | 11,766 | No error. |
+| `MCMultiKueue.disconnects.cfg` | a worker can lose its connection | 975,744 | No error, without `AtMostOneWorkerRuns` and `DoneJobNotRerun` (a lost worker breaks them by design). |
+| `MCMultiKueue.two-short.cfg` | 2 Workloads, manager quota 2, runs of at most 18 states | 76,211 | No error. |
+| `MCMultiKueue.inductive.cfg` | 1 worker, all states of `IndInv` | 6,208 | No error: `IndInv` is inductive. |
+| `MCMultiKueue.progress.cfg`, `MCMultiKueue.progress-incremental.cfg` | no disruptions, code behavior of all findings | 113 and 128 | No error: `Progress` and no deadlock. |
+| `MCMultiKueue.liveness.cfg` | `FairSpec`, code behavior of all findings, `OrphanBound` | 312,666 | No error: `RemoteCleanup`, `ContractEvictionCompletes`, `ContractJobCompletionFreesQuota`, `ContractDeactivationFreesQuota` (7 min 17 s). |
+| `MCMultiKueue.liveness-disconnects.cfg` | the same, 1 worker that can lose its connection | 17,580 | No error: the same properties as `StableConnections => P`. |
+| 6 broken configurations | 1 or 2 Workloads | 119 to 67,152 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
+| 8 witness configurations | 1 Workload | 8 to 26,250 | Each scenario is reachable, as expected. |
+| 7 finding configurations | 1 Workload | 350 to 5,846 | Each open finding breaks its rule, as expected. |
+
+The deep configuration `MCMultiKueue.liveness-disconnects-two.cfg` (two
+workers that can lose their connection) runs only in the deep mode.
+
 The three extensions (`WorkloadDeletion`, `CQDeletion`, `WaitForPodsReady`)
 are off in all other configurations, so their results do not change. The
 inductive checks use the default constants. With an extension on, a
@@ -535,6 +559,32 @@ draft in `findings/`.
 |---|---|---|---|
 | PG1 | `finding-workload-deletion` | The Pod of g1 runs. The user deletes the Workload of g1. The job reconciler deletes the Pod, removes its finalizer, and removes the finalizer of the Workload in the same reconcile. The quota is free while the Pod still runs. The scheduler admits g2, and its Pod runs too. The same root cause as finding 8, but Kubernetes does not block it for Pods. | `ContractCapacitySafety` (model requirement) |
 
+### Open findings of `MultiKueue`
+
+`MultiKueue` models the MultiKueue AdmissionCheck controller with the
+`batch/v1` Job adapter. In 7 cases, the code breaks the contract or a
+rule of the spec. The header of `tla-plus/MultiKueue/MultiKueue.tla`
+explains each case, and `docs/multikueue.md` lists the overrides. The
+reports are local drafts in `findings/`. Each trace uses the manager
+Workload j1 and the workers wk1 and wk2, each with quota for one Pod.
+
+| # | Finding configuration | Trace (sequence of events) | Rule that fails |
+|---|---|---|---|
+| MK1 | `finding-release-before-remote-stops` | wk1 admits its copy, and the controller creates the remote Job. Kueue evicts j1. The manager Job is suspended with `status.active` 0, so the job reconciler releases the quota. Then wk1 starts the remote Job. | `RemoteRunsOnlyWhileCharged` (only this configuration checks it) |
+| MK2 | `finding-complete-without-running` | The remote Job runs and completes before any copy of its status. `SyncJob` copies the `Complete` condition to the suspended manager Job, whose `status.active` was never above 0. | `ContractSpec` (contract gap) |
+| MK3 | `finding-active-rises` | wk1 starts the remote Job before the check is `Ready`. wk1 evicts its copy, and the stopped remote Job still has a running Pod. Both Jobs are suspended, so `SyncJob` raises `status.active` of the manager Job to 1. | `ContractSpec` (contract gap) |
+| MK4 | `finding-orphan-pods` | The remote Job runs a Pod. A user deactivates j1, and branch 5 deletes the remote Job with background propagation. The user activates j1 before the delete of the remote Workload. `SyncJob` creates a new remote Job, and wk1 runs 2 Pods. | `WorkerCapacitySafety` |
+| MK5 | `finding-finish-from-stale-remote` | After the release of MK1, the remote Job runs and completes, and wk1 finishes its copy. Branch 2 deletes the remote Job, but not yet the remote Workload. j1 gets the quota again. Branch 3 creates a new remote Job and finishes j1, while the manager Job never ran. | `ContractSpec` |
+| MK6 | `finding-done-job-rerun` | The remote Job completes, and the manager Job gets `Complete`. Before j1 finishes, a user deactivates j1, and branch 5 deletes the done remote Job. The user activates j1, and `SyncJob` creates a new remote Job from the done manager Job. | `DoneJobNotRerun` |
+| MK7 | `finding-sync-creates-on-evicted` | wk1 runs a remote Job for the evicted j1. wk2 admits and evicts its copy. Branch 4 calls `SyncJob` on wk2 and creates a remote Job there. wk2 admits its copy again, and both workers run the Job. | `AtMostOneWorkerRuns` |
+
+MK2 and MK3 are gaps of the contract: the contract counts the running
+Pods through `status.active`, and for MultiKueue that is a late copy.
+The traces of MK4, MK5 and MK6 use two reconciles for the two delete
+calls of `removeRemoteObjects` (for example, after an API error). MK4 and
+MK6 also have longer traces without it (see the reports). MK5 needs it. A lost worker that keeps its Pods is not a
+finding: `witness-lost-worker` shows it.
+
 ## What the models represent
 
 - **Kueue ref:** `kubernetes-sigs/kueue` at
@@ -553,7 +603,8 @@ draft in `findings/`.
   `TASTopologySpreading` (Alpha, off) as a constant. `docs/tas.md` lists
   the TAS gates in and out of the model.
 - **Configuration:** one ClusterQueue, one ResourceFlavor, one resource, no
-  Cohort, no TAS, no MultiKueue. `TAS` has one TAS ResourceFlavor with
+  Cohort, no TAS, no MultiKueue. `MultiKueue` has a manager and two
+  workers, each with its own ClusterQueue (`docs/multikueue.md`). `TAS` has one TAS ResourceFlavor with
   racks, blocks and nodes (`docs/tas.md`). `Scheduler` has Cohorts and more than one
   ResourceFlavor (`docs/scheduler.md`). `ConcurrentAdmission` has two
   ResourceFlavors (`docs/concurrent-admission.md`). The AdmissionChecks
@@ -598,6 +649,7 @@ docs/concurrent-admission.md    The ConcurrentAdmission subsystem: abstraction, 
 docs/preemption.md              The Preemption subsystem: the target search, properties, limits.
 docs/tas.md                     The TAS subsystem: abstraction, mapping to the code, gates, limits.
 docs/pod-group.md               The PodGroup subsystem: abstraction, mapping to the code, properties, limits.
+docs/multikueue.md              The MultiKueue subsystem: abstraction, mapping to the code, findings, limits.
 docs/stack-decision.md          Why TLA+ and TLC.
 docs/conformance.md             The plan to keep the model in sync with the Kueue code.
 .github/ISSUE_TEMPLATE/         Report templates: errata.md and finding.md.

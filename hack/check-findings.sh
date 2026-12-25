@@ -1,11 +1,12 @@
 #!/bin/sh
 # Check which open findings each configuration of Controllers, ElasticJob,
-# Scheduler, ConcurrentAdmission, Preemption, TAS and PodGroup keep on (the
-# headers of tla-plus/Controllers/Controllers.tla,
+# Scheduler, ConcurrentAdmission, Preemption, TAS, PodGroup and MultiKueue
+# keep on (the headers of tla-plus/Controllers/Controllers.tla,
 # tla-plus/ElasticJob/ElasticJob.tla, tla-plus/Scheduler/Scheduler.tla,
 # tla-plus/ConcurrentAdmission/ConcurrentAdmission.tla,
-# tla-plus/Preemption/Preemption.tla, tla-plus/TAS/TAS.tla and
-# tla-plus/PodGroup/PodGroup.tla list the findings):
+# tla-plus/Preemption/Preemption.tla, tla-plus/TAS/TAS.tla,
+# tla-plus/PodGroup/PodGroup.tla and tla-plus/MultiKueue/MultiKueue.tla list
+# the findings):
 #   - a correct or witness configuration turns all findings off;
 #   - a finding configuration keeps exactly one finding on;
 #   - a broken configuration keeps at most one finding on.
@@ -17,8 +18,13 @@ cd "$(dirname "$0")/../tla-plus"
 rc=0
 for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
            Scheduler/MCScheduler*.cfg ConcurrentAdmission/MCConcurrentAdmission*.cfg \
-           Preemption/MCPreemption*.cfg TAS/MCTAS*.cfg PodGroup/MCPodGroup*.cfg; do
+           Preemption/MCPreemption*.cfg TAS/MCTAS*.cfg PodGroup/MCPodGroup*.cfg \
+           MultiKueue/MCMultiKueue*.cfg; do
   on=$(awk '
+    # The names that the configuration checks.
+    /^(INVARIANTS|PROPERTIES)/ { sec = 1 }
+    /^[A-Z]/ && !/^(INVARIANTS|PROPERTIES)/ { sec = 0 }
+    sec && $1 ~ /^[A-Z]/ && $1 !~ /^(INVARIANTS|PROPERTIES)$/ { chk[$1] = 1 }
     $2 == "<-" { ov[$1] = $3 }
     $2 == "="  { c[$1] = $3 }
     /^INVARIANTS/ { inv = 1; next }
@@ -46,6 +52,28 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
         if (c["FairSharing"] == "TRUE" && ov["FsStrategies"] != "StrategiesFinal" && stop) f = f " P1"
         if (c["FairSharing"] != "TRUE" && c["ReclaimPolicy"] == "\"Any\"" && ov["CQOf"] != "CQOfOne" &&
             (ov["Prio"] == "PrioLoop" || c["PrioBudget"] != "0") && stop) f = f " P2"
+        print f
+        exit
+      }
+      # The findings of MultiKueue (MK1 to MK7). A finding is on only in a
+      # configuration that checks a rule that it breaks: the other
+      # configurations keep the code behavior. MK1 has no override, so it
+      # is on in each configuration that checks RemoteRunsOnlyWhileCharged.
+      # MK2 and MK3 are gaps of the contract: they count only with the
+      # refinement or IndInv. MK5 breaks only the refinement.
+      if (FILENAME ~ /MCMultiKueue/) {
+        ctr = chk["ContractSpec"] || chk["IndInv"]
+        if (chk["RemoteRunsOnlyWhileCharged"]) f = f " MK1"
+        if (ctr && ov["CompleteCopyAllowed"] != "CompleteCopyAfterRun") f = f " MK2"
+        if (ctr && ov["SyncedActive"] != "SyncedActiveNoRise") f = f " MK3"
+        if (chk["ContractSpec"] && ov["RemoteFinishMatches"] != "RemoteFinishWithDoneJob") f = f " MK5"
+        if ((chk["DoneJobNotRerun"] || chk["IndInv"]) &&
+            ov["RemoteJobCreateForDone"] != "NoCreateForDoneJob") f = f " MK6"
+        if ((chk["AtMostOneWorkerRuns"] || chk["DoneJobNotRerun"] || chk["IndInv"]) &&
+            ov["RemoteJobCreateForEvicted"] != "NoCreateForEvicted") f = f " MK7"
+        if ((chk["WorkerCapacitySafety"] || chk["AtMostOneWorkerRuns"] ||
+             chk["RemoteRunsOnlyWhileCharged"] || chk["IndInv"]) &&
+            ov["RemoteJobGone"] != "RemoteJobGoneAfterPods") f = f " MK4"
         print f
         exit
       }
