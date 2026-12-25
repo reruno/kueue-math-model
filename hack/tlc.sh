@@ -269,7 +269,7 @@ run_one() {
 		local want err got
 		want=$(sed -n 's/^\\\* expect: *//p' "$cfg" | head -1)
 		err=$(grep -m1 -E '^Error: (Invariant|Action property|Temporal propert)' "$log")
-		got=$(echo "$err" | sed -E -e 's/^Error: (Invariant|Action property|Temporal property) (.*) (is|was) violated[.]$/\2/' -e 's/!//' -e 's/^line .* of module Lifecycle$/ContractSpec/')
+		got=$(echo "$err" | sed -E -e 's/^Error: (Invariant|Action property|Temporal property) (.*) (is|was) violated([.]| by the initial state:)$/\2/' -e 's/!//' -e 's/^line .* of module Lifecycle$/ContractSpec/')
 		if [ $rc -ne 12 ] && [ $rc -ne 13 ]; then
 			result=FAIL why="exit code $rc, want 12 or 13"
 		elif [ -z "$want" ] || [ "$got" != "$want" ]; then

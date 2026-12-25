@@ -160,6 +160,18 @@ The job reconciler and the Workload reconciler read the current Job. The Job
 writes are strict on the Job, so a Job write from an old copy of the Job
 fails, but a read of `status.active` can still be old (see "What stays out").
 
+## Scheduler and TAS fit checks
+
+The quota and TAS checks share the Controllers event path. Each check
+compares a scheduler decision with the state that the API already holds.
+The witnesses require a rejection after a finish write and before its
+event. The correct configurations check that both Workloads finish.
+
+- `MCControllers.scheduler-copy.cfg` makes quota the limit. See
+  [Quota decisions with a stale Workload copy](scheduler.md#quota-decisions-with-a-stale-workload-copy).
+- `MCControllers.tas-copy.cfg` gives enough quota and limits the node to
+  one slot. See [First-pass placement with a stale Workload copy](tas.md#first-pass-placement-with-a-stale-workload-copy).
+
 ## What the mechanism removes
 
 - Model limit 1 (one handled event per write): writes can stack before

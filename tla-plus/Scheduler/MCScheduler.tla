@@ -223,6 +223,35 @@ SetupRes ==
      scanState      |-> FALSE,
      evictions      |-> TRUE]
 
+\* One ClusterQueue has one CPU per flavor. Both PodSets of "pair"
+\* request one CPU. "single" can hold one flavor while "pair" waits.
+SetupTwoPodSets ==
+    [workloads       |-> {"pair", "single"},
+     maxCount        |-> 2,
+     cqs             |-> {"cq"},
+     cohorts         |-> {},
+     flavors         |-> <<"f1", "f2">>,
+     resources       |-> {"cpu"},
+     parent          |-> "cq" :> NoParent,
+     nominal         |-> Cpu("cq" :> Both(1)),
+     borrowingLimit  |-> Cpu("cq" :> Both({})),
+     lendingLimit    |-> Cpu("cq" :> Both({})),
+     queue           |-> [w \in {"pair", "single"} |-> "cq"],
+     count           |-> "pair" :> 2 @@ "single" :> 1,
+     minCount        |-> "pair" :> 2 @@ "single" :> 1,
+     secondCount     |-> "pair" :> 1 @@ "single" :> 0,
+     request         |-> OneCpu({"pair", "single"}),
+     priority        |-> "pair" :> 0 @@ "single" :> 0,
+     rank            |-> "pair" :> 1 @@ "single" :> 2,
+     whenCanBorrow   |-> "cq" :> "MayStopSearch",
+     whenCanPreempt  |-> "cq" :> "MayStopSearch",
+     withinCQ        |-> "cq" :> "Never",
+     reclaim         |-> "cq" :> "Never",
+     borrowWithin    |-> "cq" :> FALSE,
+     borrowThreshold |-> "cq" :> {},
+     scanState       |-> FALSE,
+     evictions       |-> FALSE]
+
 \* SetupRes, and cqB has 2 cpu. Then w1 can fit its cpu with borrowing
 \* while w2 (count 2) and w3 run, and only its memory needs preemption.
 SetupResLend == [SetupRes EXCEPT !.nominal["cqB"]["f1"]["cpu"] = 2]
@@ -279,8 +308,22 @@ NoBorrowing ==
 \* A Workload gets a smaller count (partial admission).
 NoPartialAdmission == \A w \in W : InCache(w) => grant[w] = CountOf(w)
 
+\* Broken: the second PodSet sees the snapshot of the first PodSet.
+IgnoreFirstPodSet(sn, a) == sn
+
+\* Both PodSets get a reservation, each in a different flavor.
+NoSplitPodSetReservation ==
+    ~(reserved["pair"] /\ flavor["pair"] = <<"f1", "f2">>)
+
+\* One PodSet fits, but the other PodSet has no quota left.
+NoSecondPodSetBlocked ==
+    ~(InCache("single") /\ Queued("pair") /\
+      (\E a \in ScanFrom(Snap0, "pair", 1, Setup.flavors, 1, NoAsg("pair", 1)) :
+          a.mode = FitM) /\
+      (\A a \in Nominations("pair") : ~CanFit(a)))
+
 \* A Workload gets the second flavor.
-NoSecondFlavor == \A w \in W : flavor[w] # Setup.flavors[Len(Setup.flavors)]
+NoSecondFlavor == \A w \in W : flavor[w] # <<Setup.flavors[Len(Setup.flavors)]>>
 
 \* The Job of a Workload with a partial admission runs.
 NoPartialRun == ~\E w \in W : running[w] > 0 /\ admission[w] < CountOf(w)
@@ -320,7 +363,7 @@ NoNewerEqualTarget ==
 \* and its ClusterQueue allows the preemption while it borrows.
 NoThresholdBlock ==
     ~\E w \in W, f \in Flavors, t \in W, r \in Res :
-        /\ Queued(w) /\ InCache(t) /\ flavor[t] = f /\ Req(w, r) > 0
+        /\ Queued(w) /\ InCache(t) /\ flavor[t] = <<f>> /\ Req(w, r) > 0
         /\ QueueOf(t) # QueueOf(w) /\ Prio(t) < Prio(w)
         /\ Setup.borrowWithin[QueueOf(w)]
         /\ Classic!Variant(OracleSearch(w, f, CountOf(w), r), t, Snap0) = "ReclaimWithoutBorrowing"
@@ -353,7 +396,7 @@ NoUnusedResourceSkip ==
         /\ Queued(w) /\ InCache(t)
         /\ QueueOf(t) = QueueOf(w) /\ Prio(t) < Prio(w)
         /\ \E a \in Nominations(w) :
-               /\ a.mode = NoCandM /\ flavor[t] = a.f
+               /\ a.mode = NoCandM /\ flavor[t] = <<a.f>>
                /\ \A r \in NeedRes(a) : Req(t, r) = 0
 
 -----------------------------------------------------------------------------
@@ -369,7 +412,7 @@ IndInit ==
     /\ \A w \in W : (reserved[w] <=> admission[w] # 0)
                    /\ (reserved[w] => admission[w] \in MinCountOf(w)..CountOf(w))
     /\ grant     \in [W -> 0..MaxCount]
-    /\ flavor    \in [W -> Flavors \cup {NoFlavor}]
+    /\ flavor    \in [W -> CacheFlavors]
     /\ IndLemmas
     /\ CohortQuotaSafety
     /\ evicted     \in [W -> BOOLEAN]

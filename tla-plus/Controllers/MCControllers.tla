@@ -20,6 +20,9 @@ EXTENDS Controllers, TLC
 -----------------------------------------------------------------------------
 (* Bounds *)
 
+\* One Pod slot on the only Ready hostname.
+SingleTASSlot == 1
+
 \* No elastic Job. A .cfg file has no tuples, so the configurations set the
 \* constant ElasticSlices with an override: ElasticSlices <- NoElasticSlices.
 NoElasticSlices == <<>>
@@ -326,6 +329,32 @@ NoBackoffLemma(r) == TRUE
 NoStaleCacheEntry ==
     ~\E w \in Workloads :
         cache[w] # "none" /\ ~reserved[w] /\ ~finished[w] /\ ~inflight[w]
+
+\* A comparison snapshot that removes finished Workloads before the
+\* event handler sees them. It keeps entries that the scheduler assumed.
+UsageWithoutFinishedCopies ==
+    SumOver(CacheCharge,
+            {v \in Workloads : ~(cache[v] = "synced" /\ stale[v] /\ finished[v])})
+
+\* Broken: the scheduler uses the API state to drop a stale charge.
+FitsQuotaWithoutFinishedCopies(w) ==
+    UsageWithoutFinishedCopies - ReplacedCredit(w) + seen[w].count <= Quota
+
+\* Origin: observed behavior (schedule takes the cache snapshot after
+\* it pops the queue heads). Witness a rejection in that cycle, after
+\* the API write finished another Workload and before its event.
+NoRejectionOnStaleQuota ==
+    [][~(\E w \in Workloads :
+             FitsQuotaWithoutFinishedCopies(w) /\ RejectNoFit(w))]_vars
+
+\* Origin: observed behavior (the TAS snapshot includes cached
+\* reservations). Quota fits before and after the event. Only the TAS
+\* placement fails before the event.
+NoRejectionOnStaleTopology ==
+    [][~(\E w \in Workloads :
+             QuotaFitsSnapshot(w) /\
+             UsageWithoutFinishedCopies + seen[w].count <= TASNodeCapacity /\
+             RejectNoFit(w))]_vars
 
 \* A Workload becomes inactive while its admission patch is in flight.
 NoDeactivationDuringPatch ==

@@ -135,7 +135,7 @@ resources (`TotalQuota`).
 | `parallelism[w]` | `spec.parallelism` of the Job of `w`. |
 | `running[w]` | The running Pods of the Job of `w`. |
 | `grant[w]` | The Pod count of the cache entry of `w` (0 if no entry). |
-| `flavor[w]` | The ResourceFlavor of the cache entry of `w`. |
+| `flavor[w]` | The ResourceFlavors of the cache entry of `w`, in PodSet order. |
 
 ## Actions: the possible next events
 
@@ -160,6 +160,24 @@ resources (`TotalQuota`).
 | `CacheCoversReservations` | invariant | The cache has an entry with the admitted count for each reservation that is not finished. A finished Workload has no entry. |
 | `IndInv` | inductive invariant | The contract lemmas, the two lemmas above, and the three quota rules. |
 | The contract | refinement and invariants | `ContractSpec`, `QuotaSafety`, `CapacitySafety`, `RunOnlyWithinAdmission`, `RunOnlyWhenAdmitted`, `ConditionsConsistent`, `FinishedIsTerminal`, `UnchargeOnlyWhenDrained`, `Progress`. |
+
+## Quota decisions with a stale Workload copy
+
+`MCControllers.scheduler-copy.cfg` checks the quota decision of a single
+ClusterQueue with one unit of quota. `Pop` and `RejectNoFit` read the queue
+head and the cache snapshot. `Assume` charges the cache before the patch
+commits. A finish write can make the Workload copy stale.
+
+The witness `witness-rejection-on-stale-quota` reaches a NoFit decision
+after the first Workload finishes in the API. Its event has yet to reach
+the cache. The correct configuration checks that both Workloads finish.
+The variant `broken-scheduler-reads-finished` uses current API state for
+the finish. When the scheduler assumes the second Workload, the cache
+exceeds the quota.
+
+This case uses one flavor, fixed counts and successful admission patches.
+The quota tree, preemption and multiple PodSets stay in the Scheduler
+configurations.
 
 ## The change of the contract
 
@@ -217,6 +235,26 @@ The setups are in `MCScheduler.tla`:
 | 12 witness configurations | `SetupFlat`, `SetupTree`, `SetupPolicies`, `SetupRes` or `SetupResLend` | 2 to 49 | Each scenario is reachable: borrowing, partial admission, the second flavor, a Job that runs with a partial admission, a Cohort that borrows from its parent, two admissions in one cycle, a reclaim with a hierarchical advantage (`witness-hierarchy-target`), a target of the same priority that is newer (`witness-newer-equal`), a candidate that the `maxPriorityThreshold` keeps from the borrowing preemption (`witness-threshold-block`), a preemption for memory while the cpu fits (`witness-preempt-other-fits`), final targets of the planner that differ from the targets of the oracle of one resource (`witness-planner-targets`), and a Workload with a lower priority that is not a candidate, because it requests no memory (`witness-unused-resource`). |
 | `MCScheduler.finding-fit-after-other-preemptions.cfg` | `SetupThree`, S1 on | 12 | Fails on `CohortQuotaSafety`, as expected. |
 
+## Two independent PodSets
+
+`MCScheduler.two-podsets.cfg` checks two PodSets in one Workload. Each
+PodSet needs one CPU. The ClusterQueue has one CPU in each of two flavors.
+
+The scheduler assigns the PodSets in order. The first assignment uses
+quota in the snapshot for the second check (`WithFirstPodSet`). The
+scheduler admits the Workload only if both PodSets fit. Cache accounting
+uses the flavor of each PodSet. The Lifecycle projection uses their total
+count.
+
+- `witness-split-podset-reservation` reaches one reservation with a
+  different flavor for each PodSet.
+- `witness-second-podset-blocked` reaches a state where an assumed or
+  reserved Workload holds one CPU. The first PodSet fits, and the second
+  has no quota left.
+- `broken-ignores-first-podset` makes both PodSets check the same snapshot.
+  It violates `TwoPodSetNominationsFit`.
+- `inductive-two-podsets` checks that each step keeps `IndInv`.
+
 ## Open finding S1
 
 `FitsRemoves`: the fit check of an entry in the mode Fit also removes the
@@ -241,10 +279,11 @@ correct configurations turn S1 off with `FitsRemovesIfPreempting`, and
 
 The header of `Scheduler.tla` lists them. In short:
 
-1. One PodSet and one resource group. The group can have more than one
-   resource. All ClusterQueues list the flavors in the same order. Not
-   modeled: two PodSets in a Workload (the PodSet groups, a flavor for
-   each PodSet, and the reducer over more than one PodSet).
+1. One resource group. The group can have more than one resource. All
+   ClusterQueues list the flavors in the same order. The two-PodSet case
+   has one ClusterQueue and no Cohort. The PodSets are separate groups
+   with fixed counts and the same resource requests per Pod. This case
+   has no preemption, partial admission or saved flavor scan state.
 2. The preemption targets come from the classical search, with the
    policies of `Setup`. The queue order timestamp is the creation order
    (`Setup.rank`), because the spec has no eviction by a PodsReady

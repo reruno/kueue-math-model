@@ -786,13 +786,14 @@ The open finding S1 and the model limits 1 to 6 are in the header of
 
 Not done yet:
 
-- More than one PodSet in a Workload (model limit 1). More than one
-  resource in a resource group is done (`MCScheduler.resources.cfg`).
+- PodSet groups and partial admission across PodSets. The model checks
+  two independent, fixed-count PodSets in `MCScheduler.two-podsets.cfg`.
 - The fair sharing order of the entries (the hierarchical tournament;
   `Preemption` has it for one Cohort level), the refill pass and the
   preemption limits.
-- A configuration that combines `Scheduler` with `Controllers` (the
-  informer lag and the patch errors).
+- The quota tree and patch errors in the same check. The
+  `MCControllers.scheduler-copy.cfg` case checks the Scheduler decision
+  with a stale cache entry in one ClusterQueue.
 
 ### Level 3: Concurrent Admission (in progress)
 
@@ -922,6 +923,10 @@ What the spec has:
 - Node failure and recovery, the node controller (`unhealthyNodes`, late
   Pods), the second pass of the scheduler (`ReplaceNode`), and the
   fail-fast eviction.
+
+The `MCControllers.tas-copy.cfg` case checks first-pass placement with a
+stale cache entry on one hostname. It checks topology capacity when
+ClusterQueue quota fits the head.
 
 The open findings T1 to T3 and the model limits are in the header of
 `TAS.tla`.

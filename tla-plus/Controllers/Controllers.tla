@@ -819,7 +819,27 @@ ReplacedCredit(w) == IF replFor[w] = NoSlice THEN 0 ELSE CacheCharge[replFor[w]]
 \* The free quota in the cache covers the count of the copy of w, less the
 \* charge of the slot that w replaces.
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.AssignFlavors
-FitsSnapshot(w) == CacheUsage - ReplacedCredit(w) + seen[w].count <= Quota
+QuotaFitsSnapshot(w) == CacheUsage - ReplacedCredit(w) + seen[w].count <= Quota
+
+\* The capacity of the only Ready hostname in the TAS copy check.
+\* Zero keeps TAS outside the scope of the other configurations.
+TASNodeCapacity == 0
+
+\* Each TAS assignment uses this hostname. Its occupancy is the cache
+\* charge, including an assumed Workload whose patch has yet to commit.
+\* @code: pkg/cache/scheduler.TASFlavorCache.updateUsage
+\* @code: pkg/cache/scheduler.Cache.snapshotTopologyDomainUsages
+TASSnapshotUsage == CacheUsage
+
+\* The first TAS pass uses the Pod count of the queue copy and the
+\* capacity of the snapshot. This case has no residual or non-TAS Pods,
+\* so the charge covers all occupied slots.
+\* @code: pkg/cache/scheduler.TASFlavorSnapshot.findTopologyAssignment
+\* @code: pkg/cache/scheduler.TASFlavorSnapshot.Fits
+TASFitsSnapshot(w) ==
+    TASNodeCapacity = 0 \/ TASSnapshotUsage + seen[w].count <= TASNodeCapacity
+
+FitsSnapshot(w) == QuotaFitsSnapshot(w) /\ TASFitsSnapshot(w)
 
 \* The event handler removes w from the cache.
 \* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
@@ -2965,6 +2985,11 @@ TypeOK ==
 \* fits).
 SnapshotQuotaSafety == CacheUsage <= Quota
 
+\* A first-pass TAS decision never charges more than the slots on the
+\* hostname, including both synced and assumed entries.
+\* Origin: upstream intent (a TAS placement fits the node's free capacity).
+SnapshotTopologySafety == TASNodeCapacity = 0 \/ CacheUsage <= TASNodeCapacity
+
 \* The cache charges every Workload that has a reservation in the API
 \* server. With SnapshotQuotaSafety, this gives the contract QuotaSafety:
 \* the scheduler cannot overcommit, although it does not read the API
@@ -3270,6 +3295,7 @@ IndInvGlobal ==
            /\ copyCount[w] = count[w]
     /\ AtMostOnePatchInFlight
     /\ SnapshotQuotaSafety
+    /\ SnapshotTopologySafety
     /\ Contract!QuotaSafety
     /\ QueueHoldsAdmissible
     /\ CQDeletion \/ (cqObj = "live" /\ cqMem = "active")
