@@ -126,15 +126,12 @@ IsSlice(w) == w \in Slices
 NonSlices == Workloads \ Slices
 
 \* The sequence of the slots of the elastic Job of the slot w, and the
-\* position of w in it: the creation order. TLC computes the two
-\* functions one time, because they depend only on constants.
-ChainOfSlot == [w \in Slices |->
-                   ElasticSlices[CHOOSE k \in DOMAIN ElasticSlices :
-                                     w \in Range(ElasticSlices[k])]]
-SliceIndexOf == [w \in Slices |->
-                    CHOOSE i \in DOMAIN ChainOfSlot[w] : ChainOfSlot[w][i] = w]
-ChainOf(w)    == ChainOfSlot[w]
-SliceIndex(w) == SliceIndexOf[w]
+\* position of w in it: the creation order. TLC evaluates these operators
+\* again at each use, also the functions of constants in a module that a
+\* spec instantiates (Contract). So they build no function over all slots.
+ChainOf(w) ==
+    ElasticSlices[CHOOSE k \in DOMAIN ElasticSlices : w \in Range(ElasticSlices[k])]
+SliceIndex(w) == LET c == ChainOf(w) IN CHOOSE i \in DOMAIN c : c[i] = w
 
 \* The Job of w. The first slot names the elastic Job.
 JobOf(w) == IF IsSlice(w) THEN ChainOf(w)[1] ELSE w
