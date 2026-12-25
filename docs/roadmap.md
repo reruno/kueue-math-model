@@ -636,6 +636,45 @@ Not done yet:
 - The informer lag of the node controller and the ungater (a TAS spec
   that extends `Controllers`).
 
+### Level 3: MultiKueue (in progress)
+
+`tla-plus/MultiKueue/MultiKueue.tla` models MultiKueue with the
+`batch/v1` Job adapter: one manager cluster and two worker clusters, each
+with its own Kueue. `docs/multikueue.md` explains the abstraction, the
+mapping to the code, the findings and the limits.
+
+- The spec is standalone at the level of detail of `Lifecycle`: each step
+  is one write of one component, and each component reads the current
+  state. The guards follow the order of the branches of
+  `reconcileGroup`.
+- The contract did not change. The manager Workloads and Jobs are the
+  Workloads and Jobs of `Lifecycle`, with `AdmissionChecks = TRUE`. The
+  running Pods of the contract are `status.active` of the manager Job:
+  the copy of the remote Job.
+- New rules: `WorkerQuotaSafety`, `WorkerCapacitySafety`,
+  `AtMostOneWorkerRuns`, `DoneJobNotRerun`, `RemoteRunsOnlyWhileCharged`
+  (only in the finding configuration of MK1), `MKConsistent`, and the liveness property
+  `RemoteCleanup`. `RemoteLemma` and `ManagerLemma` are the new lemmas of
+  `IndInv`.
+- The open findings MK1 to MK7 are in the header of the spec and in the
+  README. MK2 and MK3 are gaps of the contract (see "Open questions" in
+  `docs/multikueue.md`).
+
+Not done yet:
+
+- The preemption gates of `MultiKueueOrchestratedPreemption`, and the
+  preemption policy of the workers.
+- A change of the MultiKueueConfig or of the MultiKueueClusters, the
+  garbage collector of the remote objects, and Workload deletion.
+- The sync failures (`OutOfSync`, `OwnerNotFound`), the elastic Job, and
+  other job adapters.
+- The AdmissionCheck states of the contract: another track changes
+  `Lifecycle`. MultiKueue then can use the contract state of the check.
+- The liveness check with a lost worker and two workers: about 2 million
+  states. Only the deep mode runs it
+  (`MCMultiKueue.liveness-disconnects-two.cfg`); the check mode uses one
+  worker.
+
 ## Quality checks for each spec
 
 Each spec has these configurations. `make check-full` runs all of them.
