@@ -26,9 +26,9 @@ the Kueue code and to the
 | 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
 | 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater, the finish of the replaced slot, and the partial scale-up (gate `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`). Refines the contract. Later: partial preemption of slots, a second elastic Job. | In progress: 8 open findings of `ElasticJob` (E1 to E4, E6 to E9), 7 model limits (see `docs/roadmap.md`). |
-| 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
+| 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt with the classical preemption targets of the shared module `PreemptionTargets` on the quota tree. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
 | 3. Features | `tla-plus/ConcurrentAdmission/`: Concurrent Admission (gate `ConcurrentAdmission`, Alpha): the variant controller, the Variant Workloads of each Parent Workload, the migration modes, the copy of the admission to the Parent, the eviction and the deactivation of Parents and Variants. Refines the contract (`docs/concurrent-admission.md`). | In progress: 5 open findings (CA1 to CA5), 7 model limits. |
-| 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Partial preemption of one elastic Workload (gate `PartialPreemption`). Fair Sharing: the target search of `fairPreemptionStrategy` with the DRS, the weights, the two strategies and the final check, and the entry order of the fair sharing iterator. Refines the contract (`docs/preemption.md`). | In progress: 2 open findings (S1 of `Scheduler`, also here; P1, the Fair Sharing loop of issue #21486), 7 model limits. |
+| 3. Features | `tla-plus/Preemption/`: the preemption targets of the classical algorithm (`withinClusterQueue`, `reclaimWithinCohort`, `borrowWithinCohort`, the candidate order, the attempts, the fill-back), the overlap recompute, the eviction writes and the sticky preemptor. Partial preemption of one elastic Workload (gate `PartialPreemption`). Fair Sharing: the target search of `fairPreemptionStrategy` with the DRS, the weights, the two strategies and the final check, and the entry order of the fair sharing iterator. Priority changes (`spec.priority`, `spec.priorityBoost`) with their effect on the queue order, the candidates and the policies. The classical target search is in the shared module `tla-plus/PreemptionTargets.tla`. Refines the contract (`docs/preemption.md`). | In progress: 3 open findings (S1 of `Scheduler`, also here; P1, the Fair Sharing loop of issue #21486; P2, a classical loop with `reclaimWithinCohort: Any`), 8 model limits. |
 | 3. Features | `tla-plus/TAS/`: Topology-Aware Scheduling: the topology assignment (required and preferred levels), the TAS cache with the residual Pods, the topology ungater, node failure and node replacement, the fail-fast eviction, and the spreading rule (`TASTopologySpreading`). Refines the contract (`docs/tas.md`). | In progress: 3 open findings (T1 to T3), 8 model limits. |
 | Conformance | Checks that tie the model to the code: the annotation lint and the drift of the `@code` fields (done), trace validation, test generation (`docs/conformance.md`). | Lint and drift done. Trace validation and test generation built for `Lifecycle`. CI checks the traces of Kueue main each night (`.github/workflows/trace.yml`). |
 | Later | Gobra proofs for selected Go code. | Not started. |
@@ -322,9 +322,9 @@ copy.
 | `MCScheduler.tree.cfg` | `SetupTree`: a hierarchical Cohort | 2,720 | No error. |
 | `MCScheduler.progress.cfg` | `SetupFlat`, no evictions, `FairSpec` | 424 | No error: `ContractProgress`. |
 | `MCScheduler.inductive.cfg` | `SetupFlat` with 2 Workloads | 5,368 start states | No error: `IndInv` is inductive. |
-| 5 broken configurations | `SetupFlat` | 2 to 34,554 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
-| 6 witness configurations | `SetupFlat` or `SetupTree` | 2 to 117 | Each scenario is reachable, as expected. |
-| 1 finding configuration | `SetupThree` | 97 | S1 breaks `CohortQuotaSafety`, as expected. |
+| 5 broken configurations | `SetupFlat` | 2 to 34,549 | Each fails on its own property, as expected. 1 of them removes one lemma of `IndInv`. |
+| 7 witness configurations | `SetupFlat` or `SetupTree` | 2 to 49 | Each scenario is reachable, as expected. |
+| 1 finding configuration | `SetupThree` | 12 | S1 breaks `CohortQuotaSafety`, as expected. |
 
 `ConcurrentAdmission` (all open findings turned off in the correct
 configurations; flavors `f1` and `f2` with quota 1 each, count 1):
@@ -343,7 +343,7 @@ configurations; flavors `f1` and `f2` with quota 1 each, count 1):
 | 6 witness configurations | 1 or 2 Parents | 34 to 618 | Each scenario is reachable, as expected. |
 | 5 finding configurations | 1 or 2 Parents | 47 to 1,482 | Each open finding breaks its rule, as expected. |
 
-`Preemption` (open findings S1 and P1 turned off in the correct
+`Preemption` (open findings S1, P1 and P2 turned off in the correct
 configurations; `docs/preemption.md` explains the bounds):
 
 | Configuration | Bounds | Distinct states | Result |
@@ -351,17 +351,19 @@ configurations; `docs/preemption.md` explains the bounds):
 | `MCPreemption.cfg` | 1 ClusterQueue, 3 Workloads with 3 priorities, counts 1..2 | 5,941 | No error: `ContractSpec`, the contract invariants, `IndInv`, `PreemptsPerPolicy`, `PreemptionsStop`, `ContractEvictionCompletesIfFair`. |
 | `MCPreemption.cohort.cfg`, `MCPreemption.cohort-any.cfg` | 2 ClusterQueues in a Cohort, 3 Workloads, two sets of policies | 5,418 and 5,780 | No error. |
 | `MCPreemption.three.cfg` | 3 ClusterQueues, 4 Workloads, counts 1..3 | 729,403 | No error: the safety properties and `ContractSpec`. |
-| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads | 33,476 | No error: `IndInv` is inductive. |
+| `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads | 133,904 | No error: `IndInv` is inductive. |
 | `MCPreemption.partial.cfg`, `MCPreemption.partial-cohort.cfg`, `MCPreemption.partial-three.cfg` | partial preemption (gate on) of the elastic Workload "w1": 1 ClusterQueue, a Cohort of 2, or counts 1..3 | 7,041, 6,334 and 27,274 | No error: also `RetainedWithinFloor` and `PartialPreemptionCompletesIfFair`. |
 | `MCPreemption.partial-gate-off.cfg` | the same as `MCPreemption.partial.cfg`, gate off | 5,941 | No error: the same states as `MCPreemption.cfg`. |
-| `MCPreemption.inductive-partial.cfg` | the inductive check with the gate on | 266,412 | No error: `IndInv` is inductive. |
+| `MCPreemption.inductive-partial.cfg` | the inductive check with the gate on | 1,065,648 | No error: `IndInv` is inductive. |
 | `MCPreemption.fair.cfg`, `MCPreemption.fair-weights.cfg`, `MCPreemption.fair-zero-weight.cfg` | Fair Sharing, 2 ClusterQueues (nominal quota 1 each), 3 Workloads, the weights 1, 2 and 1, or 0 and 1, the default strategies | 5,741, 6,843 and 6,869 | No error: the properties of `MCPreemption.cfg` without `PreemptionsStop` (P1), and `FairTargetsJustified`. |
 | `MCPreemption.fair-lender.cfg`, `MCPreemption.fair-lender-final.cfg` | Fair Sharing, "c" lends 4 to "a" and "b", 3 Workloads, counts 1..3, the default strategies or `LessThanOrEqualToFinalShare` only | 21,267 and 16,569 | No error. The second also checks `PreemptionsStop`. |
 | `MCPreemption.fair-three.cfg` | Fair Sharing, the bounds of `MCPreemption.three.cfg` with counts 1..2 | 148,585 | No error: the safety properties, `ContractSpec`, `PreemptsPerPolicy`, `FairTargetsJustified`. |
-| `MCPreemption.inductive-fair.cfg` | the inductive check with Fair Sharing | 33,476 | No error: `IndInv` is inductive. |
-| 9 broken configurations | 2 or 3 Workloads | 70 to 331,693 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
-| 12 witness configurations | 2 or 3 Workloads | 18 to 4,805 | Each scenario is reachable, as expected. |
-| 2 finding configurations | the same as `MCPreemption.three.cfg`, or the Fair Sharing lender | 32,329 and 21,267 | S1 breaks `ContractQuotaSafety`, and P1 breaks `PreemptionsStop`, as expected. |
+| `MCPreemption.inductive-fair.cfg` | the inductive check with Fair Sharing | 133,904 | No error: `IndInv` is inductive. |
+| `MCPreemption.priority.cfg`, `MCPreemption.priority-cohort.cfg`, `MCPreemption.priority-cohort-any.cfg`, `MCPreemption.priority-partial.cfg`, `MCPreemption.priority-fair.cfg` | priority changes (at most 2, or 1 for partial and Fair Sharing) on the bounds of `MCPreemption.cfg`, the two Cohorts, `MCPreemption.partial.cfg` and `MCPreemption.fair-lender-final.cfg` | 336,275, 272,333, 210,391, 77,135 and 138,250 | No error. The Cohort configurations do not check `PreemptionsStop` (P2 and a false loop of the head choice). |
+| `MCPreemption.inductive-priority.cfg` | the inductive check with 1 priority change | 602,568 | No error: `IndInv` is inductive. |
+| 10 broken configurations | 2 or 3 Workloads | 70 to 1,326,769 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
+| 14 witness configurations | 2 or 3 Workloads | 18 to 4,805 | Each scenario is reachable, as expected. |
+| 3 finding configurations | the same as `MCPreemption.three.cfg`, the Fair Sharing lender, or `MCPreemption.cohort-any.cfg` with fixed priorities | 32,329, 21,267 and 5,847 | S1 breaks `ContractQuotaSafety`, and P1 and P2 break `PreemptionsStop`, as expected. |
 
 `TAS` (all open findings turned off in the correct configurations;
 `docs/tas.md` explains the topologies). The counts are from a CI run on
@@ -465,13 +467,16 @@ explains it. `Preemption` models the same fit check, so it has the same
 finding S1 (header of `tla-plus/Preemption/Preemption.tla`). The reports
 are local drafts in `findings/`. They have one root cause and need one
 upstream issue. `Preemption` also has P1, a Fair Sharing loop. P1 is the
-open upstream issue #21486, so it needs no new issue.
+open upstream issue #21486, so it needs no new issue. `Preemption` also
+has P2, a loop of the classical reclaim with the policy `Any`. Its report
+is a local draft in `findings/`.
 
 | # | Finding configuration | Trace (sequence of events) | Rule that fails |
 |---|---|---|---|
 | S1 | `finding-fit-after-other-preemptions` | The Cohort has 4 units. The scheduler admits x (2) in cqA. In one cycle, e1 (1, cqA) preempts x and books 1. The fit checks of e0 (1, cqB) and e2 (2, cqC) remove x, so both fit, and the scheduler admits both. The cache charges 5 units while x still holds its quota. A Go unit test at the pinned ref gives the same result. | `CohortQuotaSafety` |
 | S1 | `Preemption`: `finding-fit-uses-preempted-quota` | The same code behavior, for a reclaim in the Cohort. The Cohort has 4 units. w2 (3, cqA) borrows. In one cycle, w3 (1, cqB) fits, w4 (2, cqC) reclaims w2 and books 2, and w1 (1, cqA) fits in the snapshot without w2. The Cohort charges 5 units while w2 still holds its quota. | `ContractQuotaSafety` |
 | P1 | `Preemption`: `finding-fair-share-loop` | Fair Sharing, the default strategies. "c" lends 4. w1 (2, priority 1) in a preempts w3 (3, priority 3) in b by `LessThanInitialShare` (500 < 750). w2 (3, priority 2) preempts w1 in a by priority. In the next cycle, w3 goes before w2 by priority and gets the quota. Then w1 preempts w3 again. This is the open upstream issue #21486 (setup 2). | `PreemptionsStop` |
+| P2 | `Preemption`: `finding-reclaim-any-loop` | Classical preemption, `reclaimWithinCohort: Any`, `withinClusterQueue: LowerPriority`, no borrowing. w1 (1, priority 0) and w3 (2, priority 3) are in a, w2 (2, priority 4) is in b and borrows 1 from a. w1 fits in the nominal quota of a and preempts w2 by `Any`. w3 preempts w1 in a by priority and borrows 1. w2 goes before w3 by priority and takes the freed quota. w3 has no targets and waits, and w1 preempts w2 again. | `PreemptionsStop` |
 
 ### Open findings of `ConcurrentAdmission`
 
@@ -548,6 +553,7 @@ the spec of that subsystem.
 ```text
 tla-plus/                       TLA+ models.
   KueueUtils.tla                Shared modules: generic operators for all specs.
+  PreemptionTargets.tla         The classical preemption target search (Preemption and Scheduler use it).
   <Subsystem>/                  One folder for each subsystem, for example Lifecycle/ or ElasticJob/.
     <Spec>.tla                  The protocol and its properties, with @code and Origin: comments.
     MC<Spec>.tla                For TLC only: contract overrides, broken variants, witnesses, the inductive start.
