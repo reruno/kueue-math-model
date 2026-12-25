@@ -30,6 +30,12 @@ TwoSlots == <<"s1", "s2">>
 \* MinCount with it.
 PartialMinCount(w) == 1
 
+\* The configurations that track the AdmissionCheck states replace
+\* CheckNames with one of these: one check, or two checks, so that one
+\* check can be Ready while the other is Retry or Rejected.
+OneCheck  == {"ac1"}
+TwoChecks == {"ac1", "ac2"}
+
 -----------------------------------------------------------------------------
 (* Broken variants *)
 
@@ -110,6 +116,27 @@ ReplacementTargetsAny(w) == {NoSlice} \cup Workloads
 \* fail.
 PodLimitParallelism(j) == parallelism[j]
 
+\* The Workload reconciler and the reservation write set Admitted also when
+\* a check is not Ready.
+\* MCLifecycle.broken-admit-before-ready.cfg: AdmittedOnlyWhenChecksReady
+\* must fail.
+ChecksAllowAdmitAlways(w) == TRUE
+
+\* An eviction keeps the check states.
+\* MCLifecycle.broken-eviction-keeps-checks.cfg: EvictionResetsChecks must
+\* fail.
+ChecksKeptOnEviction(w) == checks[w]
+
+\* The Workload reconciler never evicts for a Retry check.
+\* MCLifecycle.broken-retry-never-evicts.cfg: RetryEvictsWorkload must
+\* fail.
+RetryEvictsNever(w) == FALSE
+
+\* The Workload reconciler never deactivates for a Rejected check.
+\* MCLifecycle.broken-reject-never-deactivates.cfg: RejectedDeactivates
+\* must fail.
+RejectDeactivatesNever(w) == FALSE
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -183,6 +210,28 @@ NoReleaseWithoutEviction ==
     [][\A w \in Workloads :
           reserved[w] /\ ~reserved'[w] /\ ~finished'[w] =>
               evicted[w] \/ deleting[w]]_vars
+
+\* The Workload reconciler evicts a Workload for a Retry check. An action
+\* property: the step from a state with a Retry check to an evicted
+\* Workload.
+NoEvictionOnRetry ==
+    [][\A w \in Workloads : ~(~evicted[w] /\ evicted'[w] /\ HasRetry(w))]_vars
+
+\* The Workload reconciler deactivates a Workload for a Rejected check.
+NoDeactivationOnReject ==
+    [][\A w \in Workloads : ~(active[w] /\ ~active'[w] /\ HasRejected(w))]_vars
+
+\* The reservation write sets Admitted, because the checks of the Workload
+\* are still Ready from an earlier reservation (the release of
+\* UnreserveOnQueueStop does not set the checks to Pending).
+NoAdmitAtReservation ==
+    [][\A w \in Workloads : ~(~reserved[w] /\ reserved'[w] /\ admitted'[w])]_vars
+
+\* A check controller set Retry after the eviction set the checks to
+\* Pending, and the job reconciler released the quota: the Workload
+\* reconciler must set the checks to Pending again (ResetRetryChecks).
+NoRetryAfterRelease ==
+    ~\E w \in Workloads : evicted[w] /\ ~reserved[w] /\ HasRetry(w)
 
 -----------------------------------------------------------------------------
 (* Inductive check *)

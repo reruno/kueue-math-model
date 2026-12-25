@@ -66,7 +66,10 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
       # status.active = 0 (StopWaitsForPods = FALSE).
       if (c["WorkloadDeletion"] != "FALSE" && c["StopWaitsForPods"] != "TRUE") f = f " 8"
       if (c["CQDeletion"] != "FALSE" && ov["CQAcceptsAssume"] != "CQAcceptsAssumeIfActive") f = f " 9"
-      if (c["WaitForPodsReady"] != "FALSE" && ov["PreemptDT"] != "PreemptKeepsDT") f = f " 10"
+      # 10 needs a DeactivationTarget: WaitForPodsReady, or a Rejected
+      # check (tracked check states, CheckNames).
+      if ((c["WaitForPodsReady"] != "FALSE" || ov["CheckNames"] != "") &&
+          ov["PreemptDT"] != "PreemptKeepsDT") f = f " 10"
       # 11 in ElasticJob with PartialScaleUp: the job reconciler also reads
       # minCount from its copy (JobCopyMin).
       if (ov["JobCopy"] != "JobReadsCurrent" ||
@@ -74,6 +77,12 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
       if (ov["PreemptApplies"] != "PreemptAppliesIfNotFinished") f = f " 12"
       if (ov["PreemptAdmitted"] != "PreemptKeepsAdmitted") f = f " 13"
       if (ov["PreemptAppliesToReleased"] != "PreemptAppliesIfReserved") f = f " 14"
+      # 15 to 18 need the tracked check states (CheckNames).
+      if (ov["CheckNames"] != "" && ov["NoFitChecks"] != "NoFitKeepsChecks") f = f " 15"
+      if (ov["CheckNames"] != "" && ov["PatchChecks"] != "PatchKeepsChecks") f = f " 16"
+      if (ov["CheckNames"] != "" &&
+          ov["InadmissibleStays"] != "InadmissibleLeavesOnCheckReset") f = f " 17"
+      if (ov["CheckNames"] != "" && ov["NoFitDT"] != "NoFitKeepsDT") f = f " 18"
       # The findings of ConcurrentAdmission (CA1 to CA5). They have their
       # own spec, so the findings of Controllers do not apply. CA4 and CA5
       # need AdmissionChecks. Another variant of ParentHolds is a broken

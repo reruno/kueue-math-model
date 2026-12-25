@@ -655,7 +655,8 @@ Contract == INSTANCE Lifecycle WITH
     admitted         <- reserved,
     deleting         <- [w \in W |-> FALSE],
     created          <- [w \in W |-> TRUE],
-    replFor          <- [w \in W |-> "none"]
+    replFor          <- [w \in W |-> "none"],
+    checks           <- [w \in W |-> [c \in {} |-> "Pending"]]
 
 ContractSpec == Contract!RefinementSpec
 

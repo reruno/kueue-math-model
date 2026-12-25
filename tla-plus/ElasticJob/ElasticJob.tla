@@ -520,7 +520,7 @@ ElasticPop(w) ==
     LET r == replFor[w] IN
     /\ ~finishing[w] /\ ~inflight[w]
     /\ \/ Pop(w)
-       \/ NewHead(w) /\ PartialFits(w) /\ PopAs(w, PartialCount(w))
+       \/ NominationHead(w) /\ PartialFits(w) /\ PopAs(w, PartialCount(w))
     /\ replTarget' = [replTarget EXCEPT ![w] =
                         IF ReplacedInSnapshot(w)
                         THEN {[slot |-> r, obj |-> CacheCopy(r),
@@ -533,7 +533,7 @@ ElasticPop(w) ==
 \* RejectNoFit of Controllers has the @code fields.
 \* @code: pkg/scheduler.Scheduler.computeAssignmentPlan
 ElasticRejectNoFit(w) ==
-    /\ NewHead(w) /\ ~PartialFits(w)
+    /\ NominationHead(w) /\ ~PartialFits(w)
     /\ RejectNoFit(w)
     /\ UNCHANGED elasticVars
 
@@ -586,7 +586,7 @@ FinishReplaced(w) ==
        THEN UNCHANGED <<wlVars, stale, hist>>
        ELSE /\ finished' = [finished EXCEPT ![r] = TRUE]
             /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                           deleting, gone, dt, created, replFor>>
+                           deleting, gone, dt, checks, created, replFor>>
             /\ MarkWrite(r)
     /\ finishing'  = [finishing  EXCEPT ![w] = FALSE]
     /\ replTarget' = [replTarget EXCEPT ![w] = {}]
@@ -620,7 +620,7 @@ NormalizeFinish(w) ==
     /\ StrictWrite(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, gone, dt, created, replFor>>
+                   deleting, gone, dt, checks, created, replFor>>
     /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, elasticVars>>
     /\ MarkWrite(w)
 
@@ -644,7 +644,7 @@ ResizeSlice ==
     /\ count'    = [count    EXCEPT ![w] = parallelism[EJ]]
     /\ minCount' = [minCount EXCEPT ![w] = ResizedMin(w, parallelism[EJ])]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, gone, dt, created, replFor>>
+                   deleting, gone, dt, checks, created, replFor>>
     /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, genCurrent, probeLvl, seenMin,
                    replTarget, finishing, scales>>
     /\ MarkWrite(w)
@@ -678,7 +678,7 @@ CreateSlice ==
                /\ probeLvl'   = [probeLvl   EXCEPT ![w] = l]
                /\ minCount'   = [minCount   EXCEPT ![w] = NewMinCount(n)]
         /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                       deleting, gone, dt>>
+                       deleting, gone, dt, checks>>
         /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, seenMin, replTarget, finishing,
                        scales>>
         /\ MarkWrite(w)
@@ -722,7 +722,7 @@ Scale ==
     /\ genCurrent' = [w \in Workloads |-> FALSE]
     /\ scales'     = scales + 1
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, gone, dt, created, replFor>>
+                   finished, deleting, gone, dt, checks, created, replFor>>
     /\ UNCHANGED <<stopping, statusActive, terminating, schedVars, seen, stale, hist, cqVars,
                    gated, probeLvl, minCount, seenMin, replTarget, finishing>>
 

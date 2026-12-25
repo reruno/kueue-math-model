@@ -116,6 +116,32 @@
 (*      removed it because the queue stopped (UnreserveOnQueueStop).       *)
 (*      Override: PreemptAppliesIfReserved. Configuration:                 *)
 (*      finding-preempt-after-queue-stop.                                  *)
+(*  15. NoFitChecks: with the tracked check states, the status write of a  *)
+(*      Workload that the scheduler did not nominate writes the check      *)
+(*      states of its stale copy. The Workload reconciler set a Retry      *)
+(*      check to Pending after the copy; the write sets it to Retry again. *)
+(*      It breaks ContractSpec (only a check controller sets a state other *)
+(*      than Pending). Override: NoFitKeepsChecks. Configuration:          *)
+(*      finding-nofit-restores-retry.                                      *)
+(*  16. PatchChecks: with the tracked check states, the admission patch    *)
+(*      writes the check states of the copy that the scheduler popped.     *)
+(*      After a deactivation and a reactivation set the checks to Pending, *)
+(*      a late patch writes the Ready checks of the copy again and sets    *)
+(*      Admitted. It breaks ContractSpec (the reservation write admits     *)
+(*      only if the current checks are Ready). Override: PatchKeepsChecks. *)
+(*      Configuration: finding-patch-restores-ready.                       *)
+(*  17. InadmissibleStays: with the tracked check states, the reset of a   *)
+(*      Retry check does not move the Workload out of the inadmissible     *)
+(*      list, where the scheduler put it because of the Retry check. It    *)
+(*      breaks InadmissibleRetried. Override:                              *)
+(*      InadmissibleLeavesOnCheckReset. Configuration:                     *)
+(*      finding-retry-stays-inadmissible.                                  *)
+(*  18. NoFitDT: with the tracked check states, the status write of a     *)
+(*      Workload that the scheduler did not nominate removes the           *)
+(*      DeactivationTarget that the Workload reconciler set after the copy *)
+(*      for a Rejected check. It breaks the model rule                     *)
+(*      DeactivationTargetKept. Override: NoFitKeepsDT. Configuration:     *)
+(*      finding-nofit-removes-target.                                      *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors, so TLC can miss an issue):    *)
 (*   1. Admission patches: more than one patch of a Workload can be in     *)
@@ -145,8 +171,21 @@
 (*      on by default): the scheduling hash of a Workload is its count and *)
 (*      its annotation replacement-for (Hash). The other fields of the     *)
 (*      hash are the same for all Workloads in this scope.                 *)
-(*   4. The model does not track the AdmissionCheck states. See            *)
-(*      WriteReservation.                                                  *)
+(*   4. The AdmissionCheck states: by default (CheckNames = {} in          *)
+(*      Lifecycle), the model does not track them, and the reservation     *)
+(*      write never sets Admitted (see WriteReservation). The              *)
+(*      configurations check-states-* track one or two checks             *)
+(*      (CheckNames <- [Lifecycle] OneCheck). A generic check controller   *)
+(*      sets any state of a reserved Workload (SetCheckState). Still       *)
+(*      limits: the requeue backoff of a Retry check (requeueAfterSeconds, *)
+(*      RequeueAt) is not modeled, so the model shows the immediate        *)
+(*      requeue only. The checks of a ClusterQueue do not change           *)
+(*      (reconcileSyncAdmissionChecks), and the onFlavors filter is not    *)
+(*      modeled. The built-in check controllers (ProvisioningRequest,      *)
+(*      MultiKueue) are not modeled. The admission gate annotation         *)
+(*      (AdmissionGatedBy) is not modeled. ElasticJob, TAS, Preemption,    *)
+(*      Scheduler and ConcurrentAdmission use the abstract check states.   *)
+(*      The inductive check with the tracked states uses one Workload.     *)
 (*   5. With TerminatingPods, the Pods that a suspended Job deletes in the *)
 (*      step JobComplete do not terminate first (as in Lifecycle, the step *)
 (*      deletes them and completes the Job).                               *)
@@ -251,7 +290,9 @@ CONSTANTS
     Workloads,        \* The Workloads. Each one belongs to its own Job.
     Quota,            \* The nominal quota of the ClusterQueue, in Pods.
     MaxCount,         \* The largest Pod count of one Workload.
-    AdmissionChecks,  \* TRUE if the ClusterQueue has AdmissionChecks.
+    AdmissionChecks,  \* TRUE if the ClusterQueue has AdmissionChecks. A
+                      \* configuration that tracks their states replaces
+                      \* CheckNames of Lifecycle (see Checks).
     PatchErrors,      \* TRUE if the admission patch can fail, and the API
                       \* server did not commit it.
     AmbiguousErrors,  \* TRUE if the admission patch can return an error
@@ -304,14 +345,6 @@ CacheStates == {"none", "assumed", "synced"}
 CQObjStates == {"live", "deleting", "gone"}
 CQMemStates == {"active", "terminating", "none"}
 
-\* The fields of one Workload object that a copy holds (see Obj).
-CopyType ==
-    [active: BOOLEAN, reserved: BOOLEAN, admitted: BOOLEAN, evicted: BOOLEAN,
-     finished: BOOLEAN,
-     deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
-     gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
-     dt: IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE},
-     count: 0..MaxCount, admission: 0..MaxCount, created: BOOLEAN]
 
 VARIABLES
     \* The Workload object in the API server (see Lifecycle).
@@ -332,6 +365,9 @@ VARIABLES
     replFor,       \* replFor[w]: the annotation
                    \* kueue.x-k8s.io/workload-slice-replacement-for (see
                    \* Lifecycle).
+    checks,        \* checks[w][c]: the state of the AdmissionCheck c in
+                   \* status.admissionChecks (see Lifecycle). The function
+                   \* is empty if the model does not track the states.
     \* The Job object j (see Lifecycle!Jobs).
     \* @writes: api batch/Job
     suspended,     \* suspended[j]: spec.suspend of the Job.
@@ -393,8 +429,10 @@ VARIABLES
     \* @writes: none: the model tracks the admission patch that the
     \*       goroutine of Scheduler.admit sends.
     inflight,      \* inflight[w]: the last admission patch of w is in
-                   \* flight. Its copy is copyDT[w] and copyCount[w].
-    older,         \* older[w]: the copies (DeactivationTarget) of the older
+                   \* flight. Its copy is copyDT[w], copyCount[w] and
+                   \* copyChecks[w].
+    older,         \* older[w]: the copies (PatchCopyType: DeactivationTarget
+                   \* and the check states) of the older
                    \* admission patches of w that are still in flight. A
                    \* patch becomes older when the scheduler pops w again
                    \* while it is in flight (Pop): then the cache has no
@@ -412,6 +450,10 @@ VARIABLES
                    \* the assumed cache entry use it. It stays after the
                    \* patch, because the assumed entry stays until the
                    \* event handler replaces it.
+    copyChecks,    \* copyChecks[w]: the check states in the copy of w that
+                   \* the scheduler popped (Pop). The admission patch writes
+                   \* them. PendingChecks if the scheduler holds no copy of
+                   \* w, as for copyDT.
     \* The store preemptionExpectations of the preemptor:
     \* @writes: call pkg/util/expectations.Store.ExpectUIDs
     \* @writes: call pkg/util/expectations.Store.ObservedUID
@@ -457,10 +499,11 @@ VARIABLES
                    \*   removed it).
 
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
-              deleting, gone, dt, created, replFor>>
+              deleting, gone, dt, created, replFor, checks>>
 jobVars   == <<suspended, stopping, running, jobDone, statusActive, terminating,
               parallelism>>
-schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, preemptExpected>>
+schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
+              preemptExpected>>
 cqVars    == <<cqObj, cqMem>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, hist, cqVars>>
 
@@ -472,6 +515,33 @@ codeVars  == <<gone, dt, stopping, statusActive, terminating, schedVars, seen, c
 \* The contract. All its constants and variables have the same names here,
 \* so the refinement mapping is the identity on them.
 Contract == INSTANCE Lifecycle
+
+\* The AdmissionChecks whose states the model tracks (see Lifecycle!CheckNames).
+\* {} if the configuration uses the abstract check states of the
+\* contract (the default).
+Checks        == Contract!Checks
+CheckStates   == Contract!CheckStates
+TracksChecks  == Contract!TracksChecks
+PendingChecks == Contract!PendingChecks
+
+\* DeactivationTarget can be set: by a PodsReady timeout
+\* (WaitForPodsReady), or for a Rejected check (TracksChecks).
+DTPossible == WaitForPodsReady \/ TracksChecks
+
+\* The fields of one Workload object that a copy holds (see Obj).
+CopyType ==
+    [active: BOOLEAN, reserved: BOOLEAN, admitted: BOOLEAN, evicted: BOOLEAN,
+     finished: BOOLEAN,
+     deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
+     gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
+     dt: IF DTPossible THEN BOOLEAN ELSE {FALSE},
+     count: 0..MaxCount, admission: 0..MaxCount, created: BOOLEAN,
+     checks: [Checks -> CheckStates]]
+
+\* The copy of the scheduler for one admission patch: DeactivationTarget
+\* and the check states of the copy that the scheduler popped.
+PatchCopyType ==
+    [dt: IF DTPossible THEN BOOLEAN ELSE {FALSE}, checks: [Checks -> CheckStates]]
 
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)
@@ -510,7 +580,8 @@ Obj(w) ==
     [active |-> active[w], reserved |-> reserved[w], admitted |-> admitted[w],
      evicted |-> evicted[w], finished |-> finished[w],
      deleting |-> deleting[w], gone |-> gone[w], dt |-> dt[w],
-     count |-> count[w], admission |-> admission[w], created |-> created[w]]
+     count |-> count[w], admission |-> admission[w], created |-> created[w],
+     checks |-> checks[w]]
 
 \* The informer delivered the current object of w to the event handler.
 \* Else a write to w is not handled yet: the event handler gets the update
@@ -702,6 +773,20 @@ Hash(c, w) == <<c.count, replFor[w]>>
 \* All hashes.
 Hashes == (0..MaxCount) \X (Workloads \cup {NoSlice})
 
+\* A change of the check states does not move an inadmissible Workload
+\* back to the heap: admissibilityStatusChanged does not examine
+\* status.admissionChecks.
+\* Open finding 17: the scheduler does not nominate the copy of an
+\* evicted Workload with a Retry check, and puts the Workload in the
+\* inadmissible list (RejectFailedChecks). The Workload reconciler sets
+\* the check to Pending (ResetRetryChecks). Without a requeue backoff
+\* (requeueAfterSeconds), no other status field changes, so the Workload
+\* stays in the inadmissible list until an event of another Workload or
+\* of the ClusterQueue moves it back. It breaks InadmissibleRetried.
+\* Override: InadmissibleLeavesOnCheckReset.
+\* @code: pkg/cache/queue.admissibilityStatusChanged
+InadmissibleStays(w, n) == TRUE
+
 \* The queue entry of w after the event handler handles the update from
 \* seen[w] to Obj(w). The queue does not push a Workload that the
 \* scheduler checked out. An inadmissible Workload stays inadmissible if
@@ -724,7 +809,7 @@ QueueAfterEvent(w) ==
     ELSE IF ~(CopyAdmissible(n) /\ n.created) THEN "none"
     ELSE IF queue[w] = "out" THEN "out"
     ELSE IF queue[w] = "inadm" /\ CopyPending(seen[w])
-            /\ seen[w].evicted = n.evicted THEN "inadm"
+            /\ seen[w].evicted = n.evicted /\ InadmissibleStays(w, n) THEN "inadm"
     ELSE IF queue[w] # "heap" /\ Hash(n, w) \in bulkMoved THEN "inadm"
     ELSE "heap"
 
@@ -926,6 +1011,14 @@ HeadOfActiveCQ(w) == queue[w] = "heap" /\ cqMem = "active" /\ NoCycleInProgress
 \* (dropIfAlreadyAccounted).
 NewHead(w) == HeadOfActiveCQ(w) /\ cache[w] = "none"
 
+\* The copy of w has a Retry or a Rejected check. The scheduler does not
+\* nominate such a Workload (RejectFailedChecks).
+\* @code: pkg/scheduler.Scheduler.nominateWorkload
+CopyChecksFailed(w) == \E c \in Checks : seen[w].checks[c] \in {"Retry", "Rejected"}
+
+\* The new head w can get a flavor assignment: Pop or RejectNoFit follows.
+NominationHead(w) == NewHead(w) /\ ~CopyChecksFailed(w)
+
 \* The cache accepts the assumed Workload if it has the ClusterQueue. It
 \* does not examine the status of the ClusterQueue, so it also accepts a
 \* Workload into a terminating ClusterQueue.
@@ -956,10 +1049,12 @@ CQFinalizerFree == \A v \in Workloads : cache[v] = "none"
 \* Note: assumeWorkload adds cacheWl, a copy of e.Obj after prepareWorkload.
 CacheCopy(w) ==
     IF cache[w] = "assumed"
-    THEN [seen[w] EXCEPT !.reserved = TRUE, !.admitted = ~AdmissionChecks,
+    THEN [seen[w] EXCEPT !.reserved = TRUE,
+                         !.admitted = Contract!ReserveAdmitsWith(copyChecks[w]),
                          !.evicted = FALSE, !.finished = FALSE,
                          !.dt = copyDT[w], !.count = copyCount[w],
-                         !.admission = copyCount[w], !.created = TRUE]
+                         !.admission = copyCount[w], !.created = TRUE,
+                         !.checks = copyChecks[w]]
     ELSE seen[w]
 
 \* The DeactivationTarget value that the eviction write of the preemptor
@@ -980,6 +1075,13 @@ CacheCopy(w) ==
 \*       model_findings_test.go (envtest, the eviction apply held).
 \* Open finding 10: DeactivationTargetKept. Override: PreemptKeepsDT.
 PreemptDT(w) == CacheCopy(w).dt
+
+\* The check states that the eviction of the preemptor writes. Evict
+\* calls prepareForEviction, which sets all checks of the copy to Pending
+\* (ResetChecksOnEviction), and the apply writes the check states of the
+\* copy. It is a separate operator, so that
+\* MCControllers.broken-preempt-keeps-checks.cfg can replace it.
+PreemptChecks(w) == PendingChecks
 
 \* The eviction write of the preemptor applies to the current Workload,
 \* also when the Workload finished after the copy. The apply has the
@@ -1086,6 +1188,7 @@ Init ==
     /\ dt           = [w \in Workloads |-> FALSE]
     /\ created      = [w \in Workloads |-> Contract!CreatedAtStart(w)]
     /\ replFor      = [w \in Workloads |-> NoSlice]
+    /\ checks       = [w \in Workloads |-> PendingChecks]
     /\ suspended    = [j \in Jobs |-> TRUE]
     /\ stopping     = [j \in Jobs |-> FALSE]
     /\ running      = [j \in Jobs |-> 0]
@@ -1100,6 +1203,7 @@ Init ==
     /\ older        = [w \in Workloads |-> {}]
     /\ copyDT       = [w \in Workloads |-> FALSE]
     /\ copyCount    = count
+    /\ copyChecks   = [w \in Workloads |-> PendingChecks]
     /\ preemptExpected = [w \in Workloads |-> FALSE]
     /\ seen         = [w \in Workloads |-> Obj(w)]
     /\ stale        = [w \in Workloads |-> FALSE]
@@ -1110,6 +1214,9 @@ Init ==
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
 
+\* The copy of the last admission patch of w (PatchCopyType).
+PatchCopy(w) == [dt |-> copyDT[w], checks |-> copyChecks[w]]
+
 \* The writes of Pop (below), with the Pod count n in the assignment of w.
 \* Pop uses the count of the copy. ElasticJob also pops a slot with a
 \* smaller count (the partial scale-up).
@@ -1117,10 +1224,11 @@ Init ==
 \* @code: pkg/cache/queue.Manager.heads
 PopAs(w, n) ==
     /\ queue'     = [queue     EXCEPT ![w] = "nom"]
-    /\ older'     = [older     EXCEPT ![w] = IF inflight[w] THEN @ \cup {copyDT[w]} ELSE @]
+    /\ older'     = [older     EXCEPT ![w] = IF inflight[w] THEN @ \cup {PatchCopy(w)} ELSE @]
     /\ inflight'  = [inflight  EXCEPT ![w] = FALSE]
     /\ copyDT'    = [copyDT    EXCEPT ![w] = seen[w].dt]
     /\ copyCount' = [copyCount EXCEPT ![w] = n]
+    /\ copyChecks' = [copyChecks EXCEPT ![w] = seen[w].checks]
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, preemptExpected, seen, stale, hist, cqVars>>
 
 \* The scheduler pops w, takes the snapshot, and w fits in the snapshot of
@@ -1132,7 +1240,7 @@ PopAs(w, n) ==
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/cache/queue.Manager.heads
 \* Note: the guard HeadOfActiveCQ has the other functions.
-Pop(w) == NewHead(w) /\ FitsSnapshot(w) /\ PopAs(w, seen[w].count)
+Pop(w) == NominationHead(w) /\ FitsSnapshot(w) /\ PopAs(w, seen[w].count)
 
 \* The scheduler assumes the popped w in the cache, if the cache accepts it
 \* (CQAcceptsAssume). It starts the admission patch in a goroutine. The
@@ -1147,7 +1255,7 @@ Assume(w) ==
     /\ queue'    = [queue    EXCEPT ![w] = "out"]
     /\ cache'    = [cache    EXCEPT ![w] = "assumed"]
     /\ inflight' = [inflight EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, older, copyDT, copyCount, preemptExpected, seen,
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, older, copyDT, copyCount, copyChecks, preemptExpected, seen,
                    stale, hist, cqVars>>
 
 \* The cache does not accept the popped w, because the ClusterQueue is
@@ -1164,6 +1272,7 @@ AssumeFails(w) ==
     /\ queue[w] = "nom" /\ ~CQAcceptsAssume
     /\ queue' = [queue EXCEPT ![w] = RequeueAfterFail(w)]
     /\ copyDT' = [copyDT EXCEPT ![w] = FALSE]
+    /\ copyChecks' = [copyChecks EXCEPT ![w] = PendingChecks]
     /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyCount, preemptExpected,
                    seen, stale, hist, cqVars>>
 
@@ -1173,7 +1282,7 @@ AssumeFails(w) ==
 DropAccounted(w) ==
     /\ HeadOfActiveCQ(w) /\ cache[w] # "none"
     /\ queue' = [queue EXCEPT ![w] = "none"]
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyDT, copyCount,
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
                    preemptExpected, seen, stale, hist, cqVars>>
 
 \* The NoFit write applies if the Workload exists. It has no
@@ -1183,12 +1292,54 @@ DropAccounted(w) ==
 \* Override: NoFitWriteAppliesIfNotFinished.
 NoFitWriteApplies(w) == ~gone[w]
 
+\* The check states that the status write of a Workload that the
+\* scheduler did not nominate writes: the states of the copy of the
+\* scheduler (prepareWorkloadPatch adds admissionChecksStatusPatch to each
+\* apply of the field manager kueue-admission, with ForceOwnership).
+\* Open finding 15: after the immediate requeue of a released Workload
+\* with a Retry check, the scheduler pops the copy with Retry and does not
+\* nominate it (RejectFailedChecks). Before the write, the Workload
+\* reconciler sets the check to Pending (ResetRetryChecks). The write
+\* sets it to Retry again, so the Workload reconciler resets it again and
+\* counts one more retry (RetryCount). Override: NoFitKeepsChecks.
+\* @code: pkg/workload/patching.prepareWorkloadPatch
+\* @code: pkg/workload/patching.admissionChecksStatusPatch
+NoFitChecks(w) == seen[w].checks
+
+\* DeactivationTarget in the status write of a Workload that the
+\* scheduler did not nominate: the condition of the copy. The field
+\* manager kueue-admission owns the condition (SetDeactivationTarget is
+\* also its write), so an apply without it removes it.
+\* Open finding 18: the Workload reconciler sets DeactivationTarget on an
+\* evicted Workload without a reservation for a Rejected check
+\* (TargetOnReject). Before the informer delivers the write, the
+\* scheduler pops the older copy (RejectFailedChecks). Its write removes
+\* DeactivationTarget, and the Workload stays active. It breaks the model
+\* rule DeactivationTargetKept. Override: NoFitKeepsDT.
+\* @code: pkg/workload/patching.admissionStatusPatch
+NoFitDT(w) == seen[w].dt
+
+\* The status write of a Workload that the scheduler did not nominate
+\* (see RejectNoFit).
+WriteNotNominated(w) ==
+    /\ IF ~NoFitWriteApplies(w)
+       THEN UNCHANGED wlVars
+       ELSE /\ Contract!ClearReservation(w)
+            /\ evicted'   = [evicted   EXCEPT ![w] = seen[w].evicted]
+            /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
+            /\ dt'        = [dt        EXCEPT ![w] = NoFitDT(w)]
+            /\ checks'    = [checks    EXCEPT ![w] = NoFitChecks(w)]
+            /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
+    /\ UNCHANGED <<jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected, seen, cqVars>>
+    /\ MarkWrite(w)
+
 \* The scheduler pops w, and w does not fit in the snapshot (NoFit). The
 \* scheduler requeues w to the inadmissible list, then writes the status
 \* from its queue copy (seen): QuotaReserved=False, no status.admission,
-\* Admitted=False, and the other admission conditions of the copy
-\* (Evicted, Finished, DeactivationTarget). The write is an SSA without a
-\* resourceVersion, so it applies also when the copy is stale:
+\* Admitted=False, the other admission conditions of the copy (Evicted,
+\* Finished, DeactivationTarget), and the check states of the copy. The
+\* write is an SSA without a resourceVersion, so it applies also when the
+\* copy is stale:
 \*   - In the correct configurations, a Workload in the heap without a
 \*     cache entry is pending, and its copy has the same conditions, so
 \*     the write changes no fact.
@@ -1207,6 +1358,7 @@ NoFitWriteApplies(w) == ~gone[w]
 \* @code: pkg/workload/patching.patchStatus
 \* @code: pkg/workload.UnsetQuotaReservationWithCondition
 \* @code: pkg/workload/patching.admissionStatusPatch
+\* @code: pkg/workload/patching.admissionChecksStatusPatch
 \* Note: processEntry takes this branch for mode == NoFit.
 \*       requeueAndUpdate examines skipStatusUpdate, then calls
 \*       PatchAdmissionStatus with WithLooseOnApply. patchStatus does not
@@ -1215,43 +1367,77 @@ NoFitWriteApplies(w) == ~gone[w]
 \*       (pkg/scheduler/model_findings_test.go): on a real kube-apiserver
 \*       (envtest), the write removes the committed status.admission.
 RejectNoFit(w) ==
-    /\ NewHead(w)
+    /\ NominationHead(w)
     /\ ~FitsSnapshot(w)
     /\ queue' = QueueAfterNoFit(w)
     /\ bulkMoved' = BulkAfterNoFit(w)
-    /\ IF ~NoFitWriteApplies(w)
-       THEN UNCHANGED wlVars
-       ELSE /\ Contract!ClearReservation(w)
-            /\ evicted'   = [evicted   EXCEPT ![w] = seen[w].evicted]
-            /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
-            /\ dt'        = [dt        EXCEPT ![w] = seen[w].dt]
-            /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
-    /\ UNCHANGED <<jobVars, cache, inflight, older, copyDT, copyCount, preemptExpected, seen, cqVars>>
-    /\ MarkWrite(w)
+    /\ WriteNotNominated(w)
+
+\* The scheduler pops w, and the copy of w has a Retry or a Rejected check
+\* (CopyChecksFailed). The scheduler does not nominate w ("The workload
+\* has failed admission checks"). It requeues w with the reason Generic:
+\* w goes to the inadmissible list, without a bulk move of the Workloads
+\* with the same hash. Then it writes the status from its copy, as for
+\* RejectNoFit: the write also writes the check states of the copy.
+\* @code: pkg/scheduler.Scheduler.nominateWorkload
+\* @code: pkg/workload.HasRetryChecks
+\* @code: pkg/workload.HasRejectedChecks
+\* @code: pkg/scheduler.Scheduler.requeueAndUpdate
+\* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
+\* Note: requeueIfNotPresent bulk-moves only for RequeueReasonNoFit and
+\*       RequeueReasonPreemptionNoCandidates.
+RejectFailedChecks(w) ==
+    /\ NewHead(w) /\ CopyChecksFailed(w)
+    /\ queue' = [queue EXCEPT ![w] = RequeueAfterNoFit(w)]
+    /\ UNCHANGED bulkMoved
+    /\ WriteNotNominated(w)
+
+\* The check states that the admission patch writes: the states of the
+\* copy that the scheduler popped (admissionChecksStatusPatch, with
+\* ForceOwnership). The scheduler sets Admitted from the same states.
+\* Open finding 16: a Workload with Ready checks loses its reservation
+\* for a stopped queue (the checks stay Ready). The scheduler pops the
+\* copy with the Ready checks. The user deactivates the Workload, and the
+\* Workload reconciler evicts it and sets the checks to Pending. The user
+\* reactivates it. The admission patch then writes the Ready checks again
+\* and sets Admitted, although no check controller approved the checks
+\* after the reset. Override: PatchKeepsChecks.
+\* @code: pkg/workload/patching.prepareWorkloadPatch
+\* @code: pkg/workload/patching.admissionChecksStatusPatch
+PatchChecks(w, pc) == pc.checks
 
 \* The status write of a quota reservation, from the copy that the
 \* scheduler popped: QuotaReserved, the admission, and Admitted if all
-\* AdmissionChecks are Ready. It clears Evicted (SetQuotaReservation sets
-\* Evicted=False if it was True). The SSA writes all admission conditions
-\* and check states of the copy: DeactivationTarget of the copy (d),
-\* and no Finished (the copy is pending). Kueue sets Admitted=True in the
-\* copy only if all checks of the copy are Ready (prepareWorkload calls
-\* HasAllRequiredChecks). The model does not track the check states (model
-\* limit 4): with AdmissionChecks, the checks of a pending copy are not all
-\* Ready, so the write sets Admitted to False or removes the condition.
-\* The copy has the count n and DeactivationTarget d.
+\* AdmissionChecks of the copy are Ready. It clears Evicted
+\* (SetQuotaReservation sets Evicted=False if it was True). The SSA writes
+\* all admission conditions and the check states of the copy:
+\* DeactivationTarget of the copy, no Finished (the copy is pending), and
+\* the check states of the copy (admissionChecksStatusPatch). The field
+\* manager kueue-admission applies with ForceOwnership, so the apply also
+\* replaces a state that a check controller wrote after the copy. Kueue
+\* sets Admitted=True in the copy only if all checks of the copy are Ready
+\* (prepareWorkload calls HasAllRequiredChecks, then
+\* SyncAdmittedCondition). With the abstract check states (CheckNames =
+\* {}), the checks of a pending copy are not all Ready, so the write sets
+\* Admitted to False or removes the condition. The copy has the count n
+\* and the patch copy pc (PatchCopyType).
 \* @code: pkg/scheduler.Scheduler.prepareWorkload
 \* @code: pkg/workload.SetQuotaReservation
+\* @code: pkg/workload.HasAllRequiredChecks
+\* @code: pkg/workload.SyncAdmittedCondition
 \* @code: pkg/workload/patching.admissionStatusPatch
-WriteReservationOf(w, n, d) ==
-    /\ Contract!SetReservation(w, n)
+\* @code: pkg/workload/patching.admissionChecksStatusPatch
+WriteReservationOf(w, n, pc) ==
+    LET ck == PatchChecks(w, pc) IN
+    /\ Contract!SetReservationAs(w, n, Contract!ReserveAdmitsWith(ck))
     /\ finished'  = [finished  EXCEPT ![w] = FALSE]
-    /\ dt'        = [dt        EXCEPT ![w] = d]
+    /\ dt'        = [dt        EXCEPT ![w] = pc.dt]
+    /\ checks'    = [checks    EXCEPT ![w] = ck]
     /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
 
 \* The reservation write from the copy of the last pop (copyCount,
-\* copyDT).
-WriteReservation(w) == WriteReservationOf(w, copyCount[w], copyDT[w])
+\* copyDT, copyChecks).
+WriteReservation(w) == WriteReservationOf(w, copyCount[w], PatchCopy(w))
 
 \* The parts of the three outcomes of an admission patch (PatchSucceeds,
 \* PatchFails, PatchCommitsWithError).
@@ -1268,6 +1454,7 @@ PatchCommits(w) ==
 EndPatch(w) ==
     /\ inflight' = [inflight EXCEPT ![w] = FALSE]
     /\ copyDT'   = [copyDT   EXCEPT ![w] = FALSE]
+    /\ copyChecks' = [copyChecks EXCEPT ![w] = PendingChecks]
     /\ UNCHANGED <<copyCount, older>>
 
 \* The scheduler gets an error from the patch. It removes the assumed
@@ -1333,7 +1520,7 @@ PatchCommitsWithError(w) ==
     /\ MarkWrite(w)
 
 \* The three outcomes of an older admission patch of w with the copy d
-\* (older). The goroutine of each patch runs on its own. The cache entry
+\* (older, a PatchCopyType record). The goroutine of each patch runs on its own. The cache entry
 \* of an older patch is gone (NewHead), so the cache does not change:
 \* DeleteWorkloadIfUnchanged compares the resourceVersion, and does not
 \* remove the entry of a newer Assume. After an error, the scheduler gives
@@ -1360,7 +1547,7 @@ OlderPatchSucceeds(w, d) ==
     /\ OlderPatchCommits(w, d)
     /\ EndOlderPatch(w, d)
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<jobVars, queue, bulkMoved, cache, inflight, copyDT, copyCount, seen, cqVars>>
+    /\ UNCHANGED <<jobVars, queue, bulkMoved, cache, inflight, copyDT, copyCount, copyChecks, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* An older patch of w fails. The scheduler gives w back to the queue.
@@ -1374,7 +1561,7 @@ OlderPatchFails(w, d) ==
     /\ PatchErrors \/ ~PatchApplies(w) \/ gone[w]
     /\ EndOlderPatch(w, d)
     /\ OlderAfterError(w)
-    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyDT, copyCount,
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, copyDT, copyCount, copyChecks,
                    preemptExpected, seen, stale, hist, cqVars>>
 
 \* An older patch of w commits, but the scheduler gets an error (open
@@ -1387,7 +1574,7 @@ OlderPatchCommitsWithError(w, d) ==
     /\ OlderPatchCommits(w, d)
     /\ EndOlderPatch(w, d)
     /\ OlderAfterError(w)
-    /\ UNCHANGED <<jobVars, bulkMoved, cache, inflight, copyDT, copyCount, preemptExpected,
+    /\ UNCHANGED <<jobVars, bulkMoved, cache, inflight, copyDT, copyCount, copyChecks, preemptExpected,
                    seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1401,8 +1588,9 @@ OlderPatchStep(w) ==
 \* already evicted. The eviction is an SSA of the copy without a
 \* resourceVersion and with ForceOwnership: it writes Evicted=True and
 \* all other admission conditions of the copy (QuotaReserved, Admitted,
-\* Finished, DeactivationTarget) and the admission. So it applies also
-\* when the copy is older than the API server:
+\* Finished, DeactivationTarget) and the admission. It sets all checks to
+\* Pending (prepareForEviction), so the check states of the copy do not
+\* matter. So it applies also when the copy is older than the API server:
 \*   - The copy of an assumed entry has a reservation that the API server
 \*     does not have yet. The patch of w stays in flight, and it later
 \*     writes the reservation again and clears Evicted (open finding 5,
@@ -1438,9 +1626,10 @@ Preempt(w) ==
     /\ evicted'   = [evicted   EXCEPT ![w] = TRUE]
     /\ finished'  = [finished  EXCEPT ![w] = c.finished]
     /\ dt'        = [dt        EXCEPT ![w] = PreemptDT(w)]
+    /\ checks'    = [checks    EXCEPT ![w] = PreemptChecks(w)]
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, deleting, gone, jobVars, queue,
-                   bulkMoved, cache, inflight, older, copyDT, copyCount, seen, cqVars>>
+                   bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The preemptor selects w as a target again, and the cache copy of w is
@@ -1453,7 +1642,7 @@ ObservePreemption(w) ==
     /\ preemptExpected[w]
     /\ cache[w] # "none" /\ ~Covered(w) /\ CacheCopy(w).evicted
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<wlVars, jobVars, queue, bulkMoved, cache, inflight, older, copyDT, copyCount,
+    /\ UNCHANGED <<wlVars, jobVars, queue, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
                    seen, stale, hist, cqVars>>
 
 -----------------------------------------------------------------------------
@@ -1496,7 +1685,7 @@ HandleEvent(w) ==
     /\ bulkMoved' = BulkAfter(RequeuesInadmissible(w))
     /\ preemptExpected' = [preemptExpected EXCEPT ![w] =
                               @ /\ ~EventObservesPreemption(w)]
-    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, cqVars>>
+    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, copyChecks, cqVars>>
 
 \* The watch of the informer fails, and the informer lists the Workloads
 \* again. It delivers only the current object of w: the older objects
@@ -1552,7 +1741,7 @@ RetryInadmissible ==
     /\ (\E v \in Workloads : queue[v] = "inadm") \/ bulkMoved # {}
     /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
     /\ bulkMoved' = {}
-    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, preemptExpected,
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
                    seen, stale, hist, cqVars>>
 
 -----------------------------------------------------------------------------
@@ -1560,18 +1749,26 @@ RetryInadmissible ==
 (* actions of Lifecycle. The Workload reconciler reads seen[w] and writes  *)
 (* with a resourceVersion (StrictWrite).                                   *)
 
+\* The Workload reconciler sets Admitted only if all checks of w are
+\* Ready (HasAllChecksReady). It is a separate operator, so that
+\* MCControllers.broken-admit-checks-not-ready.cfg can replace it.
+AdmitChecksReady(w) == Contract!AllChecksReady(w)
+
+\* The Workload reconciler sets Admitted when all checks of w are Ready.
 \* @code: pkg/controller/core.WorkloadReconciler.syncAdmittedCondition
 \* @code: pkg/workload.SyncAdmittedCondition
+\* @code: pkg/workload.HasAllChecksReady
 \* Note: the guard AdmitsOnlyActive is in WorkloadReconciler.Reconcile.
 \*       syncAdmittedCondition calls PatchAdmissionStatus (strict).
 AdmitAfterChecks(w) ==
     /\ AdmissionChecks
     /\ AdmitsOnlyActive(w)
+    /\ AdmitChecksReady(w)
     /\ reserved[w] /\ ~admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ StrictWrite(w)
     /\ admitted' = [admitted EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, evicted, finished,
-                   deleting, gone, dt, jobVars, schedVars, seen, cqVars>>
+                   deleting, gone, dt, checks, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* A component evicts w with a strict write, for any reason. The
@@ -1585,6 +1782,15 @@ Evict(w) ==
     /\ StrictWrite(w)
     /\ UNCHANGED codeVars
     /\ MarkWrite(w)
+
+\* reconcileQuotaReserved calls reconcileCheckBasedEviction first. It
+\* returns before the queue checks if it sets DeactivationTarget for a
+\* Rejected check of an active w, or if it evicts w for a Retry check.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileQuotaReserved
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileCheckBasedEviction
+NoCheckEviction(w) ==
+    /\ ~(Contract!HasRejected(w) /\ active[w])
+    /\ ~(Contract!HasRetry(w) /\ ~Contract!HasRejected(w) /\ ~evicted[w])
 
 \* The Workload reconciler examines only w when it removes the reservation
 \* of w for a stopped queue. It does not examine the other slots of an
@@ -1610,29 +1816,113 @@ UnreserveAllowed(w) == TRUE
 \*       options (strict).
 UnreserveOnQueueStop(w) ==
     /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
+    /\ NoCheckEviction(w)
     /\ UnreserveAllowed(w)
     /\ StrictWrite(w)
     /\ Contract!ClearReservation(w)
     /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, gone, dt,
-                   jobVars, schedVars, seen, cqVars>>
+                   checks, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The Workload reconciler evicts an inactive Workload. In the same write,
-\* it removes DeactivationTarget. If the Workload is already evicted, it
-\* only removes DeactivationTarget.
+\* it removes DeactivationTarget and sets the checks to Pending. If the
+\* Workload is already evicted, it removes DeactivationTarget, and it sets
+\* the checks to Pending (Lifecycle!ResetChecksOfInactive), so that a
+\* Rejected check does not deactivate the Workload again after a
+\* reactivation.
 \* @code: pkg/controller/core.WorkloadReconciler.reconcileInactive
 \* @code: pkg/workload.Evict
+\* @code: pkg/workload.ResetChecksOnEviction
 \* Note: reconcileInactive removes DeactivationTarget with
 \*       RemoveStatusCondition. It calls Evict with the default options
-\*       (strict), or clientutil.PatchStatus (strict).
+\*       (strict), or clientutil.PatchStatus (strict). Evict calls
+\*       prepareForEviction, which calls ResetChecksOnEviction; the other
+\*       branch calls ResetChecksOnEviction in prepare.
 EvictInactive(w) ==
     /\ ~active[w] /\ ~finished[w]
     /\ ~evicted[w] \/ dt[w]
     /\ StrictWrite(w)
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ dt'      = [dt      EXCEPT ![w] = FALSE]
+    /\ checks'  = [checks  EXCEPT ![w] = PendingChecks]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, finished,
                    deleting, gone, jobVars, schedVars, seen, cqVars>>
+    /\ MarkWrite(w)
+
+\* The controller of the AdmissionCheck c sets the state s of c in the
+\* status of w, with a strict write of its own field manager. It acts
+\* only on a copy with a reservation that is not finished (see
+\* Lifecycle!SetCheckState).
+\* @env: model: the generic controller of an AdmissionCheck writes the
+\*       state of its check in status.admissionChecks. It can be an
+\*       external controller or a built-in one (for example
+\*       ProvisioningRequest). The model does not decide when a check
+\*       becomes Ready, Retry or Rejected.
+\* @code: pkg/workload/patching.SetAdmissionCheckState
+SetCheckState(w, c, s) ==
+    /\ Contract!SetCheckState(w, c, s)
+    /\ StrictWrite(w)
+    /\ UNCHANGED codeVars
+    /\ MarkWrite(w)
+
+\* The Workload reconciler examines DeactivationTarget first: with it,
+\* reconcileActive deactivates w and returns, before the check steps
+\* below. The check steps also skip w after a write that the informer did
+\* not deliver (StrictWrite).
+NoTarget(w) == ~dt[w]
+
+\* The Workload reconciler evicts w (reason AdmissionCheck), because a
+\* check of w is Retry and no check is Rejected. The eviction is strict,
+\* and it sets all checks to Pending (Lifecycle!EvictOnRetry).
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileQuotaReserved
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileCheckBasedEviction
+\* @code: pkg/workload.Evict
+\* @code: pkg/workload.ResetChecksOnEviction
+\* Note: reconcileCheckBasedEviction skips an evicted Workload for Retry
+\*       ("Retry evicts, so skip it while an eviction is already in
+\*       flight"). Evict uses the default options (strict).
+EvictOnRetry(w) ==
+    /\ NoTarget(w)
+    /\ Contract!EvictOnRetry(w)
+    /\ StrictWrite(w)
+    /\ UNCHANGED codeVars
+    /\ MarkWrite(w)
+
+\* The Workload reconciler sets the checks of an evicted w without a
+\* reservation to Pending, because a check controller set Retry after the
+\* eviction. Then it requeues w. The requeue backoff is not modeled (see
+\* "Model limits", 3).
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileBackoff
+\* @code: pkg/workload.ResetChecksOnEviction
+\* Note: reconcileBackoff: "A check can request Retry after eviction has
+\*       already reset the checks". It calls PatchAdmissionStatus
+\*       (strict).
+ResetRetryChecks(w) ==
+    /\ NoTarget(w)
+    /\ Contract!ResetRetryChecks(w)
+    /\ StrictWrite(w)
+    /\ UNCHANGED codeVars
+    /\ MarkWrite(w)
+
+\* The Workload reconciler sets DeactivationTarget (reason
+\* AdmissionCheck) on an active w with a Rejected check: in
+\* reconcileQuotaReserved for a w with a reservation, or in
+\* reconcileBackoff for an evicted w without a reservation. Then
+\* DeactivateByTarget sets spec.active=false. The write is a strict
+\* Server-Side Apply of the field manager kueue-admission. It changes no
+\* fact of the contract.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileCheckBasedEviction
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileBackoff
+\* @code: pkg/workload.SetDeactivationTarget
+\* Note: reconcileCheckBasedEviction: "Rejected is terminal, so it applies
+\*       even mid-eviction". It skips an inactive Workload.
+TargetOnReject(w) ==
+    /\ NoTarget(w) /\ active[w]
+    /\ Contract!RejectDeactivates(w)
+    /\ StrictWrite(w)
+    /\ dt' = [dt EXCEPT ![w] = TRUE]
+    /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, evicted,
+                   finished, deleting, gone, checks, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* @env: user: the user sets spec.active=false. Kueue sets it only for a
@@ -1664,12 +1954,12 @@ TriggerDeactivation(w) ==
     /\ StrictWrite(w)
     /\ dt' = [dt EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, evicted,
-                   finished, deleting, gone, jobVars, schedVars, seen, cqVars>>
+                   finished, deleting, gone, checks, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
-\* The Workload reconciler sees DeactivationTarget and sets
-\* spec.active=false: Lifecycle!Deactivate. The write is a strict merge
-\* patch.
+\* The Workload reconciler sees DeactivationTarget (of a PodsReady timeout
+\* or of a Rejected check) and sets spec.active=false:
+\* Lifecycle!Deactivate. The write is a strict merge patch.
 \* @code: pkg/controller/core.WorkloadReconciler.reconcileActive
 \* Note: reconcileActive examines IsStatusConditionTrue of
 \*       DeactivationTarget, then calls clientutil.Patch (strict).
@@ -1772,7 +2062,7 @@ ReleaseAfterEviction(w) ==
     /\ StrictWrite(w)
     /\ Contract!ClearReservation(w)
     /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, gone, dt,
-                   jobVars, schedVars, seen, cqVars>>
+                   checks, jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* The job reconciler removes the finalizer of a deleted Workload. The API
@@ -1789,8 +2079,8 @@ ReleaseDeleted(w) ==
     /\ StrictWrite(w)
     /\ Contract!ClearReservation(w)
     /\ gone' = [gone EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, dt, jobVars,
-                   schedVars, seen, cqVars>>
+    /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, dt, checks,
+                   jobVars, schedVars, seen, cqVars>>
     /\ MarkWrite(w)
 
 \* For a deleted Workload, the job reconciler takes the branch of
@@ -1850,7 +2140,7 @@ HandleCQDelete ==
     /\ queue' = [w \in Workloads |->
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
     /\ bulkMoved' = {}
-    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, preemptExpected, seen, stale, hist,
+    /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, copyChecks, preemptExpected, seen, stale, hist,
                    cqObj>>
 
 -----------------------------------------------------------------------------
@@ -1932,10 +2222,13 @@ Terminate == Done /\ UNCHANGED vars
 \* The steps that complete an admission patch.
 PatchDone(w) == PatchSucceeds(w) \/ PatchFails(w) \/ PatchCommitsWithError(w)
 
+\* A check of w becomes Ready (a progress step of the check controller).
+CheckReady(w) == \E c \in Checks : SetCheckState(w, c, "Ready")
+
 \* The events that do not disrupt a Workload.
 ProgressStep(w) ==
-    \/ Pop(w) \/ Assume(w) \/ DropAccounted(w) \/ RejectNoFit(w) \/ PatchSucceeds(w)
-    \/ HandleEvent(w) \/ AdmitAfterChecks(w) \/ StartJob(w) \/ PodStart(w)
+    \/ Pop(w) \/ Assume(w) \/ DropAccounted(w) \/ RejectNoFit(w) \/ RejectFailedChecks(w)
+    \/ PatchSucceeds(w) \/ HandleEvent(w) \/ CheckReady(w) \/ AdmitAfterChecks(w) \/ StartJob(w) \/ PodStart(w)
     \/ SyncJobStatus(w) \/ JobComplete(w) \/ MarkFinished(w)
 
 \* The events that disrupt a Workload, and their cleanup steps.
@@ -1947,6 +2240,8 @@ DisruptionStep(w) ==
     \/ StopJob(w) \/ PodStop(w) \/ PodGone(w) \/ ReleaseAfterEviction(w)
     \/ AssumeFails(w) \/ DeleteWorkload(w) \/ ReleaseDeleted(w)
     \/ TriggerDeactivation(w) \/ DeactivateByTarget(w) \/ WatchRelist(w)
+    \/ \E c \in Checks, st \in CheckStates : SetCheckState(w, c, st)
+    \/ EvictOnRetry(w) \/ ResetRetryChecks(w) \/ TargetOnReject(w)
 
 \* The deletion of the ClusterQueue and its cleanup steps.
 CQStep == DeleteCQ \/ ReconcileDeletedCQ \/ HandleCQDelete
@@ -1973,7 +2268,11 @@ FinishCycle(w) == queue[w] = "nom" /\ (Assume(w) \/ AssumeFails(w))
 \* an extension that is off do not make the liveness check slower.
 ExtensionFairness ==
     /\ WorkloadDeletion => \A w \in Workloads : SF_vars(ReleaseDeleted(w))
-    /\ WaitForPodsReady => \A w \in Workloads : SF_vars(DeactivateByTarget(w))
+    /\ DTPossible => \A w \in Workloads : SF_vars(DeactivateByTarget(w))
+    /\ TracksChecks =>
+           \A w \in Workloads :
+               /\ SF_vars(EvictOnRetry(w))
+               /\ SF_vars(TargetOnReject(w))
     /\ CQDeletion =>
            /\ WF_vars(ReconcileDeletedCQ)
            /\ WF_vars(HandleCQDelete)
@@ -2038,6 +2337,8 @@ ContractDeletionFreesQuota      == Contract!DeletionFreesQuota
 ContractProgress                == Contract!Progress
 ContractSliceChainSound         == Contract!SliceChainSound
 ContractSafeRetirement          == Contract!SafeRetirement
+ContractAdmittedOnlyWhenChecksReady == Contract!AdmittedOnlyWhenChecksReady
+ContractEvictionResetsChecks    == Contract!EvictionResetsChecks
 
 -----------------------------------------------------------------------------
 (* Invariants of the controllers                                           *)
@@ -2052,7 +2353,8 @@ TypeOK ==
     /\ finished     \in [Workloads -> BOOLEAN]
     /\ deleting     \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
     /\ gone         \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
-    /\ dt           \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+    /\ dt           \in [Workloads -> IF DTPossible THEN BOOLEAN ELSE {FALSE}]
+    /\ checks       \in [Workloads -> [Checks -> CheckStates]]
     /\ suspended    \in [Jobs -> BOOLEAN]
     /\ stopping     \in [Jobs -> IF StopWaitsForPods THEN BOOLEAN ELSE {FALSE}]
     /\ running      \in [Jobs -> 0..MaxCount]
@@ -2063,8 +2365,9 @@ TypeOK ==
     /\ bulkMoved    \subseteq Hashes
     /\ cache        \in [Workloads -> CacheStates]
     /\ inflight     \in [Workloads -> BOOLEAN]
-    /\ older        \in [Workloads -> SUBSET (IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE})]
-    /\ copyDT       \in [Workloads -> IF WaitForPodsReady THEN BOOLEAN ELSE {FALSE}]
+    /\ older        \in [Workloads -> SUBSET PatchCopyType]
+    /\ copyDT       \in [Workloads -> IF DTPossible THEN BOOLEAN ELSE {FALSE}]
+    /\ copyChecks   \in [Workloads -> [Checks -> CheckStates]]
     /\ copyCount    \in [Workloads -> 0..MaxCount]
     /\ preemptExpected \in [Workloads -> BOOLEAN]
     /\ seen         \in [Workloads -> CopyType]
@@ -2141,6 +2444,7 @@ Local(w) ==
      terminating |-> terminating[w],
      queue |-> queue[w], cache |-> cache[w], inflight |-> inflight[w],
      copyDT |-> copyDT[w], preemptExpected |-> preemptExpected[w],
+     checks |-> checks[w], copyChecks |-> copyChecks[w],
      seen |-> seen[w], stale |-> stale[w]]
 
 \* The object of a record r like Local(w), as Obj(w).
@@ -2148,7 +2452,7 @@ RecObj(r) ==
     [active |-> r.active, reserved |-> r.reserved, admitted |-> r.admitted,
      evicted |-> r.evicted, finished |-> r.finished, deleting |-> r.deleting,
      gone |-> r.gone, dt |-> r.dt, count |-> r.count,
-     admission |-> r.admission, created |-> r.created]
+     admission |-> r.admission, created |-> r.created, checks |-> r.checks]
 
 \* The lemma "the cache charges every Workload whose informer copy has a
 \* reservation" for one Workload. r is a record like Local(w). With the
@@ -2198,7 +2502,7 @@ LocalLemmas(r) ==
     \* The deletion and DeactivationTarget.
     /\ WorkloadDeletion \/ (~r.deleting /\ ~r.gone)
     /\ r.gone => r.deleting /\ pending
-    /\ WaitForPodsReady \/ (~r.dt /\ ~r.copyDT)
+    /\ DTPossible \/ (~r.dt /\ ~r.copyDT)
     \* The scheduler, the cache and the queue.
     /\ r.inflight => (r.cache = "assumed" \/ r.gone) /\ pending
     /\ ~r.inflight /\ r.queue # "nom" => ~r.copyDT
@@ -2233,7 +2537,7 @@ CopyLemmas(r) ==
     /\ CopyPending(r.seen) =>
            /\ ~r.finished
            /\ r.reserved <=> r.cache = "assumed" /\ ~r.inflight
-           /\ r.reserved => ~r.evicted /\ (r.admitted <=> ~AdmissionChecks)
+           /\ r.reserved => ~r.evicted /\ (r.admitted <=> Contract!ReserveAdmitsWith(r.checks))
            /\ ~r.reserved /\ r.evicted # r.seen.evicted =>
                   r.evicted /\ ~r.seen.active
     \* A copy with a reservation: the cache charges it. Only a strict write
@@ -2257,11 +2561,17 @@ CopyLemmas(r) ==
     /\ admissible /\ ~r.stale /\ ~r.inflight =>
            CQDeletion \/ r.queue \in {"heap", "inadm", "nom"}
 
+\* The lemma about the check states in the copy of the scheduler: only a
+\* popped Workload or a patch in flight has a copy. It is a separate
+\* operator, so that MCControllers.tla can add the check states to the
+\* records after it filters them with ObjInv.
+ChecksLemma(r) == ~r.inflight /\ r.queue # "nom" => r.copyChecks = PendingChecks
+
 \* All lemmas about one Workload.
-\* ObjInv(r) does not read seen and stale, so that MCControllers.tla can
+\* ObjInv(r) does not read seen, stale and the check states, so that MCControllers.tla can
 \* filter the records before it adds the copy.
 ObjInv(r)   == LocalLemmas(r) /\ StoppingLemma(r)
-LocalInv(r) == ObjInv(r) /\ CopyLemmas(r) /\ CacheLemma(r)
+LocalInv(r) == ObjInv(r) /\ ChecksLemma(r) /\ CopyLemmas(r) /\ CacheLemma(r)
 
 \* The Workloads that keep a hash in the bulk-move map: a Workload with no
 \* cache entry that is in the inadmissible list or deleted. A NoFit adds
@@ -2348,7 +2658,7 @@ CacheReleasesQuota == \A w \in Workloads : CacheReleasesQuotaFor(w)
 \*       (wait.UntilWithBackoff).
 SchedulerFairness ==
     \A w \in Workloads :
-        WF_vars(Pop(w) \/ Assume(w) \/ AssumeFails(w) \/ RejectNoFit(w))
+        WF_vars(Pop(w) \/ Assume(w) \/ AssumeFails(w) \/ RejectNoFit(w) \/ RejectFailedChecks(w))
 
 \* A Workload in the inadmissible list does not wait there for good while
 \* the free quota in the cache covers it: an event moves it back to the
@@ -2363,6 +2673,24 @@ InadmissibleRetried ==
     \A w \in Workloads :
         (queue[w] = "inadm" /\ FitsSnapshot(w))
             ~> (queue[w] # "inadm" \/ ~FitsSnapshot(w) \/ cqMem # "active")
+
+\* With the tracked check states, a Workload can wait in the inadmissible
+\* list because of a Retry or a Rejected check (RejectFailedChecks). It
+\* leaves the list only after the Workload reconciler resets the Retry
+\* check (ResetRetryChecks), or deactivates the Workload for a Rejected
+\* check (TargetOnReject, DeactivateByTarget), and the event handler
+\* handles the write.
+ChecksRequeueFairness ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(ResetRetryChecks(w))
+        /\ SF_vars(TargetOnReject(w))
+        /\ SF_vars(DeactivateByTarget(w))
+
+\* InadmissibleRetried under SchedulerFairness and ChecksRequeueFairness.
+\* The configurations with the tracked check states check it.
+InadmissibleRetriedIfChecksFair ==
+    SchedulerFairness /\ ChecksRequeueFairness => InadmissibleRetried
 
 \* InadmissibleRetried under SchedulerFairness. The correct
 \* configurations check it under Spec: it needs no fairness of
