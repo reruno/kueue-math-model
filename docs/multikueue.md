@@ -82,10 +82,23 @@ the branch that does it:
 
 ## The contract
 
-The contract did not change. The manager Workloads and the manager Jobs
-are the Workloads and the Jobs of `Lifecycle`, with `AdmissionChecks =
-TRUE`. The running Pods of the contract are `status.active` of the manager
-Job. The real Pods on the workers are facts of this spec only.
+The manager Workloads and the manager Jobs are the Workloads and the Jobs
+of `Lifecycle`, with `AdmissionChecks = TRUE`. The running Pods of the
+contract are `status.active` of the manager Job. The real Pods on the
+workers are facts of this spec only.
+
+Each manager Job has an external controller: each configuration sets
+`ExternalJobs <- [Lifecycle] ManagerJobs`. For such a Job, the contract
+allows the two copies of `SyncJob` that the earlier contract did not
+allow (the earlier gaps MK2 and MK3):
+
+- `Lifecycle!PodMayStart`: the copy of `status.active` rises while the
+  manager Job is suspended (both Jobs are suspended,
+  `determineStatusUpdate`, PR #8151). The quota must be charged, and the
+  copy stays within the admitted count.
+- `Lifecycle!CanComplete`: the copy of the terminal condition comes while
+  `status.active` is 0 (the remote Job completed before any copy of a
+  running Pod). The quota must be charged.
 
 Each step that changes a fact of the contract is a contract step:
 
@@ -93,12 +106,10 @@ Each step that changes a fact of the contract is a contract step:
 |---|---|
 | `Reserve`, `AdmitAfterChecks`, `Evict`, `EvictForRetry`, `EvictInactive`, `Deactivate`, `Reactivate`, `StartJob`, `StopJob`, `MarkFinished` | The same step. |
 | `ReleaseAfterEviction` | `ReleaseAfterEviction` (own guard `ManagerJobInactive`). |
-| `MKCopyStatus` | `PodStart`, `PodFail` or `JobComplete`: the copy changes `status.active` by one Pod (count 1). |
+| `MKCopyStatus` | `PodStart` (also while the manager Job is suspended, `PodMayStart`), `PodFail` or `JobComplete` (also while `status.active` is 0, `CanComplete`): the copy changes `status.active` by one Pod (count 1). |
 | `MKResetLocalStatus` | `PodFail`. |
 | `MKFinishRemote` | `MarkFinished` if the manager Job is done. |
 
-The contract needs no change for the base flow. Two gaps need a decision
-(see "Open questions"): MK2 and MK3.
 
 ## Properties
 
@@ -164,8 +175,6 @@ local drafts in `findings/`.
 | # | Operator | Override | Rule that fails |
 |---|---|---|---|
 | MK1 | `ManagerJobInactive` | none (only the finding configuration checks the rule) | `RemoteRunsOnlyWhileCharged` |
-| MK2 | `CompleteCopyAllowed` | `CompleteCopyAfterRun` | `ContractSpec` (contract gap) |
-| MK3 | `SyncedActive` | `SyncedActiveNoRise` | `ContractSpec` (contract gap) |
 | MK4 | `RemoteJobGone` | `RemoteJobGoneAfterPods` | `WorkerCapacitySafety` |
 | MK5 | `RemoteFinishMatches` | `RemoteFinishWithDoneJob` | `ContractSpec` |
 | MK6 | `RemoteJobCreateForDone` | `NoCreateForDoneJob` | `DoneJobNotRerun` |
@@ -176,8 +185,6 @@ The finding configurations are `MCMultiKueue.finding-<name>.cfg`:
 | # | Configuration |
 |---|---|
 | MK1 | `finding-release-before-remote-stops` |
-| MK2 | `finding-complete-without-running` |
-| MK3 | `finding-active-rises` |
 | MK4 | `finding-orphan-pods` |
 | MK5 | `finding-finish-from-stale-remote` |
 | MK6 | `finding-done-job-rerun` |
@@ -211,16 +218,15 @@ The header of `MultiKueue.tla` lists the limits. In short:
 
 ## Open questions
 
-1. MK2: may the manager Job get a terminal condition while its
-   `status.active` is 0? `Lifecycle!JobComplete` needs `running > 0` as
-   an approximation of "Pods ran". For MultiKueue, the Pods ran on the
-   worker, and the copy can come late. A change of the contract can count
-   the Pods that ran, or allow `JobComplete` for a Job with a managedBy
-   controller. Another agent changes `Lifecycle` now, so this spec keeps
-   the contract and turns the gap off with an override.
-2. MK3: may `status.active` of a suspended Job rise? For MultiKueue, it is
-   a copy, and it can rise after the lag of MK1. The contract allows a
-   rise only for a Job that is not suspended.
+1. Done: MK2 and MK3 were gaps of the contract. `Lifecycle` allows both
+   copies for a Job with an external controller (`ExternalJobs`), so the
+   overrides and the finding configurations are gone.
+2. The queue stop and `FailToStart` of a manager Workload are not in the
+   spec (limit 5). The contract makes them wait for a copy of
+   `status.active` of 0 (`Lifecycle!ExternalDrained`, a model
+   requirement). The Workload reconciler does not examine the Job when it
+   removes the reservation for a stopped queue, so a model of the queue
+   stop can find a case like MK1.
 3. The AdmissionCheck states of `Lifecycle` (`Retry`, `Rejected`): this
    spec models `Retry` itself (`check`). When `Lifecycle` gets the check
    states, `check` can become the contract fact.

@@ -47,6 +47,25 @@ the current state.
 | `RetryEvictsWorkload` | liveness | A reserved Workload with a `Retry` check is eventually evicted, unless the check changes. |
 | `RejectedDeactivates` | liveness | An active Workload with a `Rejected` check and a reservation or an eviction is eventually deactivated. |
 
+A Job with an external controller (`ExternalJobs`, default `{}`): the
+Job has `spec.managedBy: kueue.x-k8s.io/multikueue`, so its Pods run in a
+worker cluster, and `running` is the copy of `status.active` of the remote
+Job. For such a Job, the contract allows two more steps, and keeps all
+rules for the other Jobs:
+
+- `PodMayStart`: the copy of `status.active` can rise while the Job is
+  suspended, up to the admitted count. The quota must be charged.
+- `CanComplete`: the copy of the terminal condition can come while
+  `status.active` is 0, while the quota is charged.
+
+To keep `RunOnlyWithinAdmission`, `FailToStart` and `UnreserveOnQueueStop`
+wait for a copy of 0 (`ExternalDrained`, a model requirement). The lemma of
+`IndInv` about a Workload that is not admitted, and `DrainLemma`, do not
+apply to such a Job. `MCLifecycle.external.cfg` (safety) and
+`MCLifecycle.inductive-external.cfg` check it, with one external Job and
+normal Jobs. The liveness of such a Job depends on the worker cluster, so
+`MultiKueue` checks it.
+
 For deactivation, `QuotaSafety` and `CapacitySafety` are model
 requirements, not confirmed upstream intent. The scheduler cache drops an
 inactive Workload at once, on purpose
@@ -786,18 +805,20 @@ mapping to the code, the findings and the limits.
   is one write of one component, and each component reads the current
   state. The guards follow the order of the branches of
   `reconcileGroup`.
-- The contract did not change. The manager Workloads and Jobs are the
-  Workloads and Jobs of `Lifecycle`, with `AdmissionChecks = TRUE`. The
-  running Pods of the contract are `status.active` of the manager Job:
-  the copy of the remote Job.
+- The manager Workloads and Jobs are the Workloads and Jobs of
+  `Lifecycle`, with `AdmissionChecks = TRUE`. The running Pods of the
+  contract are `status.active` of the manager Job: the copy of the remote
+  Job. Each manager Job has an external controller
+  (`ExternalJobs <- [Lifecycle] ManagerJobs` in each configuration).
 - New rules: `WorkerQuotaSafety`, `WorkerCapacitySafety`,
   `AtMostOneWorkerRuns`, `DoneJobNotRerun`, `RemoteRunsOnlyWhileCharged`
   (only in the finding configuration of MK1), `MKConsistent`, and the liveness property
   `RemoteCleanup`. `RemoteLemma` and `ManagerLemma` are the new lemmas of
   `IndInv`.
-- The open findings MK1 to MK7 are in the header of the spec and in the
-  README. MK2 and MK3 are gaps of the contract (see "Open questions" in
-  `docs/multikueue.md`).
+- The open findings MK1 and MK4 to MK7 are in the header of the spec and
+  in the README. MK2 and MK3 were gaps of the contract. The contract now
+  allows them for a Job with an external controller (`ExternalJobs`), and
+  their drafts are rejected.
 
 Not done yet:
 
