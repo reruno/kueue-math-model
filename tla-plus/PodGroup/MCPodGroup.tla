@@ -35,13 +35,21 @@ BrokenCanUngate(g) == exists[g] /\ ~finished[g] /\ ~deleting[g]
 \* FinalizersReleasedFor: finalizeJob does not remove the finalizers.
 BrokenFinalizesFinished(g) == FALSE
 
+\* DeletedSingleNotRequeued: the queue takes back a parked Workload.
+BrokenInQueue(g) == TRUE
+
+\* StoppedSingleFinishes: finalizeWorkloads does not finish the Workload
+\* of a gone single Pod.
+BrokenCanFinishOrphan(g) == FALSE
+
 \* WorkloadCreatedFor: the job reconciler never creates the Workload.
 BrokenHasAllPods(g) == FALSE
 
 \* IndInv: PodLemma without its first lemma (an ungated Pod that does not
 \* end belongs to a started group).
 BrokenPodLemma(g) ==
-    /\ Num(g, {"G0", "P0", "R0", "Rx", "S0"}) > 0 => finished[g] \/ deleting[g]
+    /\ ~IsSingle(g) /\ Num(g, {"G0", "P0", "R0", "Rx", "S0"}) > 0 =>
+           finished[g] \/ deleting[g]
     /\ GroupFinished(g) => groupDone[g]
     /\ groupDone[g] /\ ~finished[g] /\ ~deleting[g] => GroupFinished(g)
     /\ groupDone[g] => Num(g, {"P", "P0"}) = 0
@@ -73,6 +81,13 @@ NoWorkloadRemoved == ~\E g \in Workloads : deleting[g] /\ ~exists[g]
 NoFinalizedFinish ==
     ~\E g \in Workloads : finished[g] /\ NoFinalizer(g) /\ Num(g, Succeeded) > 0
 
+\* Kueue finishes the Workload of a single Pod that is gone: Kueue deleted
+\* the Pod for an eviction (FinishOrphan).
+NoOrphanFinish == ~\E g \in Singles : finished[g] /\ ~groupDone[g]
+
+\* Kueue finishes the Workload of a single Pod that failed.
+NoFailedSingleFinish == ~\E g \in Singles : finished[g] /\ Num(g, Failed) > 0
+
 -----------------------------------------------------------------------------
 (* Inductive start states                                                  *)
 
@@ -95,7 +110,7 @@ AllBags(unused) == BagsFrom(1, PodBudget)
 \* All states that satisfy IndInv. The cheap lemmas come first, so that
 \* TLC drops a part of a state early.
 IndInit ==
-    /\ count     \in [Workloads -> 1..MaxCount]
+    /\ count     \in Counts
     /\ exists    \in [Workloads -> BOOLEAN]
     /\ deleting  \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
     /\ started   \in [Workloads -> BOOLEAN]
@@ -104,6 +119,8 @@ IndInit ==
     /\ pods      \in [Workloads -> AllBags(0)]
     /\ UngatedWithinCount
     /\ \A g \in Workloads : PodLemma(g)
+    /\ parked    \in [Workloads -> BOOLEAN]
+    /\ stopping  \in [Workloads -> BOOLEAN]
     /\ made      \in [Workloads -> 0..PodBudget]
     /\ active    \in [Workloads -> BOOLEAN]
     /\ reserved  \in [Workloads -> BOOLEAN]
@@ -114,8 +131,9 @@ IndInit ==
     /\ replFor   = [g \in Workloads |-> Contract!NoSlice]
     /\ IndInv
 
-\* The groups are symmetric: no step depends on the name of a group. Only
-\* the configurations without a liveness property use it.
-Symmetry == Permutations(Workloads)
+\* The groups are symmetric, and the single Pods are symmetric: no step
+\* depends on the name of a group or of a single Pod. Only the
+\* configurations without a liveness property use it.
+Symmetry == Permutations(Workloads \ Singles) \cup Permutations(Singles)
 
 =============================================================================
