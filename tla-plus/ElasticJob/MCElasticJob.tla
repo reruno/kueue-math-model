@@ -222,6 +222,97 @@ NoRejectedResize == ~(Kind = "resize" /\ ~ResizeAccepted(Sel, parallelism[EJ]))
 
 
 -----------------------------------------------------------------------------
+(* Liveness checks with disruptions                                        *)
+
+\* As "Liveness checks with less fairness" in MCControllers.tla: each
+\* property P(w) of a slot w is checked under ElasticSpec, with only the
+\* fairness that it needs: ElasticReleaseFairness(w) => P(w). The
+\* disruptions (preemption, eviction, deactivation, patch errors) stay
+\* steps of the spec and get no fairness. The steps of the scheduler get
+\* no fairness: the release of the quota does not need them.
+
+\* The start of the liveness configurations (ElasticStart, one part for
+\* each start count).
+ElasticStart1Spec == ElasticStart1 /\ [][ElasticNext]_allVars
+ElasticStart2Spec == ElasticStart2 /\ [][ElasticNext]_allVars
+
+\* The job reconciler stops the Job for the selected slot (SelectedStep
+\* without the release and the start). As in SelectedStep, \E w \in {Sel}
+\* binds the slot of the current state: in a primed expression of the
+\* step, Sel would be the slot of the next state.
+\* @env: model: StopJob of Controllers for the selected slot (StopJob has
+\*       the @code fields).
+ElasticStopStep ==
+    /\ Selects
+    /\ \E w \in {Sel} : StopJob(w)
+    /\ UNCHANGED elasticVars
+
+\* The strict writes that free the quota of the slot w: the Workload
+\* reconciler evicts the inactive w (EvictInactive), the job reconciler
+\* releases the quota of the evicted w (ReleaseAfterEviction for the
+\* selected slot), or a controller finishes w: normalizeActiveSlices
+\* (NormalizeFinish), the done Job (FinishDoneJob), or the goroutine of
+\* the admission of the new slot (FinishReplaced).
+\* @env: model: the steps of Controllers and of ElasticJob (the steps have
+\*       their own fields).
+ElasticFreeQuotaWrite(w) ==
+    \/ EvictInactive(w) /\ UNCHANGED elasticVars
+    \/ Selects /\ Sel = w /\ ReleaseAfterEviction(w) /\ UNCHANGED elasticVars
+    \/ NormalizeFinish(w)
+    \/ FinishDoneJob /\ finished'[w]
+    \/ \E v \in Slots : FinishReplaced(v) /\ finished'[w]
+
+\* The steps of the job reconciler for the selected slot or for the slots
+\* that it finishes: it finishes the slots of NormFinish, changes the count
+\* of the selected slot (also for a done Job), creates a new slot, releases
+\* the quota of the selected evicted slot, or finishes the selected slot of
+\* a done Job. The release and the finish of a slot w can wait for these
+\* steps on other slots: the job reconciler handles one evicted slot at a
+\* time (Sel is the first of EvictedOwners), and the finish of a done Job
+\* waits for Proceeds.
+\* @env: model: the steps of Controllers and of ElasticJob (the steps have
+\*       their own fields).
+ElasticReconcileStep ==
+    \/ \E v \in Slots : NormalizeFinish(v)
+    \/ ResizeSlice
+    \/ CreateSlice
+    \/ Selects /\ \E v \in {Sel} : ReleaseAfterEviction(v) /\ UNCHANGED elasticVars
+    \/ FinishDoneJob
+
+\* The fairness that the release of the quota of the slot w needs:
+\* - WF_ ElasticHandleEvent(v) for each slot v: the job reconciler selects
+\*   the slot from the copies of all slots (Sel), and a strict write needs
+\*   the current copy (StrictWrite).
+\* - WF_ ElasticStopStep and WF_ PodStopE: ReleaseAfterEviction waits
+\*   until the Job is suspended and its Pods stopped.
+\* - SF_ ElasticReconcileStep: the release and the finish of w can wait
+\*   for these steps on other slots. They are strict writes too.
+\* - SF_ ElasticFreeQuotaWrite(w): a user can change spec.active of w
+\*   again and again, and each change makes the copy stale. One SF_ of the
+\*   disjunction gives 2 cases in the negation (see MCControllers.tla).
+\*   ElasticReconcileStep alone is not enough: its steps on another slot
+\*   can come again and again (the scheduler admits that slot again, and
+\*   a preemption evicts it), while the step of w waits.
+ElasticReleaseFairness(w) ==
+    /\ \A v \in Slots : WF_allVars(ElasticHandleEvent(v))
+    /\ WF_allVars(ElasticStopStep)
+    /\ WF_allVars(PodStopE)
+    /\ SF_allVars(ElasticReconcileStep)
+    /\ SF_allVars(ElasticFreeQuotaWrite(w))
+
+ElasticEvictionCompletesIfFair ==
+    \A w \in Slots :
+        ElasticReleaseFairness(w) => Contract!EvictionCompletesFor(w)
+
+ElasticJobCompletionFreesQuotaIfFair ==
+    (\A w \in Slots : ElasticReleaseFairness(w))
+        => Contract!JobCompletionFreesQuotaFor(EJ)
+
+ElasticDeactivationFreesQuotaIfFair ==
+    \A w \in Slots :
+        ElasticReleaseFairness(w) => Contract!DeactivationFreesQuotaFor(w)
+
+-----------------------------------------------------------------------------
 (* Inductive check *)
 
 \* A lemma of ElasticIndInv that a broken inductive configuration removes
