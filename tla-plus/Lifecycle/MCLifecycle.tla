@@ -32,6 +32,12 @@ TwoSlots == <<<<"s1", "s2">>>>
 TwoJobs        == <<<<"s1", "s2">>, <<"t1">>>>
 TwoOneSlotJobs == <<<<"s1">>, <<"t1">>>>
 
+\* State constraint of MCLifecycle.elastic-two-jobs.cfg: no user
+\* deactivates a Workload. With the deactivation, the configuration took
+\* more than 15 minutes in CI. MCLifecycle.elastic-two-jobs-liveness.cfg
+\* checks the deactivation with two Jobs of one slot each.
+AllActive == \A w \in Workloads : active[w]
+
 \* Partial admission: each Workload has minCount 1, so the scheduler can
 \* admit any count from 1 to the count of the Workload.
 \* MCLifecycle.partial.cfg and MCLifecycle.inductive-partial.cfg replace

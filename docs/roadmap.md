@@ -513,10 +513,14 @@ Grow the contract only when the first feature needs it.
 
 The contract grew for the elastic jobs (`tla-plus/Lifecycle/Lifecycle.tla`):
 
-- The constant `ElasticSlices` is a sequence of slots: the Workloads
-  (slices) of one elastic Job. The other Workloads keep the behavior of
-  level 1. The configurations without elastic jobs use
-  `NoElasticSlices`, and their state counts do not change.
+- The constant `ElasticSlices` is a sequence of sequences of slots:
+  `ElasticSlices[k]` lists the Workloads (slices) of the elastic Job `k`,
+  in creation order. `ElasticJobs` is the set of the elastic Jobs (the
+  first slot of each one), `JobOf(w)` is the first slot of the sequence
+  of `w`, and `SlicesOf(j)` gives the slots of the Job `j`. The other
+  Workloads keep the behavior of level 1. The configurations without
+  elastic jobs use `NoElasticSlices`, and their state counts do not
+  change.
 - New variables: `created` (the slot exists), `replFor` (the annotation
   `workload-slice-replacement-for`) and `parallelism` (the Pod count that
   the user asks for).
@@ -524,7 +528,9 @@ The contract grew for the elastic jobs (`tla-plus/Lifecycle/Lifecycle.tla`):
   `ResizeSlice` and `RetireSlice` (Kueue finishes a slot).
 - The charge of a slot is its admitted count, capped at its current
   count. The charge of the Job (`JobCharge`) is the largest charge of its
-  slots, not the sum.
+  slots, not the sum. `Usage` adds the charge of each elastic Job: the
+  slice tracker of the cache keys a chain by the owner of the slots
+  (`sliceChainKey`).
 - A scale-down of a slot with a reservation lowers the charge at once,
   before the Job controller deletes the extra Pods (`CanResize`). This is
   the intent upstream (KEP-77, Story 1; PR #6395, issue #6384). So the
@@ -534,8 +540,8 @@ The contract grew for the elastic jobs (`tla-plus/Lifecycle/Lifecycle.tla`):
   elastic Job, these rules do not change.
 - A slot starts the Job only if each other evicted slot with a
   reservation is the slot that it replaces (`SliceMayStart`).
-- New properties: `SliceChainSound` (the annotation names an older slot)
-  and `SafeRetirement` (a finish never leaves running Pods without a
+- New properties: `SliceChainSound` (the annotation names an older slot
+  of the same Job) and `SafeRetirement` (a finish never leaves running Pods without a
   charge). `ElasticJobLemma` is the new lemma of `IndInv`.
 
 `tla-plus/ElasticJob/ElasticJob.tla` extends `Controllers` and refines the
@@ -619,53 +625,81 @@ Not done yet:
   created slots (model limit 8). The inductive configuration checks the
   start states with one created slot.
 - The deactivation in the liveness check of the scale-up (model limit 9).
-- A configuration with a second elastic Job that competes for the quota.
-  It needs a change of the contract (see "Two elastic Jobs" below). The
-  partial scale-up configurations have a second Workload that is not
-  elastic.
+- A second elastic Job with two slots, and two elastic Jobs together
+  with the deactivation, patch errors or AdmissionChecks (see "Two
+  elastic Jobs" below).
 - A progress configuration with the partial scale-up. With two slots, a
   partially admitted slot cannot get its probe slot (model limit 1).
 - A check of the deactivation together with two scale steps or with
   patch errors. With the deactivation, each part has more than 2.2
   million states (more than 15 minutes on a slow runner).
 
-#### Two elastic Jobs (design note)
+#### Two elastic Jobs
 
-A configuration with a second elastic Job that competes for the quota
-needs a change of the contract. This task did not change `Lifecycle`, so
-the configuration does not exist yet. The current contract has one
-elastic Job:
+The contract and `ElasticJob` have more than one elastic Job. The design
+note of 2026-12-24 proposed these steps, and the model follows them:
 
-- `ElasticSlices` is one sequence of slots. `JobOf` maps each slot to
-  `ElasticSlices[1]`, and `SlicesOf` gives all slots to that one Job.
-- `Usage` adds one charge for all slots:
-  `MaxOf({Charge(w) : w \in Slices})`. With two elastic Jobs, the
-  usage must add the charge of each Job.
-- `JobCharge` and `JobAdmittedCount` use all `Slices`. The slice chain
-  (`SliceIndex`, the creation order) uses the one sequence.
+1. `Lifecycle`: `ElasticSlices` is a sequence of sequences, one for each
+   elastic Job. `JobOf(w)` gives the first slot of the sequence of `w`,
+   and `SlicesOf(j)` the slots of the Job `j`. `Usage` adds
+   `JobCharge(j)` for each elastic Job, and `CapacitySafety` adds
+   `ScaleDownFreed(j)` for each Job. `SliceChainSound` also requires
+   that a slot replaces a slot of the same Job. `NoElasticSlices` and
+   the one-Job case did not change, so the state counts of the other
+   configurations did not change.
+2. `ElasticJob`: the selection of the job reconciler (`Listed`, `Sel`,
+   `Kind`, `NormFinish`, `StartTarget`), the ungater (`UngaterActive`,
+   `UngaterGrant`) and the steps of the job reconciler and of the Pods
+   take the Job `j` as a parameter, because Kueue lists the slots of one
+   Job (the owner index) and keys the ungater by the chain of one Job.
+   `scales` stays one counter for all Jobs: it is a bound of the model,
+   not a fact of Kueue. In `ElasticProgressSpec` and `ElasticRunSpec`,
+   each Job has its own fairness.
+3. The configurations with two Jobs (`TwoJobs`: the Job `s` with two
+   slots and the Job `t` with one slot, quota 2): one part for each pair
+   of start counts (`MCElasticJob.two-jobs-21.cfg` and `-22`), and four
+   parts for each of the start counts 1-1 and 1-2, split by the state at
+   the scale step (`two-jobs-11-scale-*` and `two-jobs-12-scale-*`,
+   `ScaleWhen`), all without the deactivation by the user;
+   `MCElasticJob.two-jobs-progress.cfg` (no disruptions); a broken
+   configuration (`broken-cover-other-job`: the slice tracker keys a
+   chain without the owner); and two witnesses
+   (`witness-scale-up-beside-other-job` and
+   `witness-overcommit-across-jobs`). `Lifecycle` has
+   `MCLifecycle.elastic-two-jobs.cfg` (without the deactivation),
+   `elastic-two-jobs-liveness.cfg`, `inductive-two-jobs.cfg`, two broken
+   configurations (`broken-one-charge`, `broken-chain-other-job`) and one
+   witness (`witness-two-jobs-overcommit`).
+4. In `ElasticProgressSpec` and `ElasticRunSpec`, the event handler has
+   its own fairness (`ElasticEventFairness`). With two Jobs, TLC found a
+   run in which the scheduler pops a finished slot again and again and
+   the other Job never gets a turn: the fairness of the Workload step
+   allowed the event handler to wait for good. This was a mistake of the
+   model, not a behavior of Kueue.
 
-`ElasticJob` also has one Job: `EJ == ElasticSlices[1]`, one `scales`
-counter, and one selection of the job reconciler (`Sel`, `Kind`,
-`NormFinish`) and of the ungater (`UngaterActive`).
+Limits of the two-Job check:
 
-A possible change, in this order:
-
-1. In `Lifecycle`, make `ElasticSlices` a sequence of sequences, one for
-   each elastic Job. Let `JobOf(w)` give the first slot of the sequence
-   of `w`, and `SlicesOf(j)` the slots of the Job `j`. Let `Usage` add
-   `JobCharge(j)` for each elastic Job. Keep `NoElasticSlices` and the
-   one-Job case as they are, so that the state counts of the current
-   configurations do not change. Keep all checks of `Lifecycle` passing.
-2. In `ElasticJob`, give the selection of the job reconciler, the
-   ungater, `scales` and the Pod steps a parameter `j`.
-3. Add `MCElasticJob.two-jobs.cfg`: two Jobs with one or two slots each,
-   `Quota` less than the sum of the counts, and one scale step.
-
-The state space grows with each slot. With two slots for each Job, the
-configuration needs a bound such as `ShortRun` or a split by the start
-counts. Open question for the developer: change the contract in this
-way, or keep the second Job as a Workload that is not elastic (as the
-partial scale-up configurations do)?
+- The Job `t` has one slot, so it cannot scale up. With two slots for
+  each Job, a part has too many states for a CI job.
+- No deactivation by the user, no patch errors, no AdmissionChecks and
+  one scale step for both Jobs together. The configurations with one
+  elastic Job check these features. In `Lifecycle`, only
+  `MCLifecycle.elastic-two-jobs-liveness.cfg` (two Jobs with one slot
+  each) checks the deactivation with two Jobs.
+- In `MCElasticJob.two-jobs-progress.cfg`, a Job scales up only while it
+  has a slot that Kueue did not create (`ScaleUpWithFreeSlot`). Else the
+  Job `t` (one slot) never starts after a scale-up: a deadlock of the
+  model, not of Kueue, which creates a new slot.
+- `ElasticIndInv` is inductive only for one elastic Job (model limit 8);
+  the two-Job parts check it as an invariant in all reachable states.
+  `MCLifecycle.inductive-two-jobs.cfg` checks the contract `IndInv` for
+  two Jobs with one slot each.
+- Under `ElasticRunSpec` (a Job does not have to complete),
+  `SlicesConverge` and `ReplacementResolves` do not hold with two Jobs:
+  a Job that runs for good keeps its quota, and a scale-up of the other
+  Job waits for good. This is the intended behavior (no preemption
+  policy in the scope). `MCElasticJob.two-jobs-progress.cfg` checks both
+  properties under `ElasticProgressSpec`, where each Job completes.
 
 ### Level 3: the scheduler (in progress)
 

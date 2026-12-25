@@ -74,6 +74,10 @@ TwoJobsStart12 == TwoJobsStart(1, 2)
 TwoJobsStart21 == TwoJobsStart(2, 1)
 TwoJobsStart22 == TwoJobsStart(2, 2)
 
+\* State constraint of the parts two-jobs-11-one-evicted and
+\* two-jobs-12-one-evicted: at most one Workload is evicted at a time.
+AtMostOneEvicted == Cardinality({w \in Workloads : evicted[w]}) <= 1
+
 \* The start of the configurations of the partial scale-up: ElasticStart(n),
 \* and each Workload that is not a slot has the count 1. The partial
 \* scale-up needs such a Workload: with only the slots, the full count of
@@ -105,7 +109,7 @@ UndisruptedShortRun == ShortRun /\ Undisrupted
 \* = 1, this removes only the scale-up of the Job t of TwoJobs.
 ScaleUpWithFreeSlot ==
     \A j \in ElasticJobs :
-        parallelism'[j] > parallelism[j] => \E w \in SlicesOf(j) : ~created[w]
+        parallelism'[j] > parallelism[j] => \E w \in JobSlots[j] : ~created[w]
 
 -----------------------------------------------------------------------------
 (* Contract overrides *)

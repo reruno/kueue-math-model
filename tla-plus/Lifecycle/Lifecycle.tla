@@ -119,18 +119,21 @@ ASSUME
 \* The slots of all elastic Jobs.
 Slices == UNION {Range(ElasticSlices[k]) : k \in DOMAIN ElasticSlices}
 
+\* w is a slot of the elastic Job ElasticSlices[k].
+SlotOf(w, k) == \E i \in DOMAIN ElasticSlices[k] : ElasticSlices[k][i] = w
+
 \* w is a slot of an elastic Job.
-IsSlice(w) == w \in Slices
+IsSlice(w) == \E k \in DOMAIN ElasticSlices : SlotOf(w, k)
 
 \* The Workloads that are not slots.
 NonSlices == Workloads \ Slices
 
 \* The sequence of the slots of the elastic Job of the slot w, and the
-\* position of w in it: the creation order. TLC evaluates these operators
-\* again at each use, also the functions of constants in a module that a
-\* spec instantiates (Contract). So they build no function over all slots.
-ChainOf(w) ==
-    ElasticSlices[CHOOSE k \in DOMAIN ElasticSlices : w \in Range(ElasticSlices[k])]
+\* position of w in it: the creation order. These operators build no set
+\* and no function: TLC evaluates them at each use in a spec that
+\* instantiates the contract (Contract), and the elastic checks took about
+\* 1.5 times longer with a function over all slots.
+ChainOf(w) == ElasticSlices[CHOOSE k \in DOMAIN ElasticSlices : SlotOf(w, k)]
 SliceIndex(w) == LET c == ChainOf(w) IN CHOOSE i \in DOMAIN c : c[i] = w
 
 \* The Job of w. The first slot names the elastic Job.

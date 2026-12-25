@@ -224,14 +224,36 @@ allVars     == <<vars, elasticVars>>
 \* elastic Jobs. The steps and the selections below take the elastic Job
 \* j as a parameter: the job reconciler and the ungater reconcile one Job
 \* at a time, and they list only the slots of that Job (the owner of the
-\* Workload). SlicesOf(j) gives the slots of the Job j.
-ElasticJobs == Contract!ElasticJobs
-Slots       == Contract!Slices
+\* Workload). JobSlots[j] gives the slots of the Job j.
+ElasticJobs == {ElasticSlices[k][1] : k \in DOMAIN ElasticSlices}
+Slots       == UNION {Range(ElasticSlices[k]) : k \in DOMAIN ElasticSlices}
+
+\* Tables of the elastic Jobs and their slots: the Job of each slot
+\* (SlotJob), its position in the creation order (SlotIndex), and the slots
+\* of each Job (JobSlots). TLC computes a definition of constants without
+\* parameters one time. It evaluates the operators of the instance
+\* Contract (JobOf, SliceIndex, SlicesOf) at each use: without these
+\* tables, the checks of ElasticJob took about 1.4 times longer in CI. The
+\* ASSUME below makes sure that the tables give the values of the
+\* contract.
+SlotSeq   == [w \in Slots |->
+                 ElasticSlices[CHOOSE k \in DOMAIN ElasticSlices :
+                                   w \in Range(ElasticSlices[k])]]
+SlotJob   == [w \in Slots |-> SlotSeq[w][1]]
+SlotIndex == [w \in Slots |-> CHOOSE i \in DOMAIN SlotSeq[w] : SlotSeq[w][i] = w]
+JobSlots  == [j \in ElasticJobs |-> {w \in Slots : SlotJob[w] = j}]
+
+ASSUME
+    /\ ElasticJobs = Contract!ElasticJobs
+    /\ Slots = Contract!Slices
+    /\ \A w \in Slots : SlotJob[w] = Contract!JobOf(w)
+    /\ \A w \in Slots : SlotIndex[w] = Contract!SliceIndex(w)
+    /\ \A j \in ElasticJobs : JobSlots[j] = Contract!SlicesOf(j)
 
 \* The slot of S that Kueue created first or last (S is not empty, and
 \* its slots belong to one elastic Job).
-First(S) == CHOOSE w \in S : \A v \in S : SliceIndex(w) <= SliceIndex(v)
-Last(S)  == CHOOSE w \in S : \A v \in S : SliceIndex(v) <= SliceIndex(w)
+First(S) == CHOOSE w \in S : \A v \in S : SlotIndex[w] <= SlotIndex[v]
+Last(S)  == CHOOSE w \in S : \A v \in S : SlotIndex[v] <= SlotIndex[w]
 
 -----------------------------------------------------------------------------
 (* The selection of the job reconciler. It reads the copies of the slots   *)
@@ -245,7 +267,7 @@ Last(S)  == CHOOSE w \in S : \A v \in S : SliceIndex(v) <= SliceIndex(w)
 
 \* The slots of the Job j in the list of not finished slices.
 \* @code: pkg/workloadslicing.FindNotFinishedWorkloads
-Listed(j) == {w \in SlicesOf(j) : JobCopy(w).created /\ ~JobCopy(w).finished}
+Listed(j) == {w \in JobSlots[j] : JobCopy(w).created /\ ~JobCopy(w).finished}
 
 \* The first listed slot that is evicted and has a reservation, and that no
 \* admitted, not evicted slot replaces: it can own running Pods. The job
@@ -372,7 +394,7 @@ UngaterCopy(w) == seen[w]
 \* @code: pkg/workloadslicing.FindActiveWorkload
 \* @code: pkg/workloadslicing.FindLatestAdmittedWorkloadForSlice
 UngaterActive(j) ==
-    LET s == {w \in SlicesOf(j) :
+    LET s == {w \in JobSlots[j] :
                  LET c == UngaterCopy(w)
                  IN  c.created /\ c.admitted /\ ~c.finished /\ ~c.evicted}
     IN  IF s = {} THEN NoSlice ELSE Last(s)
@@ -635,7 +657,7 @@ FinishReplacedFails(w) ==
 \* @code: pkg/workloadslicing.normalizeActiveSlices
 \* @code: pkg/workload.Finish
 NormalizeFinish(w) ==
-    /\ w \in NormFinish(JobOf(w))
+    /\ w \in NormFinish(SlotJob[w])
     /\ ~finished[w]
     /\ FinishOnReservation(w)
     /\ StrictWrite(w)
@@ -683,7 +705,7 @@ ResizeSlice(j) ==
 \* @code: pkg/controller/jobframework.prepareWorkloadSlice
 \* @code: pkg/workload.Create
 CreateSlice(j) ==
-    LET free == {v \in SlicesOf(j) : ~created[v]}
+    LET free == {v \in JobSlots[j] : ~created[v]}
         li   == Listed(j)
     IN
     /\ free # {}
@@ -693,7 +715,7 @@ CreateSlice(j) ==
         /\ Cardinality(li) <= 1
         /\ LET n == parallelism[j]
                l == NewProbeLvl(j, n)
-           IN  /\ ~\E v \in SlicesOf(j) : genCurrent[v] /\ probeLvl[v] = l
+           IN  /\ ~\E v \in JobSlots[j] : genCurrent[v] /\ probeLvl[v] = l
                /\ created'    = [created    EXCEPT ![w] = TRUE]
                /\ count'      = [count      EXCEPT ![w] = n]
                /\ replFor'    = [replFor    EXCEPT ![w] =
@@ -745,7 +767,7 @@ SelectedStart(j) ==
 Scale(j) ==
     /\ scales < ScaleBudget
     /\ Contract!Scale(j)
-    /\ genCurrent' = [w \in Workloads |-> genCurrent[w] /\ JobOf(w) # j]
+    /\ genCurrent' = [w \in Workloads |-> genCurrent[w] /\ w \notin JobSlots[j]]
     /\ scales'     = scales + 1
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    finished, deleting, gone, dt, checks, created, replFor>>
@@ -844,7 +866,7 @@ OtherJobStep(w) ==
 
 \* The steps of the elastic Job j.
 ElasticJobStep(j) ==
-    \/ \E w \in SlicesOf(j) : NormalizeFinish(w)
+    \/ \E w \in JobSlots[j] : NormalizeFinish(w)
     \/ ResizeSlice(j) \/ CreateSlice(j) \/ SelectedStep(j) \/ FinishDoneJob(j)
     \/ Scale(j) \/ PodCreate(j) \/ Ungate(j) \/ PodStopE(j) \/ JobCompleteE(j)
 
@@ -885,7 +907,7 @@ ElasticProgressWorkloadStep(w) ==
 \* the elastic Job j. Each Job gets its own fairness: the steps of one
 \* Job do not starve the steps of another Job.
 ElasticProgressJobStep(j) ==
-    \/ \E w \in SlicesOf(j) : NormalizeFinish(w)
+    \/ \E w \in JobSlots[j] : NormalizeFinish(w)
     \/ ResizeSlice(j) \/ CreateSlice(j) \/ SelectedStart(j) \/ FinishDoneJob(j)
     \/ PodCreate(j) \/ Ungate(j) \/ PodStopE(j) \/ JobCompleteE(j)
 
@@ -894,10 +916,21 @@ ElasticProgressNext ==
     \/ \E j \in ElasticJobs : ElasticProgressJobStep(j) \/ Scale(j)
     \/ ElasticTerminate
 
+\* The event handler has its own fairness, as in Controllers!FairSpec: the
+\* informer delivers each update. Else the steps of the scheduler for w
+\* can satisfy the fairness of w for good. Example: the job reconciler
+\* finishes the new slot s2 before the event handler gets the update. The
+\* scheduler pops the finished s2 again and again, the patch fails each
+\* time (EndWithoutFinish), and the Workload of the other Job never gets
+\* a turn.
+ElasticEventFairness ==
+    \A w \in Workloads : WF_allVars(ElasticHandleEvent(w))
+
 ElasticProgressSpec ==
     /\ ElasticInit /\ [][ElasticProgressNext]_allVars
     /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
     /\ \A j \in ElasticJobs : WF_allVars(ElasticProgressJobStep(j))
+    /\ ElasticEventFairness
 
 \* The runs without disruptions in which the Job does not have to
 \* complete: ElasticProgressSpec without the fairness of JobCompleteE. A Job
@@ -906,7 +939,7 @@ ElasticProgressSpec ==
 \* ElasticProgressSpec, the completion of the Job finishes all slots, so
 \* these properties hold there also when the scale-up waits for good.
 ElasticRunJobStep(j) ==
-    \/ \E w \in SlicesOf(j) : NormalizeFinish(w)
+    \/ \E w \in JobSlots[j] : NormalizeFinish(w)
     \/ ResizeSlice(j) \/ CreateSlice(j) \/ SelectedStart(j) \/ FinishDoneJob(j)
     \/ PodCreate(j) \/ Ungate(j) \/ PodStopE(j)
 
@@ -914,6 +947,7 @@ ElasticRunSpec ==
     /\ ElasticInit /\ [][ElasticProgressNext]_allVars
     /\ \A w \in Workloads : WF_allVars(ElasticProgressWorkloadStep(w))
     /\ \A j \in ElasticJobs : WF_allVars(ElasticRunJobStep(j))
+    /\ ElasticEventFairness
 
 -----------------------------------------------------------------------------
 (* Invariants                                                              *)
@@ -928,7 +962,7 @@ ElasticRunSpec ==
 \* charges the larger of the two slices; the slice tracker keys a chain by
 \* the owner of the slices, sliceChainKey).
 CacheCoversJobs ==
-    \A j \in ElasticJobs : Contract!JobCharge(j) <= SumOver(CacheCharge, SlicesOf(j))
+    \A j \in ElasticJobs : Contract!JobCharge(j) <= SumOver(CacheCharge, JobSlots[j])
 
 ElasticTypeOK ==
     /\ TypeOK
@@ -970,7 +1004,7 @@ HeadsChain(w) ==
 \* finish the wrong slice.
 FinishTargetsReplaced ==
     [][\A w \in Slots :
-          LET j == JobOf(w) IN
+          LET j == SlotJob[w] IN
           HeadsChain(w) /\ ~suspended[j] /\ ~jobDone[j] => ~finished'[w]]_allVars
 
 \* A Pod that the ungater ungates runs within the granted count of the
@@ -988,7 +1022,7 @@ UngateWithinGrant ==
           running'[j] > running[j] => running'[j] <= Contract!Granted(j)']_allVars
 
 \* The created slots of the Job j that are not finished.
-OpenSlots(j) == {w \in SlicesOf(j) : created[w] /\ ~finished[w]}
+OpenSlots(j) == {w \in JobSlots[j] : created[w] /\ ~finished[w]}
 
 \* Under ElasticRunSpec: an elastic Job does not keep two open slots for
 \* good.
@@ -1194,8 +1228,8 @@ SlotsLemmas ==
     \* the job reconciler creates a slot only if no slot of the Job has the
     \* name, and Scale changes the generation of the Job.
     /\ \A v, u \in Slots :
-           genCurrent[v] /\ genCurrent[u] /\ JobOf(v) = JobOf(u) => v = u
-    /\ \A v \in Slots : genCurrent[v] => count[v] = parallelism[JobOf(v)]
+           genCurrent[v] /\ genCurrent[u] /\ SlotJob[v] = SlotJob[u] => v = u
+    /\ \A v \in Slots : genCurrent[v] => count[v] = parallelism[SlotJob[v]]
     \* The scheduler processes one head at a time.
     /\ \A v, u \in Slots : queue[v] = "nom" /\ queue[u] = "nom" => v = u
     \* The bulk-move map holds the hashes of the slots of BulkHolders (see
