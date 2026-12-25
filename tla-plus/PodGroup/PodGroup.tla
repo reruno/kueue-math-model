@@ -14,9 +14,12 @@
 (*     scheduling gate kueue.x-k8s.io/admission and the finalizer          *)
 (*     kueue.x-k8s.io/managed.                                             *)
 (*   - When the group has the total count of runnable Pods, the job        *)
-(*     reconciler creates the Workload (CreateWorkload). Before that, it   *)
-(*     removes the finalizer of the inactive Pods (FinalizeBeforeCreate)   *)
-(*     and deletes the excess Pods (RemoveExcessBeforeCreate).             *)
+(*     reconciler creates the Workload (CreateWorkload). With fast         *)
+(*     admission (the annotation pod-group-fast-admission, the constant    *)
+(*     FastGroups), one runnable Pod is enough, and the Workload has the   *)
+(*     total count. Before that, it removes the finalizer of the inactive  *)
+(*     Pods (FinalizeBeforeCreate) and deletes the excess Pods             *)
+(*     (RemoveExcessBeforeCreate).                                         *)
 (*   - After the admission, the job reconciler removes the gate of the     *)
 (*     Pods that it keeps for the Workload, one Pod for each API call      *)
 (*     (Ungate). kube-scheduler binds the Pod, and the Pod runs (Bind).    *)
@@ -104,12 +107,14 @@
 (*   1. One ClusterQueue, no Cohort, no preemption policy (Evict can       *)
 (*      happen at any time), no node capacity: kube-scheduler can always   *)
 (*      bind an ungated Pod.                                               *)
-(*   2. Batch groups only: no serving groups (pod-group-serving), no fast  *)
-(*      admission (pod-group-fast-admission), no groups with              *)
-(*      retriable-in-group: false, one role for each group, no partial    *)
-(*      admission, no TAS, no prebuilt Workload, no owner (StatefulSet,   *)
-(*      LeaderWorkerSet). FailToStart has no step: the group start fails  *)
-(*      for good only for a Pod that does not match its role.             *)
+(*   2. Batch groups only: no serving groups (pod-group-serving), no       *)
+(*      groups with retriable-in-group: false (Kueue finishes such a group *)
+(*      when no Pod is active, also without a running Pod, and JobComplete *)
+(*      of Lifecycle needs running > 0; docs/pod-group.md, open question   *)
+(*      5), one role for each group, no partial admission, no TAS, no      *)
+(*      prebuilt Workload, no owner (StatefulSet, LeaderWorkerSet).        *)
+(*      FailToStart has no step: the group start fails for good only for a *)
+(*      Pod that does not match its role.                                  *)
 (*   3. Single Pods: the user does not delete a single Pod (only Kueue     *)
 (*      deletes it, for an eviction or a Workload deletion). If the Pod   *)
 (*      never ran, Kueue then finishes the Workload while the Job is not  *)
@@ -191,6 +196,9 @@ CONSTANTS
                       \* Pod without the label
                       \* kueue.x-k8s.io/pod-group-name. Its Workload has a
                       \* count of 1.
+    FastGroups,       \* The groups with the annotation
+                      \* kueue.x-k8s.io/pod-group-fast-admission: "true"
+                      \* on their Pods.
     \* The informer.
     PodLag            \* TRUE if the informer of Kueue can deliver a Pod
                       \* write later: the job reconciler reads an old copy
@@ -202,6 +210,7 @@ ASSUME
     /\ PodBudget \in Nat
     /\ UserDeletes \in BOOLEAN
     /\ Singles \subseteq Workloads
+    /\ FastGroups \subseteq Workloads \ Singles
     /\ PodLag \in BOOLEAN
     \* With PodLag, the user does not delete a Workload (model limit 5).
     /\ PodLag => ~WorkloadDeletion
@@ -735,13 +744,24 @@ FinalizeBeforeCreate(g, s) ==
     /\ \E h \in HandlesIn(g, 2, s) : KueueUnfin(g, h, TRUE)
     /\ UNCHANGED <<wlVars, exists, made, started, groupDone, stopping>>
 
+\* The active Pods that a group needs before the job reconciler creates
+\* its Workload: the total count, or 1 with fast admission. The Workload
+\* of a fast group has the total count also with fewer Pods
+\* (constructGroupPodSetsFast).
+\* @code: pkg/controller/jobs/pod.Pod.validatePodGroupMetadata
+\* @code: pkg/controller/jobs/pod.Pod.fastAdmission
+NeededPods(g) == IF g \in FastGroups THEN 1 ELSE count[g]
+
+\* The list has at least NeededPods active Pods. With fewer Pods,
+\* validatePodGroupMetadata returns an unretryable error.
+HasNeededPods(g) == LNum(g, CreateActive) >= NeededPods(g)
+
 \* ConstructComposableWorkload has finalized the Pods of FinalizeFirst,
-\* and the group has at least the total count of active Pods. With fewer
-\* Pods, validatePodGroupMetadata returns an unretryable error.
+\* and the group has the Pods that it needs.
 ReadyToCreate(g) ==
     /\ NoWorkloadPath(g)
     /\ LNum(g, FinalizeFirst) = 0
-    /\ LNum(g, CreateActive) >= count[g]
+    /\ HasNeededPods(g)
 
 \* ConstructComposableWorkload removes the finalizer of an excess Pod and
 \* deletes it (model limit 7).
@@ -754,9 +774,9 @@ RemoveExcessBeforeCreate(g, s) ==
     /\ \E h \in ExcessHandles(g, s) : KueueExcess(g, h)
     /\ UNCHANGED <<wlVars, exists, made, started, groupDone, stopping>>
 
-\* The group has exactly the total count of active Pods: the excess Pods
+\* The group has at most the total count of active Pods: the excess Pods
 \* are gone.
-HasAllPods(g) == LNum(g, CreateActive) = count[g]
+ExcessGone(g) == LNum(g, CreateActive) <= count[g]
 
 \* The job reconciler creates the Workload of the group. The Workload is
 \* pending. For a single Pod, the Workload has a count of 1
@@ -767,7 +787,7 @@ HasAllPods(g) == LNum(g, CreateActive) = count[g]
 \* @code: pkg/workload.Create
 CreateWorkload(g) ==
     /\ ReadyToCreate(g)
-    /\ HasAllPods(g)
+    /\ ExcessGone(g)
     /\ exists' = [exists EXCEPT ![g] = TRUE]
     /\ UNCHANGED <<wlVars, pods, lag, made, started, groupDone, stopping>>
 
@@ -1112,12 +1132,12 @@ Init ==
 
 \* The group g has nothing more to do: its Workload is finished, or it
 \* has no Workload, the user creates no more Pods, and it has fewer gated
-\* Pods than the total count.
+\* Pods than NeededPods.
 GroupIdle(g) ==
     \/ finished[g]
     \/ /\ ~exists[g] /\ ~CanCreatePod(g)
        /\ \A s \in PodStates \ {"G"} : pods[g][s] = 0
-       /\ pods[g]["G"] < count[g]
+       /\ pods[g]["G"] < NeededPods(g)
 
 \* The expected terminal state.
 Done == \A g \in Workloads : GroupIdle(g)
@@ -1290,14 +1310,14 @@ NoFinalizer(g) == Num(g, Fin) = 0
 \* and in Pod.Stop for a deletion).
 FinalizersReleasedFor(g) == (finished[g] \/ deleting[g]) ~> NoFinalizer(g)
 
-\* The group has at least the total count of runnable Pods that are not
-\* deleting.
-EnoughPods(g) == Num(g, CreateActive) >= count[g]
+\* The group has at least NeededPods runnable Pods that are not deleting.
+EnoughPods(g) == Num(g, CreateActive) >= NeededPods(g)
 
-\* Under FairSpec: a group that keeps the total count of Pods gets a
-\* Workload.
+\* Under FairSpec: a group that keeps the total count of Pods (1 Pod with
+\* fast admission) gets a Workload.
 \* Origin: upstream intent (wiki pod-group.md: Kueue creates the Workload
-\* when the group has pod-group-total-count Pods).
+\* when the group has pod-group-total-count Pods, or with the first Pod
+\* under pod-group-fast-admission).
 WorkloadCreatedFor(g) == <>[]EnoughPods(g) => <>exists[g]
 
 \* Under FairSpec: after Kueue deleted a single Pod for an eviction, the

@@ -64,7 +64,11 @@ BrokenInQueue(g) == TRUE
 BrokenCanFinishOrphan(g) == FALSE
 
 \* WorkloadCreatedFor: the job reconciler never creates the Workload.
-BrokenHasAllPods(g) == FALSE
+BrokenExcessGone(g) == FALSE
+
+\* WorkloadCreatedFor: the job reconciler waits for the total count of
+\* Pods also for a group with fast admission.
+BrokenHasNeededPods(g) == LNum(g, CreateActive) >= count[g]
 
 \* IndInv: PodLemma without its first lemma (an ungated Pod that does not
 \* end belongs to a started group).
@@ -108,6 +112,12 @@ NoOrphanFinish == ~\E g \in Singles : finished[g] /\ ~groupDone[g]
 
 \* Kueue finishes the Workload of a single Pod that failed.
 NoFailedSingleFinish == ~\E g \in Singles : finished[g] /\ Num(g, Failed) > 0
+
+\* A group with fast admission runs a Pod while it has fewer Pods than
+\* its total count.
+NoFastPartialRun ==
+    ~\E g \in FastGroups :
+        Num(g, Running) > 0 /\ Num(g, PodStates) < count[g]
 
 \* The store finalizedPods stops a reconcile of a group with a Workload:
 \* FindMatchingWorkloads returns errPendingOps.
