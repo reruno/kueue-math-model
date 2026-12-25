@@ -196,12 +196,22 @@
 (*      stays until status.active = 0, and finding 8 needs                 *)
 (*      StopWaitsForPods = FALSE. The model has no other integration       *)
 (*      (JobSet, Pod groups), where the API server rule does not apply.    *)
-(*   7. ClusterQueue deletion: one ClusterQueue. It is not created again.  *)
-(*      The stop policy (Hold, HoldAndDrain) is not a variable: a stop can *)
-(*      happen at any time. The model has its writes to a Workload         *)
-(*      (UnreserveOnQueueStop, and Evict for HoldAndDrain), but the queue  *)
-(*      manager still gives the Workloads of a stopped queue to the        *)
-(*      scheduler.                                                         *)
+(*   7. Queues: one LocalQueue and one ClusterQueue. The ClusterQueue is  *)
+(*      not created again after its deletion. By default, the stop policy  *)
+(*      is not a variable: a stop can happen at any time                   *)
+(*      (UnreserveOnQueueStop, and Evict for HoldAndDrain). The            *)
+(*      configurations queue-stop* track the stop policies of both queues  *)
+(*      (StopPolicies): the queue manager, the scheduler and the Workload  *)
+(*      reconciler act on them. Limits there: the model does not track the *)
+(*      Requeued condition (a Workload that HoldAndDrain evicted waits for *)
+(*      Requeued=True after the restart), the deletion of the LocalQueue,  *)
+(*      a stop of a deleted ClusterQueue, and a second LocalQueue (the     *)
+(*      requeue triggers of the Workloads of a stopped LocalQueue do not   *)
+(*      reach the other LocalQueues of the ClusterQueue). These            *)
+(*      configurations do not track the check states. Without the stop     *)
+(*      policies and the tracked check states, UnreserveOnQueueStop does   *)
+(*      not need the reconcile path of an active Workload without          *)
+(*      DeactivationTarget, or of an evicted one (QueueBlocks).            *)
 (*   8. WaitForPodsReady: backoffLimitCount = 0 only, so a PodsReady       *)
 (*      timeout sets DeactivationTarget and never evicts. The model does   *)
 (*      not track PodsReady (a timeout can happen at any time for an       *)
@@ -343,6 +353,21 @@ ASSUME
 QueueStates == {"none", "heap", "inadm", "nom", "out"}
 CacheStates == {"none", "assumed", "synced"}
 CQObjStates == {"live", "deleting", "gone"}
+
+\* The stop policies (spec.stopPolicy) of a LocalQueue or a ClusterQueue.
+AllStopPolicies == {"None", "Hold", "HoldAndDrain"}
+
+\* The stop policies that a user can set on the LocalQueue and on the
+\* ClusterQueue. By default ({}), the model does not track the stop
+\* policies: the Workload reconciler can remove the reservation of a
+\* Workload that is not admitted at any time (UnreserveOnQueueStop), as
+\* for a queue that a user can stop at any time, and only the generic
+\* Evict drains a queue. The configurations queue-stop* track them
+\* (StopPolicies <- AllStopPolicies).
+StopPolicies == {}
+
+\* The model tracks the stop policies.
+TracksStop == StopPolicies # {}
 CQMemStates == {"active", "terminating", "none"}
 
 
@@ -493,10 +518,16 @@ VARIABLES
     \* @writes: call pkg/cache/scheduler.Cache.TerminateClusterQueue
     \* @writes: call pkg/cache/scheduler.Cache.DeleteClusterQueue
     \* @writes: call pkg/cache/queue.Manager.DeleteClusterQueue
-    cqMem          \* cqMem: the ClusterQueue in the scheduler cache and in
+    cqMem,         \* cqMem: the ClusterQueue in the scheduler cache and in
                    \*   the queue manager. "active", "terminating"
                    \*   (TerminateClusterQueue), "none" (the delete event
                    \*   removed it).
+    \* The stop policies of the queues (see StopPolicies). The model has one
+    \* LocalQueue, which points to the one ClusterQueue.
+    \* @writes: api kueue.x-k8s.io/LocalQueue
+    lqStop,        \* lqStop: spec.stopPolicy of the LocalQueue: "None",
+                   \*   "Hold" or "HoldAndDrain".
+    cqStop         \* cqStop: spec.stopPolicy of the ClusterQueue.
 
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
               deleting, gone, dt, created, replFor, checks>>
@@ -504,7 +535,7 @@ jobVars   == <<suspended, stopping, running, jobDone, statusActive, terminating,
               parallelism>>
 schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
               preemptExpected>>
-cqVars    == <<cqObj, cqMem>>
+cqVars    == <<cqObj, cqMem, lqStop, cqStop>>
 vars      == <<wlVars, jobVars, schedVars, seen, stale, hist, cqVars>>
 
 \* The variables that Lifecycle does not have, except stale and hist. A
@@ -804,7 +835,7 @@ InadmissibleStays(w, n) == TRUE
 QueueAfterEvent(w) ==
     LET n == Delivered(w) IN
     IF queue[w] = "nom" THEN "nom"
-    ELSE IF n.gone \/ n.finished \/ ~n.active \/ cqMem = "none" THEN "none"
+    ELSE IF n.gone \/ n.finished \/ ~n.active \/ cqMem = "none" \/ lqStop # "None" THEN "none"
     ELSE IF seen[w].finished THEN queue[w]
     ELSE IF ~(CopyAdmissible(n) /\ n.created) THEN "none"
     ELSE IF queue[w] = "out" THEN "out"
@@ -881,7 +912,7 @@ StatusAfter(w, n) == IF JobStatusLag THEN statusActive[w] ELSE n
 \*       FailedAfterNomination is an immediate requeue
 \*       (RequeueIfNotPresent).
 RequeueAfterFail(w) ==
-    IF CopyAdmissible(seen[w]) /\ cqMem # "none" THEN "heap" ELSE "none"
+    IF CopyAdmissible(seen[w]) /\ cqMem # "none" /\ lqStop = "None" THEN "heap" ELSE "none"
 
 \* The scheduler moves the inadmissible Workloads back to the heap when it
 \* removes the assumed entry of w after a failed patch. Kueue does not do
@@ -939,7 +970,7 @@ BulkAfterFail(w) == BulkAfter(RequeueOnPatchFail(w) /\ cache[w] = "assumed")
 \* @code: pkg/scheduler.Scheduler.requeueAndUpdate
 \* @code: pkg/cache/queue.ClusterQueue.requeueIfNotPresent
 \* Note: requeueAndUpdate calls RequeueWorkload.
-RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) THEN "inadm" ELSE "none"
+RequeueAfterNoFit(w) == IF CopyAdmissible(seen[w]) /\ lqStop = "None" THEN "inadm" ELSE "none"
 
 \* The queue after a pop of w that does not fit. If w goes to the
 \* inadmissible list, the queue also moves the Workloads in the heap with
@@ -1003,7 +1034,8 @@ NoCycleInProgress == \A v \in Workloads : queue[v] # "nom"
 \* @code: pkg/cache/scheduler.skipInactiveCQReason
 \* Note: schedule calls Heads, then Snapshot. heads examines
 \*       ClusterQueueActive.
-HeadOfActiveCQ(w) == queue[w] = "heap" /\ cqMem = "active" /\ NoCycleInProgress
+HeadOfActiveCQ(w) ==
+    queue[w] = "heap" /\ cqMem = "active" /\ cqStop = "None" /\ NoCycleInProgress
 
 \* The popped w is a new head: the cache does not charge w. Then Pop (w
 \* fits in the snapshot) or RejectNoFit (w does not fit) follows. A patch
@@ -1152,12 +1184,12 @@ PreemptionObserved(w) == ~preemptExpected[w]
 \* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
 \* @code: pkg/cache/queue.Manager.AddOrUpdateWorkloadWithoutLock
 \* Note: handleDelete calls ObservedUID first. AddOrUpdateWorkloadWithoutLock
-\*       returns early for a Workload that is not admissible or a
-\*       ClusterQueue that does not exist, else it calls ObservedUID after
-\*       PushOrUpdate.
+\*       returns early for a Workload that is not admissible, a stopped
+\*       LocalQueue or a ClusterQueue that does not exist, else it calls
+\*       ObservedUID after PushOrUpdate.
 EventObservesPreemption(w) ==
     LET n == Delivered(w) IN
-    n.gone \/ (~seen[w].finished /\ CopyAdmissible(n) /\ n.created /\ cqMem # "none")
+    n.gone \/ (~seen[w].finished /\ CopyAdmissible(n) /\ n.created /\ cqMem # "none" /\ lqStop = "None")
 
 \* The copy of w that the job reconciler reads: the informer cache. Its
 \* reads go through the cached client, and it acts on them when it writes
@@ -1210,6 +1242,8 @@ Init ==
     /\ hist         = [w \in Workloads |-> <<>>]
     /\ cqObj        = "live"
     /\ cqMem        = "active"
+    /\ lqStop       = "None"
+    /\ cqStop       = "None"
 
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
@@ -1744,6 +1778,71 @@ RetryInadmissible ==
     /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
                    seen, stale, hist, cqVars>>
 
+\* The LocalQueue controller adds the LocalQueue to the queue manager again
+\* after its stop policy changes to None. The queue manager lists the
+\* Workloads of the LocalQueue from the informer cache (seen), and pushes
+\* each admissible one to the heap. It does not push a Workload that the
+\* scheduler checked out ("nom", "out"). It is a separate operator, so
+\* that MCControllers.broken-resume-adds-none.cfg can replace it.
+ResumeQueue(v) ==
+    IF queue[v] = "none" /\ CopyAdmissible(seen[v]) /\ seen[v].created /\ cqMem # "none"
+    THEN "heap" ELSE queue[v]
+
+\* A user changes spec.stopPolicy of the LocalQueue, and the LocalQueue
+\* controller handles the update event. The Workload reconciler and the
+\* queue manager read the LocalQueue from the same informer, so the model
+\* has one step for the write and the event. If the new policy is not
+\* None, the queue manager removes the LocalQueue and its queued
+\* Workloads. Its requeues and its event handler then find no LocalQueue
+\* (see QueueAfterEvent, RequeueAfterFail and RequeueAfterNoFit). If the
+\* new policy is None, the queue manager adds the LocalQueue again
+\* (ResumeQueue).
+\* @env: user: a user changes spec.stopPolicy of the LocalQueue.
+\* @code: pkg/controller/core.LocalQueueReconciler.Update
+\* @code: pkg/cache/queue.Manager.DeleteLocalQueue
+\* @code: pkg/cache/queue.Manager.AddLocalQueue
+\* @code: pkg/cache/queue.ClusterQueue.DeleteFromLocalQueue
+\* @code: pkg/cache/queue.ClusterQueue.AddFromLocalQueue
+\* Note: DeleteFromLocalQueue removes the Workloads from the
+\*       ClusterQueue, but it does not remove their hashes from
+\*       hashToBulkMoveReason (bulkMoved). PushActiveIfNotPresent skips a
+\*       Workload that the scheduler checked out.
+SetLQStop(p) ==
+    /\ TracksStop
+    /\ p \in StopPolicies /\ p # lqStop
+    /\ lqStop' = p
+    /\ queue' = [v \in Workloads |->
+                   IF p # "None"
+                   THEN IF queue[v] \in {"heap", "inadm"} THEN "none" ELSE queue[v]
+                   ELSE ResumeQueue(v)]
+    /\ UNCHANGED <<wlVars, jobVars, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
+                   preemptExpected, seen, stale, hist, cqObj, cqMem, cqStop>>
+
+\* A user changes spec.stopPolicy of the ClusterQueue, and the
+\* ClusterQueue controller handles the update event. The cache marks a
+\* ClusterQueue with a policy other than None as stopped, so that it is
+\* not active, and the scheduler takes no head from it (HeadOfActiveCQ).
+\* The queue keeps its Workloads. The change of the spec moves the
+\* inadmissible Workloads back to the heap, as RetryInadmissible does.
+\* The model does not change the stop policy of a ClusterQueue that is
+\* deleted: the controller then does not update the cache and the queue
+\* manager.
+\* @env: user: a user changes spec.stopPolicy of the ClusterQueue.
+\* @code: pkg/controller/core.ClusterQueueReconciler.Update
+\* @code: pkg/cache/scheduler.Cache.UpdateClusterQueue
+\* @code: pkg/cache/queue.Manager.UpdateClusterQueue
+\* Note: clusterQueueSpecOrQuotaUpdated is true for a change of the spec.
+\*       clusterQueue.updateClusterQueue sets isStopped.
+SetCQStop(p) ==
+    /\ TracksStop
+    /\ cqObj = "live"
+    /\ p \in StopPolicies /\ p # cqStop
+    /\ cqStop' = p
+    /\ queue' = [v \in Workloads |-> IF queue[v] = "inadm" THEN "heap" ELSE queue[v]]
+    /\ bulkMoved' = {}
+    /\ UNCHANGED <<wlVars, jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected,
+                   seen, stale, hist, cqObj, cqMem, lqStop>>
+
 -----------------------------------------------------------------------------
 (* Actions of the Workload reconciler and of the evictors. They are the    *)
 (* actions of Lifecycle. The Workload reconciler reads seen[w] and writes  *)
@@ -1792,6 +1891,52 @@ NoCheckEviction(w) ==
     /\ ~(Contract!HasRejected(w) /\ active[w])
     /\ ~(Contract!HasRetry(w) /\ ~Contract!HasRejected(w) /\ ~evicted[w])
 
+\* The LocalQueue or the ClusterQueue has the stop policy HoldAndDrain.
+DrainPolicySet == "HoldAndDrain" \in {lqStop, cqStop}
+
+\* The LocalQueue or the ClusterQueue has a stop policy other than None.
+QueueStopped == lqStop # "None" \/ cqStop # "None"
+
+\* The LocalQueue or the ClusterQueue of w has the stop policy
+\* HoldAndDrain. It is a separate operator, so that
+\* MCControllers.broken-drain-never.cfg can replace it.
+DrainsOnStop(w) == DrainPolicySet
+
+\* The Workload reconciler evicts an admitted Workload, because its
+\* LocalQueue or its ClusterQueue has the stop policy HoldAndDrain. Only
+\* the configurations with the stop policies (TracksStop) have this step;
+\* the others have the generic Evict for it. The reconciler gets to the
+\* queue checks only for an active Workload without DeactivationTarget
+\* (an inactive Workload that is not evicted goes to reconcileInactive),
+\* and only after the checks of reconcileCheckBasedEviction.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileOnLocalQueueActiveState
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileOnClusterQueueActiveState
+\* @code: pkg/workload.Evict
+\* Note: Evict uses the default options (strict). The reason is
+\*       LocalQueueStopped or ClusterQueueStopped; the model does not
+\*       track the reason and the Requeued condition.
+DrainOnQueueStop(w) ==
+    /\ TracksStop
+    /\ DrainsOnStop(w)
+    /\ active[w] /\ ~dt[w] /\ admitted[w]
+    /\ NoCheckEviction(w)
+    /\ Evict(w)
+
+\* The LocalQueue or the ClusterQueue of w blocks its reservation: its stop
+\* policy is not None, or the ClusterQueue is deleted. Without the stop
+\* policies (~TracksStop), a user can stop a queue at any time. The
+\* reconciler gets to the queue checks only for an active Workload
+\* without DeactivationTarget, or for an evicted one: for an inactive
+\* Workload that is not evicted, reconcileInactive evicts it first and
+\* sets its checks to Pending. The configurations without the stop
+\* policies and without the tracked check states do not have this
+\* guard, so that their state counts do not change (model limit 7). It
+\* is a separate operator, so that
+\* MCControllers.broken-stop-never-releases.cfg can replace it.
+QueueBlocks(w) ==
+    /\ ~TracksStop \/ QueueStopped \/ cqObj # "live"
+    /\ (~TracksStop /\ ~TracksChecks) \/ (~dt[w] /\ (active[w] \/ evicted[w]))
+
 \* The Workload reconciler examines only w when it removes the reservation
 \* of w for a stopped queue. It does not examine the other slots of an
 \* elastic Job. Open finding E7 of ElasticJob: the Job of a new slot that
@@ -1803,10 +1948,11 @@ UnreserveAllowed(w) == TRUE
 \* The Workload reconciler removes the reservation of a Workload that is
 \* not admitted, because its LocalQueue or ClusterQueue is stopped,
 \* terminating or missing. It reads seen[w] and writes with a strict
-\* patch. The queue state is not modeled, so the step can happen at any
-\* time: a user can stop or delete a queue at any time. It is the step
-\* Lifecycle!UnreserveOnQueueStop, without the guard CanUnreserve
-\* (UnreserveAllowed).
+\* patch. Without the stop policies (~TracksStop), the step can happen at
+\* any time: a user can stop or delete a queue at any time. With them,
+\* the step needs a stopped queue or a deleted ClusterQueue (QueueBlocks).
+\* It is the step Lifecycle!UnreserveOnQueueStop, without the guard
+\* CanUnreserve (UnreserveAllowed).
 \* @code: pkg/controller/core.WorkloadReconciler.reconcileOnLocalQueueActiveState
 \* @code: pkg/controller/core.WorkloadReconciler.reconcileOnClusterQueueActiveState
 \* @code: pkg/controller/core.WorkloadReconciler.markUnadmitted
@@ -1816,6 +1962,7 @@ UnreserveAllowed(w) == TRUE
 \*       options (strict).
 UnreserveOnQueueStop(w) ==
     /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
+    /\ QueueBlocks(w)
     /\ NoCheckEviction(w)
     /\ UnreserveAllowed(w)
     /\ StrictWrite(w)
@@ -2112,7 +2259,7 @@ DeleteCQ ==
     /\ CQDeletion
     /\ cqObj = "live"
     /\ cqObj' = "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqMem>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, cqMem, lqStop, cqStop>>
 
 \* The ClusterQueue reconciler marks the deleted ClusterQueue as
 \* terminating in the cache. In the same reconcile, it removes the
@@ -2126,7 +2273,7 @@ ReconcileDeletedCQ ==
     /\ cqMem = "active" \/ CQFinalizerFree
     /\ cqMem' = "terminating"
     /\ cqObj' = IF CQFinalizerFree THEN "gone" ELSE "deleting"
-    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist>>
+    /\ UNCHANGED <<wlVars, jobVars, schedVars, seen, stale, hist, lqStop, cqStop>>
 
 \* The delete event of the ClusterQueue. The cache and the queue manager
 \* remove the ClusterQueue and its Workloads.
@@ -2141,7 +2288,7 @@ HandleCQDelete ==
                    IF queue[w] \in {"heap", "inadm"} THEN "none" ELSE queue[w]]
     /\ bulkMoved' = {}
     /\ UNCHANGED <<wlVars, jobVars, inflight, older, copyDT, copyCount, copyChecks, preemptExpected, seen, stale, hist,
-                   cqObj>>
+                   cqObj, lqStop, cqStop>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Kubernetes Job controller and the kubelet                *)
@@ -2242,6 +2389,7 @@ DisruptionStep(w) ==
     \/ TriggerDeactivation(w) \/ DeactivateByTarget(w) \/ WatchRelist(w)
     \/ \E c \in Checks, st \in CheckStates : SetCheckState(w, c, st)
     \/ EvictOnRetry(w) \/ ResetRetryChecks(w) \/ TargetOnReject(w)
+    \/ DrainOnQueueStop(w)
 
 \* The deletion of the ClusterQueue and its cleanup steps.
 CQStep == DeleteCQ \/ ReconcileDeletedCQ \/ HandleCQDelete
@@ -2251,10 +2399,15 @@ CQStep == DeleteCQ \/ ReconcileDeletedCQ \/ HandleCQDelete
 \* Progress depends on the triggers of the Workload event handler.
 QueueStep == RetryInadmissible
 
+\* A user changes the stop policy of the LocalQueue or of the
+\* ClusterQueue.
+StopStep == \E p \in StopPolicies : SetLQStop(p) \/ SetCQStop(p)
+
 Next ==
     \/ \E w \in Workloads : ProgressStep(w) \/ DisruptionStep(w)
     \/ CQStep
     \/ QueueStep
+    \/ StopStep
     \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -2273,6 +2426,10 @@ ExtensionFairness ==
            \A w \in Workloads :
                /\ SF_vars(EvictOnRetry(w))
                /\ SF_vars(TargetOnReject(w))
+    /\ TracksStop =>
+           \A w \in Workloads :
+               /\ SF_vars(DrainOnQueueStop(w))
+               /\ SF_vars(UnreserveOnQueueStop(w))
     /\ CQDeletion =>
            /\ WF_vars(ReconcileDeletedCQ)
            /\ WF_vars(HandleCQDelete)
@@ -2376,6 +2533,8 @@ TypeOK ==
     /\ \A w \in Workloads : Len(hist[w]) <= WatchHistory
     /\ cqObj        \in CQObjStates
     /\ cqMem        \in CQMemStates
+    /\ lqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    /\ cqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
 
 \* The scheduler never sees more used quota than the nominal quota.
 \* Origin: upstream intent (the scheduler assumes a Workload only if it
@@ -2394,12 +2553,13 @@ CacheCoversReservations ==
 \* An admissible Workload that no write and no patch waits for is in the
 \* queue: in the heap, in the inadmissible list, or popped in this cycle.
 \* If the queue loses it, it never gets a reservation again. This does not
-\* apply after the queue manager removed the ClusterQueue.
+\* apply after the queue manager removed the ClusterQueue, or while the
+\* LocalQueue is stopped (the queue manager removed the LocalQueue).
 \* Origin: upstream intent (an admissible Workload stays in the queue,
 \* workload.IsAdmissible and Manager.requeueWorkloadLocked).
 QueueHoldsAdmissible ==
     \A w \in Workloads :
-        Admissible(w) /\ Synced(w) /\ ~inflight[w] /\ cqMem # "none"
+        Admissible(w) /\ Synced(w) /\ ~inflight[w] /\ cqMem # "none" /\ lqStop = "None"
             => queue[w] \in {"heap", "inadm", "nom"}
 
 \* No Workload has a reservation in a ClusterQueue that the API server
@@ -2557,9 +2717,10 @@ CopyLemmas(r) ==
     /\ r.cache = "synced" => CopyCharged(r.seen)
     /\ r.queue = "out" /\ ~r.inflight => CopyPending(r.seen)
     /\ r.queue \in {"heap", "inadm"} => CopyAdmissible(r.seen)
-    \* With CQDeletion, QueueHoldsAdmissible in IndInv takes this place.
+    \* With CQDeletion or the stop policies, QueueHoldsAdmissible in IndInv
+    \* takes this place.
     /\ admissible /\ ~r.stale /\ ~r.inflight =>
-           CQDeletion \/ r.queue \in {"heap", "inadm", "nom"}
+           CQDeletion \/ TracksStop \/ r.queue \in {"heap", "inadm", "nom"}
 
 \* The lemma about the check states in the copy of the scheduler: only a
 \* popped Workload or a patch in flight has a copy. It is a separate
@@ -2593,7 +2754,10 @@ BulkHolders ==
 \* BulkHolders: every other step that takes the last such Workload out of
 \* this set also moves the inadmissible Workloads back to the heap, which
 \* clears the map.
-BulkLemma == bulkMoved \subseteq {Hash(seen[v], v) : v \in BulkHolders}
+\* With the stop policies, the stop of the LocalQueue removes its
+\* Workloads from the ClusterQueue, but keeps their hashes in the map
+\* (DeleteFromLocalQueue), so the lemma does not apply.
+BulkLemma == TracksStop \/ bulkMoved \subseteq {Hash(seen[v], v) : v \in BulkHolders}
 
 \* At most one admission patch of each Workload is in flight: the
 \* scheduler pops w again only after the event or the patch result
@@ -2620,6 +2784,8 @@ IndInvGlobal ==
     /\ cqMem = "none" => cqObj = "gone" /\ \A w \in Workloads : cache[w] = "none"
     /\ cqMem = "terminating" => cqObj # "live"
     /\ cqObj = "gone" => cqMem # "active"
+    \* The queue manager has no Workload of a stopped LocalQueue.
+    /\ lqStop # "None" => \A v \in Workloads : queue[v] \notin {"heap", "inadm"}
     /\ NoReservationInDeletedCQ
     /\ \A v, u \in Workloads : queue[v] = "nom" /\ queue[u] = "nom" => v = u
     \* Pop checks the quota in the snapshot. Until Assume, no step adds
@@ -2663,7 +2829,8 @@ SchedulerFairness ==
 \* A Workload in the inadmissible list does not wait there for good while
 \* the free quota in the cache covers it: an event moves it back to the
 \* heap, or the quota becomes used again. A ClusterQueue that is not
-\* active pops no Workload, so this does not apply then. The deadlock check does not see
+\* active or that is stopped pops no Workload, so this does not apply
+\* then. The deadlock check does not see
 \* such a wait (see the header), and QueueHoldsAdmissible accepts the
 \* inadmissible list as a place in the queue.
 \* Origin: upstream intent (BestEffortFIFO retries an inadmissible Workload
@@ -2672,7 +2839,7 @@ SchedulerFairness ==
 InadmissibleRetried ==
     \A w \in Workloads :
         (queue[w] = "inadm" /\ FitsSnapshot(w))
-            ~> (queue[w] # "inadm" \/ ~FitsSnapshot(w) \/ cqMem # "active")
+            ~> (queue[w] # "inadm" \/ ~FitsSnapshot(w) \/ cqMem # "active" \/ cqStop # "None")
 
 \* With the tracked check states, a Workload can wait in the inadmissible
 \* list because of a Retry or a Rejected check (RejectFailedChecks). It
@@ -2687,10 +2854,43 @@ ChecksRequeueFairness ==
         /\ SF_vars(TargetOnReject(w))
         /\ SF_vars(DeactivateByTarget(w))
 
-\* InadmissibleRetried under SchedulerFairness and ChecksRequeueFairness.
+\* An assumption about the user: spec.active of each Workload eventually
+\* stays the same. The user step Deactivate is the same transition as
+\* DeactivateByTarget. Without this assumption, a user who reactivates a
+\* Workload with DeactivationTarget again and again, before the informer
+\* delivers the inactive object, keeps it in the inadmissible list, and
+\* the fairness of DeactivateByTarget holds
+\* (MCControllers.check-states-two.cfg).
+ActiveSettles == \A w \in Workloads : <>[]active[w] \/ <>[]~active[w]
+
+\* InadmissibleRetried under SchedulerFairness and ChecksRequeueFairness,
+\* for a user who eventually stops changing spec.active (ActiveSettles).
 \* The configurations with the tracked check states check it.
 InadmissibleRetriedIfChecksFair ==
-    SchedulerFairness /\ ChecksRequeueFairness => InadmissibleRetried
+    SchedulerFairness /\ ChecksRequeueFairness /\ ActiveSettles => InadmissibleRetried
+
+\* With the stop policies: the Workload reconciler evicts an admitted
+\* Workload while its LocalQueue or its ClusterQueue has the stop policy
+\* HoldAndDrain, unless the Workload finishes, is deactivated, or the
+\* policy changes first.
+\* Origin: upstream intent (KEP-1283 "Kueue stop policy": HoldAndDrain
+\* evicts the admitted Workloads; the API comment of StopPolicy in
+\* apis/kueue/v1beta2/clusterqueue_types.go).
+DrainEvictsFor(w) ==
+    (admitted[w] /\ ~evicted[w] /\ ~finished[w] /\ DrainPolicySet)
+        ~> (evicted[w] \/ ~admitted[w] \/ finished[w] \/ ~active[w] \/ dt[w] \/ ~DrainPolicySet)
+
+\* With the stop policies: the Workload reconciler removes the reservation
+\* of a Workload that is not admitted while its LocalQueue or its
+\* ClusterQueue is stopped, unless the Workload gets admitted or
+\* finishes, or the queue starts again first.
+\* Origin: upstream intent (KEP-1283 "Kueue stop policy": a stopped queue
+\* releases the quota of the Workloads that are not admitted;
+\* WorkloadReconciler.reconcileOnLocalQueueActiveState and
+\* reconcileOnClusterQueueActiveState).
+StopReleasesFor(w) ==
+    (reserved[w] /\ ~admitted[w] /\ ~finished[w] /\ QueueStopped)
+        ~> (~reserved[w] \/ admitted[w] \/ finished[w] \/ ~QueueStopped)
 
 \* InadmissibleRetried under SchedulerFairness. The correct
 \* configurations check it under Spec: it needs no fairness of

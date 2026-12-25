@@ -169,6 +169,22 @@ PreemptKeepsChecks(w) == checks[w]
 \* ContractRejectedDeactivatesIfFair must fail.
 NoTargetNever(w) == FALSE
 
+\* The Workload reconciler does not evict for HoldAndDrain.
+\* MCControllers.broken-drain-never.cfg: DrainEvictsIfFair must fail.
+DrainNever(w) == FALSE
+
+\* The Workload reconciler does not remove the reservation for a stopped
+\* queue.
+\* MCControllers.broken-stop-never-releases.cfg: StopReleasesIfFair must
+\* fail.
+QueueBlocksNever(w) == FALSE
+
+\* The queue manager does not add the Workloads of the LocalQueue again
+\* when its stop policy changes to None.
+\* MCControllers.broken-resume-adds-none.cfg: QueueHoldsAdmissible must
+\* fail.
+ResumeAddsNone(v) == queue[v]
+
 \* The scheduler skips the quota check.
 \* MCControllers.broken-snapshot-quota.cfg: SnapshotQuotaSafety must fail.
 FitsSnapshotIgnoreQuota(w) == TRUE
@@ -310,6 +326,15 @@ NoAdmitAtReservation ==
 NoEvictionOnRetry ==
     [][\A w \in Workloads : ~(~evicted[w] /\ evicted'[w] /\ Contract!HasRetry(w))]_vars
 
+\* The Workload reconciler evicts an admitted Workload for HoldAndDrain.
+NoDrainEviction == [][\A w \in Workloads : ~DrainOnQueueStop(w)]_vars
+
+\* The stop policy of the LocalQueue changes to None, and the queue
+\* manager pushes a Workload to the heap again.
+NoResumeRequeue ==
+    [][\A w \in Workloads :
+          ~(lqStop # "None" /\ lqStop' = "None" /\ queue[w] = "none" /\ queue'[w] = "heap")]_vars
+
 -----------------------------------------------------------------------------
 (* Liveness checks with less fairness                                      *)
 
@@ -354,12 +379,20 @@ FreeQuotaWrite(w) ==
 \*   the negation, not 2^4. CleanupFairness implies it, because
 \*   SF_v(A) /\ SF_v(B) => SF_v(A \/ B), and ReleaseDeleted is never
 \*   enabled without WorkloadDeletion.
+\* - SF_ ReleaseAfterEviction(w) and SF_ MarkFinished(w), only with the
+\*   tracked check states: a check controller can set Rejected again and
+\*   again, so the Workload reconciler sets DeactivationTarget again and
+\*   again. With a user who deactivates and reactivates w each time,
+\*   EvictInactive of the evicted w is the step of FreeQuotaWrite in each
+\*   round, and the release never happens
+\*   (MCControllers.check-states-two.cfg).
 ReleaseFairness(w) ==
     /\ WF_vars(HandleEvent(w))
     /\ WF_vars(StopJob(w))
     /\ WF_vars(PodStop(w))
     /\ JobStatusLag => WF_vars(SyncJobStatus(w))
     /\ SF_vars(FreeQuotaWrite(w))
+    /\ TracksChecks => SF_vars(ReleaseAfterEviction(w)) /\ SF_vars(MarkFinished(w))
 
 ContractEvictionCompletesIfFair ==
     \A w \in Workloads :
@@ -405,6 +438,28 @@ ContractRejectedDeactivatesIfFair ==
 \* entry of w when it handles the write that removed the reservation.
 CacheReleasesQuotaIfFair ==
     \A w \in Workloads : WF_vars(HandleEvent(w)) => CacheReleasesQuotaFor(w)
+
+\* DrainEvicts needs the eviction for HoldAndDrain. It is a strict write,
+\* so the event handler must deliver the earlier writes, and the
+\* admission patch must complete.
+DrainEvictsIfFair ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(PatchDone(w))
+        /\ SF_vars(DrainOnQueueStop(w))
+        => DrainEvictsFor(w)
+
+\* StopReleases needs the release for a stopped queue. A Workload with
+\* DeactivationTarget gets the release only after the deactivation
+\* (DeactivateByTarget) and the eviction (EvictInactive).
+StopReleasesIfFair ==
+    \A w \in Workloads :
+        /\ WF_vars(HandleEvent(w))
+        /\ SF_vars(PatchDone(w))
+        /\ SF_vars(UnreserveOnQueueStop(w))
+        /\ SF_vars(DeactivateByTarget(w))
+        /\ SF_vars(EvictInactive(w))
+        => StopReleasesFor(w)
 
 -----------------------------------------------------------------------------
 (* State constraints *)
@@ -525,15 +580,19 @@ AssignLocal(f) ==
     /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]
     /\ hist         = [w \in Workloads |-> <<>>]
-    \* Every set that satisfies BulkLemma.
-    /\ bulkMoved    \in SUBSET {Hash(f[v].seen, v) :
-                                 v \in {x \in Workloads :
-                                          (f[x].queue = "inadm" \/ f[x].deleting)
-                                          /\ f[x].cache = "none"}}
+    \* Every set that satisfies BulkLemma. With the stop policies, every
+    \* set of hashes (see BulkLemma).
+    /\ bulkMoved    \in IF TracksStop THEN SUBSET Hashes
+                       ELSE SUBSET {Hash(f[v].seen, v) :
+                                      v \in {x \in Workloads :
+                                               (f[x].queue = "inadm" \/ f[x].deleting)
+                                               /\ f[x].cache = "none"}}
     \* Without CQDeletion, only one value is possible (IndInvGlobal). The
     \* sets are small, so that TLC does not test the other values.
     /\ cqObj        \in IF CQDeletion THEN CQObjStates ELSE {"live"}
     /\ cqMem        \in IF CQDeletion THEN CQMemStates ELSE {"active"}
+    /\ lqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    /\ cqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
     \* TypeOK and the local lemmas hold by the construction of f.
     /\ IndInvGlobal
 

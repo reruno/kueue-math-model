@@ -23,8 +23,8 @@ the Kueue code and to the
 
 | Level | Spec | State |
 |---|---|---|
-| 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks, job start and stop, Workload deletion. | Done. |
-| 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation. Refines the contract. | In progress: 13 open findings, 9 model limits (see `docs/roadmap.md`). |
+| 1. Contract | `tla-plus/Lifecycle/`: the Workload lifecycle, quota, eviction, deactivation, AdmissionChecks and their states (`Pending`, `Ready`, `Retry`, `Rejected`), job start and stop, Workload deletion. | Done. |
+| 2. Controllers | `tla-plus/Controllers/`: the informer copy and the write kinds, the scheduler cache, the async admission patch, the Workload event handler, the lag of `status.active`, the deletion of a Workload and of the ClusterQueue, WaitForPodsReady deactivation, the AdmissionCheck states, the stop policies of the LocalQueue and the ClusterQueue. Refines the contract. | In progress: 18 open findings, 9 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/ElasticJob/`: elastic jobs (WorkloadSlices), the job reconciler, the ungater, the finish of the replaced slot, and the partial scale-up (gate `ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp`). Refines the contract. Later: partial preemption of slots, a second elastic Job. | In progress: 8 open findings of `ElasticJob` (E1 to E4, E6 to E9), 7 model limits (see `docs/roadmap.md`). |
 | 3. Features | `tla-plus/Scheduler/`: the quota decision of the Kueue scheduler for one cycle: Cohorts and hierarchical Cohorts, borrowing, `borrowingLimit`, `lendingLimit`, several ResourceFlavors, flavor fungibility, partial admission, the decision NoFit, Fit or Preempt. Refines the contract (`docs/scheduler.md`). | In progress: 1 open finding (S1), 6 model limits. |
 | 3. Features | `tla-plus/ConcurrentAdmission/`: Concurrent Admission (gate `ConcurrentAdmission`, Alpha): the variant controller, the Variant Workloads of each Parent Workload, the migration modes, the copy of the admission to the Parent, the eviction and the deactivation of Parents and Variants. Refines the contract (`docs/concurrent-admission.md`). | In progress: 5 open findings (CA1 to CA5), 7 model limits. |
@@ -256,6 +256,11 @@ copy.
 | `MCLifecycle.checks.cfg` | the same, with AdmissionChecks | 266,112 | No error. |
 | `MCLifecycle.progress.cfg` | the same, with AdmissionChecks, no disruptions | 1,737 | No error: `Progress`. |
 | `MCLifecycle.inductive.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks | 16,356 start states | No error: `IndInv` is inductive. |
+| `MCLifecycle.check-states.cfg` | 2 Workloads, quota 2, counts 1..2, one tracked AdmissionCheck (`CheckNames <- OneCheck`) | 59,904 | No error: the safety properties, `AdmittedOnlyWhenChecksReady`, `EvictionResetsChecks`, `RetryEvictsWorkload` and `RejectedDeactivates`. |
+| `MCLifecycle.check-states-two.cfg` | 1 Workload, quota 2, counts 1..2, two tracked AdmissionChecks | 1,248 | No error. |
+| `MCLifecycle.check-states-three.cfg` | 3 Workloads, quota 2, count 1, one tracked AdmissionCheck | 2,101,248 | No error: the safety properties. |
+| `MCLifecycle.progress-check-states.cfg` | 3 Workloads, quota 3, counts 1..2, one tracked AdmissionCheck, no disruptions | 2,344 | No error: `Progress`. |
+| `MCLifecycle.inductive-check-states.cfg` | 2 Workloads, quota 2, counts 1..2, one tracked AdmissionCheck | 261,696 | No error: `IndInv` is inductive. |
 | `MCLifecycle.inductive-nochecks.cfg` | the same, no AdmissionChecks | 16,356 start states | No error. |
 | `MCLifecycle.deletion.cfg` | 2 Workloads, quota 2, counts 1..2, no AdmissionChecks, Workload deletion | 24,656 | No error: all invariants and properties, and `DeletionFreesQuota`. With 3 Workloads, the liveness check takes more than 10 minutes. |
 | `MCLifecycle.inductive-deletion.cfg` | 2 Workloads, quota 2, with AdmissionChecks, Workload deletion | 83,396 start states | No error. |
@@ -263,8 +268,8 @@ copy.
 | `MCLifecycle.inductive-elastic.cfg` | the same | 136,702 start states | No error: `IndInv` with `ElasticJobLemma` is inductive. |
 | `MCLifecycle.partial.cfg` | 3 Workloads, quota 3, counts 1..2, partial admission (`MinCount <- PartialMinCount`), no AdmissionChecks | 652,800 | No error: all invariants and properties. |
 | `MCLifecycle.inductive-partial.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission | 74,116 start states | No error. |
-| 17 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
-| 14 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. `witness-shrink-admission` shows a shrink of an admitted slot (`ShrinkAdmission`). |
+| 21 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
+| 18 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. `witness-shrink-admission` shows a shrink of an admitted slot (`ShrinkAdmission`). |
 
 `Controllers` (all open findings turned off in the correct configurations):
 
@@ -291,9 +296,15 @@ copy.
 | `MCControllers.podsready-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, WaitForPodsReady | 171,072 | No error: the liveness properties. |
 | `MCControllers.watch.cfg` (long) | the same as `MCControllers.cfg`, the informer delivers each write as its own update (`WatchHistory = 1`) | 1,331,428 | No error: the safety properties, `IndInv` and `ContractSpec`. |
 | `MCControllers.watch-checks.cfg` (long) | the same as `MCControllers.checks.cfg`, with `WatchHistory = 1` | 1,116,332 | No error. `make check-full` runs it. |
-| 13 broken configurations | 1 or 2 Workloads, quota 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
-| 11 witness configurations | 2 Workloads, quota 2 | small to about 28,000 | Each scenario is reachable, as expected. |
-| 15 finding configurations | 1 or 2 Workloads, quota 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
+| `MCControllers.check-states.cfg` | 2 Workloads, quota 1, count 1, one tracked AdmissionCheck, patch failures, `SYMMETRY` | 2,060,828 | No error: the safety properties, `IndInv`, `ContractSpec`, `ContractAdmittedOnlyWhenChecksReady`, `ContractEvictionResetsChecks` and `DeactivationTargetKept`. About 8 minutes. |
+| `MCControllers.check-states-two.cfg` | 1 Workload, quota 1, count 1, two tracked AdmissionChecks, patch failures | 27,317 | No error: the same, and the liveness properties, also `InadmissibleRetriedIfChecksFair`. With two Workloads, the liveness check took more than 17 minutes. |
+| `MCControllers.inductive-check-states.cfg` | 1 Workload, quota 1, count 1, one tracked AdmissionCheck | 114,256 | No error: `IndInv` is inductive. 9 to 10 minutes. |
+| `MCControllers.queue-stop.cfg` | 2 Workloads, quota 2, counts 1..2, with AdmissionChecks, patch failures, the stop policies of the LocalQueue and the ClusterQueue (`StopPolicies <- AllStopPolicies`), `SYMMETRY` | 1,324,188 | No error: the safety properties, `IndInv` and `ContractSpec`. |
+| `MCControllers.queue-stop-liveness.cfg` | 2 Workloads, quota 1, count 1, no patch failures, the stop policies | 388,200 | No error: `DrainEvictsIfFair`, `StopReleasesIfFair`, `CacheReleasesQuotaIfFair` and `InadmissibleRetriedIfSchedulerFair`. |
+| `MCControllers.inductive-queue-stop.cfg` | 1 Workload, quota 2, counts 1..2, with AdmissionChecks, the stop policies | 1,132,800 | No error: `IndInv` is inductive. |
+| 20 broken configurations | 1 or 2 Workloads, quota 1 or 2 | small to about 100,000 | Each fails on its own property, as expected. 2 of them remove one lemma of `IndInv`. |
+| 16 witness configurations | 1 or 2 Workloads, quota 1 or 2 | small to about 28,000 | Each scenario is reachable, as expected. |
+| 19 finding configurations | 1 or 2 Workloads, quota 1 or 2 | small to about 360,000 | Each open finding breaks its rule, as expected. |
 
 `ElasticJob` (all open findings turned off in the correct configurations):
 
@@ -392,10 +403,10 @@ code needs separate evidence, for example a Go integration test.
 
 ### Open findings
 
-`Controllers` models the code. In 14 cases, the code breaks the
+`Controllers` models the code. In 18 cases, the code breaks the
 contract or a model requirement. `docs/roadmap.md` explains each case. The
 reports are local drafts in `findings/`. Each trace below is the one that
-TLC reports (quota 2).
+TLC reports (quota 2; quota 1 for the findings 15 to 18).
 
 | # | Finding configuration | Trace (sequence of events) | Rule that fails |
 |---|---|---|---|
@@ -414,6 +425,10 @@ TLC reports (quota 2).
 | 12 | `finding-preempt-finished` | w1 is admitted. Its Job cannot start, and Kueue finishes w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply removes `Finished`. | `ContractSpec` |
 | 13 | `finding-preempt-drops-admitted` | w1 is reserved, and its AdmissionChecks become Ready. Kueue admits w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply removes `Admitted`. | `ContractSpec` |
 | 14 | `finding-preempt-after-queue-stop` | w1 has a reservation, and its AdmissionChecks are not Ready. A user stops the LocalQueue, and the Workload reconciler removes the reservation of w1. Before the informer delivers the write, the preemptor evicts w1 from its older cache copy, and the apply writes the reservation again. | `ContractSpec` |
+| 15 | `finding-nofit-restores-retry` | One tracked check. w1 is evicted, and the check controller sets `Retry`. Kueue releases the quota and requeues w1 at once. The scheduler pops the copy with `Retry` and does not nominate w1. The Workload reconciler sets the check to `Pending`. The status write of the scheduler sets it to `Retry` again. | `ContractSpec` |
+| 16 | `finding-patch-restores-ready` | One tracked check. w1 has a reservation, and the check is `Ready`. A queue stop removes the reservation; the check stays `Ready`. The scheduler pops w1. The user deactivates w1, Kueue evicts it and sets the check to `Pending`, and the user reactivates w1. The admission patch writes `Ready` again and sets `Admitted`. | `ContractSpec` |
+| 17 | `finding-retry-stays-inadmissible` | The start of finding 15. The scheduler puts w1 in the inadmissible list. The Workload reconciler sets the check to `Pending`. The event does not move w1 back, and w1 waits while the quota is free. | `InadmissibleRetried` |
+| 18 | `finding-nofit-removes-target` | One tracked check. w1 is evicted, and the check controller sets `Rejected`. Kueue releases the quota. The Workload reconciler sets `DeactivationTarget`. Before the informer delivers it, the scheduler pops the older copy, does not nominate w1, and its status write removes `DeactivationTarget`. | `DeactivationTargetKept` (model rule) |
 
 The override of finding 6 has two parts: `DropFromCacheKeepAssumed` and
 `RequeueOnPatchFailAlways`. A fix that keeps the assumed entry must also

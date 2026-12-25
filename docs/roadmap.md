@@ -12,7 +12,7 @@ the level below it.
 | Level | Spec | Question | State |
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
-| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 14 open findings, 9 model limits. |
+| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 18 open findings, 9 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 7 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
 | 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, and keep the contract? | In progress: 1 open finding (S1, the same code as in `Scheduler`), 6 model limits (`docs/preemption.md`). |
@@ -42,6 +42,10 @@ the current state.
 | `DeactivationFreesQuota` | liveness | A Workload that stays inactive eventually frees its quota. |
 | `DeletionFreesQuota` | liveness | A deleted Workload eventually frees its quota. Kueue releases it only when the Job is stopped and has no running Pods (`CanRemove`). |
 | `Progress` | liveness | Without disruptions, every Workload finishes, also under contention. |
+| `AdmittedOnlyWhenChecksReady` | step property | A Workload becomes `Admitted` only when all its AdmissionChecks are `Ready` (with the tracked check states, `CheckNames`). |
+| `EvictionResetsChecks` | step property | Each eviction sets all AdmissionChecks to `Pending` (`ResetChecksOnEviction`). |
+| `RetryEvictsWorkload` | liveness | A reserved Workload with a `Retry` check is eventually evicted, unless the check changes. |
+| `RejectedDeactivates` | liveness | An active Workload with a `Rejected` check and a reservation or an eviction is eventually deactivated. |
 
 For deactivation, `QuotaSafety` and `CapacitySafety` are model
 requirements, not confirmed upstream intent. The scheduler cache drops an
@@ -180,14 +184,25 @@ the liveness check slower.
   (`Preempt`, finding 10).
   `MCControllers.podsready.cfg` checks all properties and
   `DeactivationTargetKept`.
+- `StopPolicies` (an operator; the default `{}` turns it off): a user
+  changes the stop policy of the LocalQueue or of the ClusterQueue
+  (`SetLQStop`, `SetCQStop`). The queue manager, the scheduler and the
+  Workload reconciler act on it (model limit 7).
+  `MCControllers.queue-stop.cfg` checks the safety properties,
+  `MCControllers.queue-stop-liveness.cfg` checks `DrainEvictsIfFair`
+  (`HoldAndDrain` evicts the admitted Workloads) and `StopReleasesIfFair`
+  (a stopped queue releases the reservations of the Workloads that are
+  not admitted), and `MCControllers.inductive-queue-stop.cfg` checks that
+  `IndInv` is inductive.
 
 The inductive checks use the default constants (all three extensions
-off). The correct configurations of the extensions check `IndInv` as an
+off), except `MCControllers.inductive-queue-stop.cfg` and
+`MCControllers.inductive-check-states.cfg`. The correct configurations of the extensions check `IndInv` as an
 invariant of the reachable states.
 
 #### Open findings
 
-The spec models the code. In 14 cases the code breaks the contract or
+The spec models the code. In 18 cases the code breaks the contract or
 a model requirement. The correct configurations turn each case off, with a
 contract override in `MCControllers.tla` or with a constant set to
 `FALSE`. Each case has a finding configuration that keeps the code
@@ -199,6 +214,10 @@ the informer copy (`docs/informer-copy.md`). Case 14 came from the fix of
 the errata about the release for a stopped queue (`UnreserveOnQueueStop`,
 2026-12-24). They have TLC traces and a check against the code at the
 pin, but no envtest trace yet.
+Cases 15 to 18 came from the tracked AdmissionCheck states (2026-12-25,
+model limit 4). They need the tracked check states (`CheckNames`), so
+only the configurations that track the states turn them off. They have TLC
+traces and a check against the code at the pin, but no envtest trace yet.
 
 | # | Finding | Code | Turned off by | Finding configuration | Rule that fails |
 |---|---|---|---|---|---|
@@ -216,6 +235,10 @@ pin, but no envtest trace yet.
 | 12 | The job reconciler finishes a Workload (after a permanent start error, or after the Job completes). Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy. The loose SSA of the same field manager removes `Finished` and sets `Evicted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `Finish`, `pkg/workload/finish.go:46` | `PreemptAppliesIfNotFinished` | `finding-preempt-finished` | `ContractSpec` (`Finished` is final) |
 | 13 | With AdmissionChecks, the Workload reconciler admits a Workload after its checks are Ready. Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy (not admitted). The loose SSA of the same field manager removes `Admitted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:590`; `syncAdmittedCondition`, `pkg/controller/core/workload_controller.go:837` | `PreemptKeepsAdmitted` | `finding-preempt-drops-admitted` | `ContractSpec` (`Evict` keeps `Admitted`) |
 | 14 | With AdmissionChecks, a Workload has a reservation and is not admitted. A user stops its queue, and the Workload reconciler removes the reservation without an eviction. Before the informer delivers the write, the preemptor evicts the Workload from its older cache copy. The loose SSA of the same field manager writes `status.admission` and `QuotaReserved=True` again, with `Evicted`. | `Preemptor.IssuePreemptions`, `pkg/scheduler/preemption/preemption.go:584`; `markUnadmitted`, `pkg/controller/core/workload_controller.go:1459` | `PreemptAppliesIfReserved` | `finding-preempt-after-queue-stop` | `ContractSpec` (only `Reserve` reserves quota) |
+| 15 | With the tracked check states, a check controller sets `Retry` on an evicted Workload. Kueue releases the quota and requeues the Workload at once. The scheduler pops the copy with `Retry` and does not nominate it. Before its status write, the Workload reconciler sets the check to `Pending`. The loose SSA of the same field manager writes `Retry` again from the copy. | `nominateWorkload`, `pkg/scheduler/scheduler.go:1078`; `requeueAndUpdate`, `scheduler.go:1596`; `prepareWorkloadPatch`, `pkg/workload/patching/patching.go:150` | `NoFitKeepsChecks` | `finding-nofit-restores-retry` | `ContractSpec` (only a check controller sets a state other than `Pending`) |
+| 16 | With the tracked check states, a Workload with `Ready` checks loses its reservation for a stopped queue, and the checks stay `Ready`. The scheduler pops the copy. A user deactivates the Workload, the Workload reconciler evicts it and sets the checks to `Pending`, and the user reactivates it. The late admission patch writes the `Ready` checks of the copy again and sets `Admitted`. | `prepareWorkload`, `pkg/scheduler/scheduler.go:1427`; `patchWorkloadAdmission`, `scheduler.go:1372`; `admissionChecksStatusPatch`, `pkg/workload/patching/patching.go:141` | `PatchKeepsChecks` | `finding-patch-restores-ready` | `ContractSpec` (`ReserveAdmits`) |
+| 17 | With the tracked check states, the scheduler puts an evicted Workload with a `Retry` check in the inadmissible list. The Workload reconciler sets the check to `Pending`. Without `requeueAfterSeconds`, no other status field changes, and `PushOrUpdate` keeps the Workload in the inadmissible list while the quota is free. | `PushOrUpdate`, `pkg/cache/queue/cluster_queue.go:412`; `admissibilityStatusChanged`, `cluster_queue.go:447` | `InadmissibleLeavesOnCheckReset` | `finding-retry-stays-inadmissible` | `InadmissibleRetried` |
+| 18 | With the tracked check states, a check controller rejects an evicted Workload. After the release, the Workload reconciler sets `DeactivationTarget` (`reconcileBackoff`). Before the informer delivers the write, the scheduler pops the older copy and does not nominate it. Its loose SSA of the same field manager removes `DeactivationTarget`. | `reconcileBackoff`, `pkg/controller/core/workload_controller.go:1013`; `requeueAndUpdate`, `pkg/scheduler/scheduler.go:1596`; `admissionStatusPatch`, `pkg/workload/patching/patching.go:123` | `NoFitKeepsDT` | `finding-nofit-removes-target` | `DeactivationTargetKept` (model rule) |
 
 The override of finding 6 has two parts. A fix that keeps the assumed
 entry of an inactive Workload until the patch result must also requeue the
@@ -308,11 +331,31 @@ a time, from the top:
    `MCControllers.broken-no-requeue-trigger.cfg` shows that `Progress`
    depends on the event handler triggers: `RetryInadmissible` is a user
    step, so it has no fairness and is not in `ProgressNext`.
-4. The model does not track the AdmissionCheck states. Kueue writes
-   `Admitted=True` in the reservation write when all checks of its pending
-   copy are Ready. The model takes the checks of a pending copy as not all
-   Ready: with AdmissionChecks, the reservation write sets `Admitted` to
-   False, and only `AdmitAfterChecks` sets it.
+4. The AdmissionCheck states (2026-12-25): by default, the model does not
+   track them (`CheckNames = {}` in `Lifecycle`). The reservation write
+   then never sets `Admitted`, and only `AdmitAfterChecks` sets it. The
+   configurations `MCControllers.check-states*.cfg` track one or two
+   checks (`CheckNames <- [Lifecycle] OneCheck`): a generic check
+   controller sets any state of a reserved Workload (`SetCheckState`); the
+   Workload reconciler admits, evicts for `Retry` (`EvictOnRetry`), resets
+   a late `Retry` (`ResetRetryChecks`) and deactivates for `Rejected`
+   (`TargetOnReject`); the scheduler does not nominate a copy with a
+   `Retry` or `Rejected` check (`RejectFailedChecks`), and the admission
+   patch sets `Admitted` when all checks of its copy are `Ready`. This
+   found the open findings 15 to 18. The liveness check of
+   `InadmissibleRetried` with the tracked checks
+   (`InadmissibleRetriedIfChecksFair`) assumes that a user eventually
+   stops changing `spec.active` (`ActiveSettles`), and it uses one
+   Workload: with two, the run took more than 17 minutes. Still limits: the requeue backoff of
+   a `Retry` check (`requeueAfterSeconds`, `RequeueAt`) is not modeled, so
+   the model shows the immediate requeue only. The checks of a
+   ClusterQueue do not change (`reconcileSyncAdmissionChecks`), and the
+   `onFlavors` filter is not modeled. The built-in check controllers
+   (ProvisioningRequest, MultiKueue) and the admission gate annotation
+   (`AdmissionGatedBy`, Beta) are not modeled. `ElasticJob`, `TAS`,
+   `Preemption`, `Scheduler` and `ConcurrentAdmission` use the abstract
+   check states. The inductive check with the tracked states uses one
+   Workload.
 5. With `TerminatingPods`, the Pods that a suspended Job deletes in the
    step `JobComplete` do not terminate first.
 6. Workload deletion: the job reconciler does not create a new Workload
@@ -334,17 +377,44 @@ a time, from the top:
      other integrations (JobSet, Pod groups).
    - The open PR https://github.com/kubernetes-sigs/kueue/pull/18005
      changes the order of the writes. When it merges, port it.
-7. ClusterQueue deletion: one ClusterQueue, and it is not created again.
-   The stop policy (`Hold`, `HoldAndDrain`) is not a variable. Since
-   2026-12-24 the model has the writes of a stop to a Workload at any
-   time: `UnreserveOnQueueStop` for a Workload that is not admitted, and
-   `Evict` for an admitted Workload with `HoldAndDrain`. The queue manager
-   still gives the Workloads of a stopped queue to the scheduler. A
-   scratch copy of the model checked the stop policy with the same Pop and
-   Assume split. It found no violation (about 20 minutes of TLC). With a
-   held ClusterQueue, it found only a short race that breaks no rule: a
-   Workload that the scheduler popped before the hold can still get a
-   reservation. To add the stop state, port that copy.
+7. Queues: one LocalQueue and one ClusterQueue, and the ClusterQueue is
+   not created again after its deletion. By default, the stop policy
+   (`Hold`, `HoldAndDrain`) is not a variable: the Workload reconciler
+   can write a stop to a Workload at any time (`UnreserveOnQueueStop` for
+   a Workload that is not admitted, and `Evict` for an admitted Workload
+   with `HoldAndDrain`). Since 2026-12-25, the configurations
+   `MCControllers.queue-stop*.cfg` track the stop policies of both queues
+   (`StopPolicies <- AllStopPolicies`). A user changes them at any time
+   (`SetLQStop`, `SetCQStop`). The queue manager removes the Workloads of
+   a stopped LocalQueue and adds them again at the restart
+   (`ResumeQueue`). The scheduler takes no head from a stopped
+   ClusterQueue. The Workload reconciler removes the reservation only for
+   a stopped or deleted queue (`QueueBlocks`), and evicts an admitted
+   Workload for `HoldAndDrain` (`DrainOnQueueStop`). The new properties
+   are `DrainEvicts` and `StopReleases` (liveness), and
+   `QueueHoldsAdmissible` while the LocalQueue is not stopped. Still
+   limits:
+   - The model does not track the `Requeued` condition. After the
+     restart, Kueue sets `Requeued=True` on a Workload that `HoldAndDrain`
+     evicted, and only then does the queue pop it.
+   - No deletion of the LocalQueue, and no stop of a deleted ClusterQueue.
+   - One LocalQueue. Kueue does not move the inadmissible Workloads of the
+     other LocalQueues back to the heap when a Workload of a stopped
+     LocalQueue frees quota (`QueueAssociatedInadmissibleWorkloadsAfter`
+     finds no LocalQueue). This is the cause of the open upstream issue
+     https://github.com/kubernetes-sigs/kueue/issues/16526 (there, for a
+     deleted LocalQueue). To show it, the model needs a second
+     LocalQueue.
+   - The configurations with the stop policies do not track the check
+     states, and the inductive check uses one Workload.
+   - Without the stop policies and without the tracked check states,
+     `UnreserveOnQueueStop` does not have the guard of the reconcile path
+     (an active Workload without `DeactivationTarget`, or an evicted one).
+     The step allows more traces than Kueue. It stays, so that the state
+     counts and open finding 14 do not change. With the tracked check
+     states, the step without the guard gave a false counterexample of
+     `InadmissibleRetried`: the release kept a `Rejected` check of an
+     inactive Workload that Kueue evicts first.
 8. WaitForPodsReady: `backoffLimitCount = 0` only, so a PodsReady timeout
    sets `DeactivationTarget` and never evicts. The model does not track
    `PodsReady` (a timeout can happen at any time for an admitted
