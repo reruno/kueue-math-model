@@ -334,7 +334,8 @@ IndSlotStates(w, unused) ==
     LET objs  == {o \in IndObjs : SliceIndex(w) = 1 => o.created}
         part  == {o @@
                   [replFor |-> rf, queue |-> q, cache |-> k, inflight |-> f,
-                   copyCount |-> n, preemptExpected |-> pe] :
+                   copyCount |-> n, preemptExpected |-> pe,
+                   copyChecks |-> PendingChecks] :
                       o \in objs, rf \in IF SliceIndex(w) = 1 THEN {NoSlice}
                                          ELSE {NoSlice} \cup {v \in Slots : SliceIndex(v) < SliceIndex(w)},
                       q \in QueueStates, k \in CacheStates, f \in BOOLEAN,
@@ -349,7 +350,7 @@ IndSlotStates(w, unused) ==
 IndNewSlot(w) ==
     NewObj @@ [replFor |-> NoSlice, queue |-> "none", cache |-> "none",
                inflight |-> FALSE, copyCount |-> 0, preemptExpected |-> FALSE,
-               seen |-> NewObj, stale |-> FALSE, genCurrent |-> FALSE,
+               copyChecks |-> PendingChecks, seen |-> NewObj, stale |-> FALSE, genCurrent |-> FALSE,
                replTarget |-> {}, finishing |-> FALSE]
 
 \* The records of the elastic Job that satisfy ElasticJobLemmas and
@@ -394,11 +395,15 @@ IndAssign(f, j, sc, bm) ==
     /\ copyDT       = [w \in Workloads |-> FALSE]
     /\ copyCount    = [w \in Workloads |-> f[w].copyCount]
     /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
+    /\ checks       = [w \in Workloads |-> f[w].checks]
+    /\ copyChecks   = [w \in Workloads |-> f[w].copyChecks]
     /\ seen         = [w \in Workloads |-> f[w].seen]
     /\ stale        = [w \in Workloads |-> f[w].stale]
     /\ hist         = [w \in Workloads |-> <<>>]
     /\ cqObj        = "live"
     /\ cqMem        = "active"
+    /\ lqStop       = "None"
+    /\ cqStop       = "None"
     /\ gated        = [x \in Jobs |-> j.gated]
     /\ genCurrent   = [w \in Workloads |-> f[w].genCurrent]
     /\ probeLvl     = [w \in Workloads |-> 0]
