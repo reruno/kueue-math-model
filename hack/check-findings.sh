@@ -129,6 +129,9 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
       if (ov["CheckNames"] != "" &&
           ov["InadmissibleStays"] != "InadmissibleLeavesOnCheckReset") f = f " 17"
       if (ov["CheckNames"] != "" && ov["NoFitDT"] != "NoFitKeepsDT") f = f " 18"
+      # 19 needs the stop policies (StopPolicies): only a stopped
+      # LocalQueue is missing from the queue manager.
+      if (ov["StopPolicies"] != "" && ov["RequeueFindsCQ"] != "RequeueFindsCQAlways") f = f " 19"
       # The findings of ConcurrentAdmission (CA1 to CA5). They have their
       # own spec, so the findings of Controllers do not apply. CA4 and CA5
       # need AdmissionChecks. Another variant of ParentHolds is a broken

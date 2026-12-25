@@ -143,6 +143,19 @@ NoFitKeepsDT(w) == dt[w]
 \* slot, it changes nothing.
 UnreserveIfCovered(w) == Contract!CanUnreserve(w)
 
+\* Open finding 19 off: the queue manager finds the ClusterQueue of a
+\* Workload of a stopped LocalQueue (for example, from the admission or
+\* from the assigned queue key without the map of LocalQueues), and moves
+\* the inadmissible Workloads back to the heap.
+RequeueFindsCQAlways(w) == TRUE
+
+\* Two LocalQueues of the one ClusterQueue (LocalQueues <- TwoLocalQueues,
+\* LQOf <- LQOfTwo). One Workload uses lq1, and the other Workloads use
+\* lq2. The configurations with two LocalQueues have no symmetry of the
+\* Workloads.
+TwoLocalQueues == {"lq1", "lq2"}
+LQOfTwo(w) == IF w = CHOOSE x \in Workloads : TRUE THEN "lq1" ELSE "lq2"
+
 \* The names of the AdmissionChecks whose states the configurations with
 \* tracked check states use (CheckNames <- [Lifecycle] OneCheck).
 OneCheck  == {"ac1"}
@@ -333,7 +346,12 @@ NoDrainEviction == [][\A w \in Workloads : ~DrainOnQueueStop(w)]_vars
 \* manager pushes a Workload to the heap again.
 NoResumeRequeue ==
     [][\A w \in Workloads :
-          ~(lqStop # "None" /\ lqStop' = "None" /\ queue[w] = "none" /\ queue'[w] = "heap")]_vars
+          ~(LQStopped(w) /\ ~LQStopped(w)' /\ queue[w] = "none" /\ queue'[w] = "heap")]_vars
+
+\* A Workload of one LocalQueue waits in the inadmissible list while the
+\* other LocalQueue is stopped (the start of open finding 19).
+NoInadmissibleWhileOtherLQStopped ==
+    ~\E w, v \in Workloads : queue[w] = "inadm" /\ LQOf(v) # LQOf(w) /\ LQStopped(v)
 
 -----------------------------------------------------------------------------
 (* Liveness checks with less fairness                                      *)
@@ -591,7 +609,7 @@ AssignLocal(f) ==
     \* sets are small, so that TLC does not test the other values.
     /\ cqObj        \in IF CQDeletion THEN CQObjStates ELSE {"live"}
     /\ cqMem        \in IF CQDeletion THEN CQMemStates ELSE {"active"}
-    /\ lqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
+    /\ lqStop       \in [LocalQueues -> IF TracksStop THEN StopPolicies ELSE {"None"}]
     /\ cqStop       \in IF TracksStop THEN StopPolicies ELSE {"None"}
     \* TypeOK and the local lemmas hold by the construction of f.
     /\ IndInvGlobal
