@@ -26,6 +26,15 @@ PrioLoop(w) == CASE w = "w1" -> 0 [] w = "w2" -> 4 [] w = "w3" -> 3 [] w = "w4" 
 \* All Workloads have the same priority.
 PrioSame(w) == 1
 
+\* The priorities of the open finding P3: "w3" has the lowest priority, so
+\* it has no candidates; "w4" has the highest.
+PrioRetry(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 0 [] w = "w4" -> 4
+
+\* The start of the open finding P3: "w1" (the elastic Workload) has the
+\* count 2, the other Workloads have the count 1. A fixed count keeps the
+\* state space small; the steps do not change a count.
+InitRetry == Init /\ count = [w \in Workloads |-> IF w = "w1" THEN 2 ELSE 1]
+
 \* The creation order: "w1" is the oldest.
 RankByName(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 3 [] w = "w4" -> 4
 
@@ -71,6 +80,12 @@ StrategiesFinal   == <<"LessThanOrEqualToFinalShare">>
 \* correct and witness configurations use it:
 \* ReserveFits <- ReserveFitsWithTargets.
 ReserveFitsWithTargets(e) == QuotaFits(e.w, ChargeFn, TRUE)
+
+\* P3: the release of the elastic ungater asks the requeue worker to move
+\* the inadmissible Workloads back. The configurations that check
+\* InadmissibleRetriedIfFair with the gate on use it:
+\* ShrinkRequeues <- ShrinkRequeuesAlways.
+ShrinkRequeuesAlways == TRUE
 
 -----------------------------------------------------------------------------
 (* Broken variants *)
@@ -125,6 +140,13 @@ PrioChangeAlways == TRUE
 \* list, as with BestEffortFIFO.
 \* MCPreemption.broken-strict-requeue.cfg: StrictFIFOOrder must fail.
 NoFitToHeapNever == FALSE
+
+\* The event handler of a finished Workload does not ask the requeue
+\* worker to move the inadmissible Workloads back.
+\* MCPreemption.broken-finish-no-requeue.cfg: InadmissibleRetriedIfFair
+\* must fail: a holder finishes, and the inadmissible Workload waits while
+\* the quota is free.
+FinishRequeuesNever == FALSE
 
 -----------------------------------------------------------------------------
 (* Witnesses: each property is FALSE in a scenario that must be reachable *)
@@ -252,6 +274,10 @@ NoBulkMove ==
     [][\A v \in Workloads :
           /\ v \notin inadm /\ v \in inadm' /\ Arrived(v) /\ Pending(v)
           => \E i \in DOMAIN cycle : cycle[i].w = v]_vars
+
+\* A Workload waits in the inadmissible list while the free quota covers
+\* it (before the requeue worker moves it back).
+NoFitWhileInadmissible == ~\E w \in inadm : FitsFree(w)
 
 -----------------------------------------------------------------------------
 (* Inductive check *)
