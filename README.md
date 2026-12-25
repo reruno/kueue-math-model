@@ -270,11 +270,11 @@ copy.
 | `MCLifecycle.inductive-elastic.cfg` | the same | 136,702 start states | No error: `IndInv` with `ElasticJobLemma` is inductive. |
 | `MCLifecycle.partial.cfg` | 3 Workloads, quota 3, counts 1..2, partial admission (`MinCount <- PartialMinCount`), no AdmissionChecks | 652,800 | No error: all invariants and properties. |
 | `MCLifecycle.inductive-partial.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission | 74,116 start states | No error. |
-| `MCLifecycle.external.cfg` | 3 Workloads, quota 3, counts 1..2, with AdmissionChecks, the Job of `w1` has an external controller (`ExternalJobs <- OneExternal`), `Spec` | not measured yet | No error: the safety properties and `IndInv`. |
-| `MCLifecycle.inductive-external.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission, one Job with an external controller | not measured yet | No error. |
-| `MCLifecycle.quota.cfg` | 3 Workloads, quota 3 at the start, counts 1..2, no AdmissionChecks, the quota changes to 1, 2 or 3 at any time (`QuotaValues <- QuotaOneToThree`), `Spec` | not measured yet | No error: `ReserveWithinQuota`, `CapacitySafety`, `IndInv` and the other safety properties, without `QuotaSafety`. |
-| `MCLifecycle.quota-liveness.cfg` | 2 Workloads, quota 1 or 2, with AdmissionChecks, `FairSpec` | not measured yet | No error: `EvictionCompletes`, `JobCompletionFreesQuota`, `DeactivationFreesQuota`. |
-| `MCLifecycle.inductive-quota.cfg` | 2 Workloads, quota 1 or 2, with AdmissionChecks | not measured yet | No error: `IndInv` is inductive. |
+| `MCLifecycle.external.cfg` | 3 Workloads, quota 3, counts 1..2, with AdmissionChecks, the Job of `w1` has an external controller (`ExternalJobs <- OneExternal`), `Spec` | 487,296 | No error: the safety properties and `IndInv`. |
+| `MCLifecycle.inductive-external.cfg` | 2 Workloads, quota 2, with AdmissionChecks, partial admission, one Job with an external controller | 97,792 start states | No error. |
+| `MCLifecycle.quota.cfg` | 3 Workloads, quota 3 at the start, counts 1..2, no AdmissionChecks, the quota changes to 1, 2 or 3 at any time (`QuotaValues <- QuotaOneToThree`), `Spec` | 614,976 | No error: `ReserveWithinQuota`, `CapacitySafety`, `IndInv` and the other safety properties, without `QuotaSafety`. |
+| `MCLifecycle.quota-liveness.cfg` | 2 Workloads, quota 1 or 2, with AdmissionChecks, `FairSpec` | 7,488 | No error: `EvictionCompletes`, `JobCompletionFreesQuota`, `DeactivationFreesQuota`. |
+| `MCLifecycle.inductive-quota.cfg` | 2 Workloads, quota 1 or 2, with AdmissionChecks | 32,712 start states | No error: `IndInv` is inductive. |
 | 24 broken configurations | 2 Workloads, quota 2 | small | Each fails on its own property, as expected. 4 of them remove one lemma of `IndInv`. |
 | 22 witness configurations | 2 or 3 Workloads, quota 2 or 3 | small to about 230,000 | Each scenario is reachable, as expected. `witness-partial-run` shows a Job that runs with a partial admission. `witness-shrink-admission` shows a shrink of an admitted slot (`ShrinkAdmission`). `witness-external-complete` and `witness-external-rise` show the two copies of a Job with an external controller. `witness-over-quota` and `witness-pods-above-quota` show the usage and the Pods above the quota after a decrease. |
 
