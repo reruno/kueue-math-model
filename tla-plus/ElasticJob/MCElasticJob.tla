@@ -10,8 +10,20 @@ EXTENDS ElasticJob, MCControllers, TLC
 (* Bounds *)
 
 \* Two slots of the elastic Job. The configurations name the Workloads with
-\* strings, because a .cfg file has no tuples.
-TwoSlots == <<"s1", "s2">>
+\* strings, because a .cfg file has no tuples. ElasticSlices has one
+\* sequence for each elastic Job.
+TwoSlots == <<<<"s1", "s2">>>>
+
+\* The configurations two-jobs-*: two elastic Jobs that compete for the
+\* quota. The Job s has two slots, so that it can scale up (a new slot).
+\* The Job t has one slot: it can scale down in place, but it cannot scale
+\* up (model limit 1 of ElasticJob). With two slots for t, the state
+\* space has too many states for a CI job.
+TwoJobs == <<<<"s1", "s2">>, <<"t1">>>>
+
+\* The first elastic Job. The configurations with one elastic Job, and the
+\* operators below that are about one Job, use it.
+EJ == ElasticSlices[1][1]
 
 \* State constraint of MCElasticJob.small.cfg and MCElasticJob.checks.cfg:
 \* only the runs of at most ShortRunDepth states (TLCGet("level"); an
@@ -46,6 +58,26 @@ ElasticStart(n) == ElasticInit /\ parallelism[EJ] = n
 ElasticStart1 == ElasticStart(1)
 ElasticStart2 == ElasticStart(2)
 
+\* The split of the configurations two-jobs-* by the start counts of the
+\* two elastic Jobs: spec.parallelism = a for the Job s, and b for the Job
+\* t. As for ElasticStart, the parts together check exactly the behaviors
+\* of ElasticInit. Scale changes the count of one Job, so a part can reach
+\* the states of another part only with other start counts: with
+\* MaxCount = 2 and ScaleBudget = 1, the start counts and scales give the
+\* counts of both Jobs, so the parts check no state twice.
+TwoJobsStart(a, b) ==
+    /\ ElasticInit
+    /\ parallelism[ElasticSlices[1][1]] = a
+    /\ parallelism[ElasticSlices[2][1]] = b
+TwoJobsStart11 == TwoJobsStart(1, 1)
+TwoJobsStart12 == TwoJobsStart(1, 2)
+TwoJobsStart21 == TwoJobsStart(2, 1)
+TwoJobsStart22 == TwoJobsStart(2, 2)
+
+\* State constraint of the parts two-jobs-11-one-evicted and
+\* two-jobs-12-one-evicted: at most one Workload is evicted at a time.
+AtMostOneEvicted == Cardinality({w \in Workloads : evicted[w]}) <= 1
+
 \* The start of the configurations of the partial scale-up: ElasticStart(n),
 \* and each Workload that is not a slot has the count 1. The partial
 \* scale-up needs such a Workload: with only the slots, the full count of
@@ -67,6 +99,17 @@ Undisrupted == \A w \in Workloads : ~evicted[w] /\ active[w]
 \* scenario of the witness needs neither. With three Pods, the search to
 \* its depth (20 states) took more than 30 minutes without the constraint.
 UndisruptedShortRun == ShortRun /\ Undisrupted
+
+\* Action constraint of MCElasticJob.two-jobs-progress.cfg: the user scales
+\* a Job up only while the Job has a slot that Kueue did not create yet.
+\* The slots of a Job are finite (model limit 1 of ElasticJob). After a
+\* scale-up of a Job with a reservation and without a free slot, the job
+\* reconciler can create no new slot, and the Job never starts: a deadlock
+\* of the model, not of Kueue (Kueue creates a new slot). With ScaleBudget
+\* = 1, this removes only the scale-up of the Job t of TwoJobs.
+ScaleUpWithFreeSlot ==
+    \A j \in ElasticJobs :
+        parallelism'[j] > parallelism[j] => \E w \in JobSlots[j] : ~created[w]
 
 -----------------------------------------------------------------------------
 (* Contract overrides *)
@@ -107,15 +150,15 @@ ReducerFloorAdmitted(w) ==
     THEN Min(CacheCopy(replFor[w]).admission, seen[w].count)
     ELSE seenMin[w]
 
-\* The ungater removes the gate only while the Job runs.
-UngateWhenJobRuns == ~suspended[EJ]
+\* The ungater removes the gate only while the Job j runs.
+UngateWhenJobRuns(j) == ~suspended[j]
 
 \* For a done Job, the job reconciler also finishes the listed slots when
 \* EnsureWorkloadSlices returns no slot (open finding E6 off). This
 \* differs from DoneFinishSlots only for Kind = "create".
-DoneFinishesListed ==
-    IF Kind = "create" THEN Listed
-    ELSE LET s == Sel IN IF s # NoSlice /\ Proceeds THEN {s} ELSE {}
+DoneFinishesListed(j) ==
+    IF Kind(j) = "create" THEN Listed(j)
+    ELSE LET s == Sel(j) IN IF s # NoSlice /\ Proceeds(j) THEN {s} ELSE {}
 
 -----------------------------------------------------------------------------
 (* Broken variants *)
@@ -130,19 +173,31 @@ CoveredBySmaller(w) ==
            /\ \/ EntryCharge(v) < EntryCharge(w)
               \/ EntryCharge(v) = EntryCharge(w) /\ SliceIndex(v) > SliceIndex(w)
 
+\* The slice tracker of the cache keys the chains by the namespace only,
+\* not by the owner Job: a slot of one elastic Job covers a smaller slot
+\* of another elastic Job. MCElasticJob.broken-cover-other-job.cfg:
+\* CacheCoversJobs must fail. A tie of two slots of two Jobs with the same
+\* creation order leaves both charged.
+CoveredAcrossJobs(w) ==
+    /\ IsSlice(w)
+    /\ \E v \in Slots \ {w} :
+           /\ cache[v] # "none"
+           /\ \/ EntryCharge(v) > EntryCharge(w)
+              \/ EntryCharge(v) = EntryCharge(w) /\ SliceIndex(v) > SliceIndex(w)
+
 \* normalizeActiveSlices keeps only the selected slot: it finishes the
 \* latest slot with a reservation (latestWithQuotaReservation) while a
 \* pending replacement waits. MCElasticJob.broken-normalize-finishes-head.cfg:
 \* FinishTargetsReplaced must fail.
-NormFinishKeepsSelectedOnly ==
-    LET li == Listed IN
-    IF EvictedOwners = {} /\ Cardinality(li) > 1
-    THEN LET ns == NormSel IN {w \in li : w # ns}
+NormFinishKeepsSelectedOnly(j) ==
+    LET li == Listed(j) IN
+    IF EvictedOwners(j) = {} /\ Cardinality(li) > 1
+    THEN LET ns == NormSel(j) IN {w \in li : w # ns}
     ELSE {}
 
 \* The ungater ignores the admission: it ungates up to MaxCount Pods.
 \* MCElasticJob.broken-ungate-above-grant.cfg: UngateWithinGrant must fail.
-UngaterGrantIgnoresAdmission == IF UngaterActive = NoSlice THEN 0 ELSE MaxCount
+UngaterGrantIgnoresAdmission(j) == IF UngaterActive(j) = NoSlice THEN 0 ELSE MaxCount
 
 \* Kueue never finishes a replaced slot: neither the goroutine of the
 \* admission nor normalizeActiveSlices.
@@ -171,7 +226,7 @@ NoReplacementAdmitted ==
 NoScaleDownInPlace ==
     ~\E w \in Slots :
         /\ reserved[w] /\ ~finished[w] /\ count[w] < admission[w]
-        /\ running[EJ] > Contract!JobCharge(EJ)
+        /\ running[JobOf(w)] > Contract!JobCharge(JobOf(w))
 
 \* A scale-down changed the count of a pending replacement, and Kueue
 \* finished the larger slot that it replaces: the extra Pods still run
@@ -182,7 +237,7 @@ NoScaleDownByReplacement ==
         LET r == replFor[w] IN
         /\ r # NoSlice /\ reserved[w] /\ ~finished[w] /\ finished[r]
         /\ count[w] < admission[r]
-        /\ running[EJ] > admission[w]
+        /\ running[JobOf(w)] > admission[w]
 
 \* As NoScaleDownByReplacement, but a preemption evicted the larger slot
 \* before the new slot was admitted. The admitted new slot takes over the
@@ -194,7 +249,7 @@ NoTakeOverOfEvicted ==
         LET r == replFor[w] IN
         /\ r # NoSlice /\ reserved[w] /\ ~finished[w] /\ finished[r] /\ evicted[r]
         /\ count[w] < admission[r]
-        /\ running[EJ] > admission[w]
+        /\ running[JobOf(w)] > admission[w]
 
 \* A new slot is admitted with fewer Pods than its count: a partial
 \* scale-up.
@@ -213,12 +268,29 @@ NoRunAboveReplaced ==
     ~\E w \in Slots :
         LET r == replFor[w] IN
         /\ r # NoSlice /\ admitted[w] /\ ~finished[w] /\ finished[r]
-        /\ running[EJ] > admission[r]
+        /\ running[JobOf(w)] > admission[r]
+
+\* Two elastic Jobs compete for the quota: a new slot of one Job is
+\* admitted, its replaced slot is finished, and a slot of the other Job
+\* had a reservation and is finished (the scale-up waited for the quota of
+\* the other Job, or came after it).
+NoScaleUpBesideOtherJob ==
+    ~\E w, v \in Slots :
+        /\ JobOf(v) # JobOf(w)
+        /\ replFor[w] # NoSlice /\ admitted[w] /\ ~finished[w] /\ finished[replFor[w]]
+        /\ reserved[v] /\ finished[v]
+
+\* A scale-down in place of one elastic Job frees quota, the other elastic
+\* Job uses it, and the running Pods exceed the quota while the extra Pods
+\* of the first Job still run (Lifecycle!CapacitySafety adds the freed quota
+\* of each Job).
+NoOvercommitAcrossJobs == RunningPods <= Quota
 
 \* The job reconciler must change the count of the selected slot, and the
 \* API server rejects the update: the new count is below the minCount
 \* (issue #19351).
-NoRejectedResize == ~(Kind = "resize" /\ ~ResizeAccepted(Sel, parallelism[EJ]))
+NoRejectedResize ==
+    ~\E j \in ElasticJobs : Kind(j) = "resize" /\ ~ResizeAccepted(Sel(j), parallelism[j])
 
 
 -----------------------------------------------------------------------------
@@ -236,15 +308,15 @@ NoRejectedResize == ~(Kind = "resize" /\ ~ResizeAccepted(Sel, parallelism[EJ]))
 ElasticStart1Spec == ElasticStart1 /\ [][ElasticNext]_allVars
 ElasticStart2Spec == ElasticStart2 /\ [][ElasticNext]_allVars
 
-\* The job reconciler stops the Job for the selected slot (SelectedStep
-\* without the release and the start). As in SelectedStep, \E w \in {Sel}
-\* binds the slot of the current state: in a primed expression of the
-\* step, Sel would be the slot of the next state.
+\* The job reconciler stops the Job j for the selected slot (SelectedStep
+\* without the release and the start). As in SelectedStep,
+\* \E w \in {Sel(j)} binds the slot of the current state: in a primed
+\* expression of the step, Sel(j) would be the slot of the next state.
 \* @env: model: StopJob of Controllers for the selected slot (StopJob has
 \*       the @code fields).
-ElasticStopStep ==
-    /\ Selects
-    /\ \E w \in {Sel} : StopJob(w)
+ElasticStopStep(j) ==
+    /\ Selects(j)
+    /\ \E w \in {Sel(j)} : StopJob(w)
     /\ UNCHANGED elasticVars
 
 \* The strict writes that free the quota of the slot w: the Workload
@@ -256,14 +328,15 @@ ElasticStopStep ==
 \* @env: model: the steps of Controllers and of ElasticJob (the steps have
 \*       their own fields).
 ElasticFreeQuotaWrite(w) ==
+    LET j == JobOf(w) IN
     \/ EvictInactive(w) /\ UNCHANGED elasticVars
-    \/ Selects /\ Sel = w /\ ReleaseAfterEviction(w) /\ UNCHANGED elasticVars
+    \/ Selects(j) /\ Sel(j) = w /\ ReleaseAfterEviction(w) /\ UNCHANGED elasticVars
     \/ NormalizeFinish(w)
-    \/ FinishDoneJob /\ finished'[w]
-    \/ \E v \in Slots : FinishReplaced(v) /\ finished'[w]
+    \/ FinishDoneJob(j) /\ finished'[w]
+    \/ \E v \in SlicesOf(j) : FinishReplaced(v) /\ finished'[w]
 
-\* The steps of the job reconciler for the selected slot or for the slots
-\* that it finishes: it finishes the slots of NormFinish, changes the count
+\* The steps of the job reconciler for the selected slot of the Job j or
+\* for the slots that it finishes: it finishes the slots of NormFinish, changes the count
 \* of the selected slot (also for a done Job), creates a new slot, releases
 \* the quota of the selected evicted slot, or finishes the selected slot of
 \* a done Job. The release and the finish of a slot w can wait for these
@@ -272,21 +345,22 @@ ElasticFreeQuotaWrite(w) ==
 \* waits for Proceeds.
 \* @env: model: the steps of Controllers and of ElasticJob (the steps have
 \*       their own fields).
-ElasticReconcileStep ==
-    \/ \E v \in Slots : NormalizeFinish(v)
-    \/ ResizeSlice
-    \/ CreateSlice
-    \/ Selects /\ \E v \in {Sel} : ReleaseAfterEviction(v) /\ UNCHANGED elasticVars
-    \/ FinishDoneJob
+ElasticReconcileStep(j) ==
+    \/ \E v \in SlicesOf(j) : NormalizeFinish(v)
+    \/ ResizeSlice(j)
+    \/ CreateSlice(j)
+    \/ Selects(j) /\ \E v \in {Sel(j)} : ReleaseAfterEviction(v) /\ UNCHANGED elasticVars
+    \/ FinishDoneJob(j)
 
-\* The fairness that the release of the quota of the slot w needs:
+\* The fairness that the release of the quota of the slot w of the Job j
+\* needs:
 \* - WF_ ElasticHandleEvent(v) for each slot v: the job reconciler selects
-\*   the slot from the copies of all slots (Sel), and a strict write needs
-\*   the current copy (StrictWrite).
-\* - WF_ ElasticStopStep and WF_ PodStopE: ReleaseAfterEviction waits
-\*   until the Job is suspended and its Pods stopped.
-\* - SF_ ElasticReconcileStep: the release and the finish of w can wait
-\*   for these steps on other slots. They are strict writes too.
+\*   the slot from the copies of all slots of j (Sel), and a strict write
+\*   needs the current copy (StrictWrite).
+\* - WF_ ElasticStopStep(j) and WF_ PodStopE(j): ReleaseAfterEviction
+\*   waits until the Job is suspended and its Pods stopped.
+\* - SF_ ElasticReconcileStep(j): the release and the finish of w can wait
+\*   for these steps on other slots of j. They are strict writes too.
 \* - SF_ ElasticFreeQuotaWrite(w): a user can change spec.active of w
 \*   again and again, and each change makes the copy stale. One SF_ of the
 \*   disjunction gives 2 cases in the negation (see MCControllers.tla).
@@ -294,10 +368,11 @@ ElasticReconcileStep ==
 \*   can come again and again (the scheduler admits that slot again, and
 \*   a preemption evicts it), while the step of w waits.
 ElasticReleaseFairness(w) ==
-    /\ \A v \in Slots : WF_allVars(ElasticHandleEvent(v))
-    /\ WF_allVars(ElasticStopStep)
-    /\ WF_allVars(PodStopE)
-    /\ SF_allVars(ElasticReconcileStep)
+    LET j == JobOf(w) IN
+    /\ \A v \in SlicesOf(j) : WF_allVars(ElasticHandleEvent(v))
+    /\ WF_allVars(ElasticStopStep(j))
+    /\ WF_allVars(PodStopE(j))
+    /\ SF_allVars(ElasticReconcileStep(j))
     /\ SF_allVars(ElasticFreeQuotaWrite(w))
 
 ElasticEvictionCompletesIfFair ==
@@ -305,8 +380,9 @@ ElasticEvictionCompletesIfFair ==
         ElasticReleaseFairness(w) => Contract!EvictionCompletesFor(w)
 
 ElasticJobCompletionFreesQuotaIfFair ==
-    (\A w \in Slots : ElasticReleaseFairness(w))
-        => Contract!JobCompletionFreesQuotaFor(EJ)
+    \A j \in ElasticJobs :
+        (\A w \in SlicesOf(j) : ElasticReleaseFairness(w))
+            => Contract!JobCompletionFreesQuotaFor(j)
 
 ElasticDeactivationFreesQuotaIfFair ==
     \A w \in Slots :
@@ -337,7 +413,8 @@ IndSlotStates(w, unused) ==
                    copyCount |-> n, preemptExpected |-> pe,
                    copyChecks |-> PendingChecks] :
                       o \in objs, rf \in IF SliceIndex(w) = 1 THEN {NoSlice}
-                                         ELSE {NoSlice} \cup {v \in Slots : SliceIndex(v) < SliceIndex(w)},
+                                         ELSE {NoSlice} \cup {v \in SlicesOf(JobOf(w)) :
+                                                                  SliceIndex(v) < SliceIndex(w)},
                       q \in QueueStates, k \in CacheStates, f \in BOOLEAN,
                       n \in 0..MaxCount, pe \in BOOLEAN}
         good  == {x \in part : SlotObjLemmas(x)}

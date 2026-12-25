@@ -15,12 +15,13 @@
 (*                                                                         *)
 (* Scope: one ClusterQueue, one ResourceFlavor, one resource, no Cohort.   *)
 (* One Pod uses one unit of quota. Each Workload has one PodSet and its    *)
-(* own Job (a batch/v1 Job), except the Workload slots of the one elastic  *)
-(* Job (ElasticSlices): they share one Job. With partial admission         *)
-(* (MinCount), a reservation can have an admission from MinCount to the    *)
-(* count, and the Job runs with parallelism set to the admission. A Pod    *)
-(* can fail at any time (PodFail), and the Job controller creates a new    *)
-(* Pod. The Job does not count the failures (no backoffLimit). A user or  *)
+(* own Job (a batch/v1 Job), except the Workload slots of an elastic Job   *)
+(* (ElasticSlices): the slots of one elastic Job share that Job. With      *)
+(* partial admission (MinCount), a reservation can have an admission from  *)
+(* MinCount to the count, and the Job runs with parallelism set to the     *)
+(* admission. A Pod can fail at any time (PodFail), and the Job controller *)
+(* creates a new Pod. The Job does not count the failures (no              *)
+(* backoffLimit). A user or                                                *)
 (* a DynamicQuotaOrchestrator can change the nominal quota (QuotaValues,   *)
 (* ChangeQuota); Kueue does not evict when the quota goes below the usage. *)
 (* Out of scope: Job deletion,                                             *)
@@ -78,7 +79,7 @@ EXTENDS Naturals, FiniteSets, Sequences, KueueUtils
 
 CONSTANTS
     Workloads,       \* The Workloads. Each one belongs to its own Job, except
-                     \* the slots of the elastic Job (ElasticSlices).
+                     \* the slots of an elastic Job (ElasticSlices).
     Quota,           \* The nominal quota of the ClusterQueue at the start,
                      \* in Pods. The quota can change later (QuotaValues,
                      \* nominalQuota).
@@ -88,12 +89,13 @@ CONSTANTS
                      \* states of the checks are abstract (see CheckNames).
     WorkloadDeletion,\* TRUE if a user can delete a Workload object while
                      \* its Job stays.
-    ElasticSlices    \* The Workload slots (WorkloadSlices) of the one
-                     \* elastic Job (the annotation
-                     \* kueue.x-k8s.io/elastic-job), in creation order. The
-                     \* first slot exists at the start; Kueue creates the
-                     \* other slots later (CreateSlice). <<>>: no elastic Job.
-                     \* A .cfg file sets it with an override
+    ElasticSlices    \* The elastic Jobs (the annotation
+                     \* kueue.x-k8s.io/elastic-job) and their Workload slots
+                     \* (WorkloadSlices): ElasticSlices[k] is the sequence of
+                     \* the slots of the elastic Job k, in creation order.
+                     \* The first slot of each Job exists at the start; Kueue
+                     \* creates the other slots later (CreateSlice). <<>>: no
+                     \* elastic Job. A .cfg file sets it with an override
                      \* (ElasticSlices <- NoElasticSlices), because a .cfg
                      \* file has no tuples.
 
@@ -103,32 +105,48 @@ ASSUME
     /\ MaxCount \in 1..Quota
     /\ AdmissionChecks \in BOOLEAN
     /\ WorkloadDeletion \in BOOLEAN
-    /\ \A i \in DOMAIN ElasticSlices : ElasticSlices[i] \in Workloads
-    /\ \A i, k \in DOMAIN ElasticSlices : i # k => ElasticSlices[i] # ElasticSlices[k]
+    /\ \A k \in DOMAIN ElasticSlices :
+           /\ Len(ElasticSlices[k]) > 0
+           /\ \A i \in DOMAIN ElasticSlices[k] : ElasticSlices[k][i] \in Workloads
+    \* Each Workload is at most one slot of at most one elastic Job.
+    /\ \A k, l \in DOMAIN ElasticSlices :
+           \A i \in DOMAIN ElasticSlices[k], m \in DOMAIN ElasticSlices[l] :
+               <<k, i>> # <<l, m>> => ElasticSlices[k][i] # ElasticSlices[l][m]
 
 -----------------------------------------------------------------------------
-(* The elastic Job and its slots                                           *)
+(* The elastic Jobs and their slots                                        *)
 
-\* The slots of the elastic Job.
-Slices == {ElasticSlices[i] : i \in DOMAIN ElasticSlices}
+\* The slots of all elastic Jobs.
+Slices == UNION {Range(ElasticSlices[k]) : k \in DOMAIN ElasticSlices}
 
-\* w is a slot of the elastic Job.
-IsSlice(w) == w \in Slices
+\* w is a slot of the elastic Job ElasticSlices[k].
+SlotOf(w, k) == \E i \in DOMAIN ElasticSlices[k] : ElasticSlices[k][i] = w
+
+\* w is a slot of an elastic Job.
+IsSlice(w) == \E k \in DOMAIN ElasticSlices : SlotOf(w, k)
 
 \* The Workloads that are not slots.
 NonSlices == Workloads \ Slices
 
-\* The position of the slot w in ElasticSlices: the creation order.
-SliceIndex(w) == CHOOSE i \in DOMAIN ElasticSlices : ElasticSlices[i] = w
+\* The sequence of the slots of the elastic Job of the slot w, and the
+\* position of w in it: the creation order. These operators build no set
+\* and no function: TLC evaluates them at each use in a spec that
+\* instantiates the contract (Contract), and the elastic checks took about
+\* 1.5 times longer with a function over all slots.
+ChainOf(w) == ElasticSlices[CHOOSE k \in DOMAIN ElasticSlices : SlotOf(w, k)]
+SliceIndex(w) == LET c == ChainOf(w) IN CHOOSE i \in DOMAIN c : c[i] = w
 
 \* The Job of w. The first slot names the elastic Job.
-JobOf(w) == IF IsSlice(w) THEN ElasticSlices[1] ELSE w
+JobOf(w) == IF IsSlice(w) THEN ChainOf(w)[1] ELSE w
 
 \* The Jobs. Without an elastic Job, Jobs = Workloads.
 Jobs == {JobOf(w) : w \in Workloads}
 
+\* The elastic Jobs: the first slot of each one.
+ElasticJobs == {ElasticSlices[k][1] : k \in DOMAIN ElasticSlices}
+
 \* The Workloads of the Job j. j is a Job.
-SlicesOf(j) == IF j \in Slices THEN Slices ELSE {j}
+SlicesOf(j) == IF IsSlice(j) THEN Range(ChainOf(j)) ELSE {j}
 
 \* The value of replFor for a Workload that replaces no slice.
 NoSlice == "none"
@@ -169,7 +187,7 @@ PendingChecks == [c \in Checks |-> "Pending"]
 \* remote Job to this Job (SyncJob). So running[j] is a late copy: it can
 \* rise while the Job is suspended (PodMayStart), and the Job can
 \* complete while running[j] is 0 (CanComplete). Each such Job is not a
-\* slot of the elastic Job.
+\* slot of an elastic Job.
 \* By default, {}: no Job has an external controller. The MultiKueue spec
 \* replaces this operator for its manager Jobs
 \* (ExternalJobs <- [Lifecycle] ManagerJobs).
@@ -200,7 +218,7 @@ VARIABLES
                 \* (ReleaseDeleted). Always FALSE if WorkloadDeletion is
                 \* FALSE.
     created,    \* created[w]: the Workload object exists. Always TRUE for
-                \* a Workload that is not a slot of the elastic Job. A
+                \* a Workload that is not a slot of an elastic Job. A
                 \* slot that is not created has count 0 and the default
                 \* values of the other fields.
     replFor,    \* replFor[w]: the annotation
@@ -216,7 +234,7 @@ VARIABLES
                 \* controller stops its Pods. See StopJob.
     running,    \* running[j]: the active Pods of the Job: created and not
                 \* terminating. Here status.active is always equal to it.
-                \* For the elastic Job, only the Pods without the
+                \* For an elastic Job, only the Pods without the
                 \* scheduling gate count: a gated Pod does not run. For a
                 \* Job with an external controller (ExternalJobs), it is
                 \* status.active, the copy of the remote Job.
@@ -249,7 +267,7 @@ vars    == <<wlVars, jobVars, nominalQuota>>
 \* Controllers spec models it: open finding deactivation-frees-cache.
 Charged(w) == reserved[w] /\ ~finished[w]
 
-\* The quota that w uses. For a slot of the elastic Job, it is the
+\* The quota that w uses. For a slot of an elastic Job, it is the
 \* admitted count, capped at the current count: a scale-down in place
 \* lowers the charge at once (workload.totalRequestsFromAdmission). For
 \* another Workload, the count never changes, so it is the admission.
@@ -259,10 +277,12 @@ Charge(w) ==
     ELSE admission[w]
 
 \* The quota that the Job j uses. The scheduler cache charges only the
-\* covering slot of the elastic Job, not the sum: the Pods belong to the
-\* Job, and the covering slot counts them all.
+\* covering slot of an elastic Job, not the sum: the Pods belong to the
+\* Job, and the covering slot counts them all. The cache tracks the slots
+\* by the chain of their Job (the owner UID and the slice name), so it
+\* adds the charge of each elastic Job.
 JobCharge(j) ==
-    IF IsSlice(j) THEN MaxOf({Charge(w) : w \in Slices}) ELSE Charge(j)
+    IF IsSlice(j) THEN MaxOf({Charge(w) : w \in SlicesOf(j)}) ELSE Charge(j)
 
 \* The charge of the Job of w without w: after w is finished.
 JobChargeWithout(w) ==
@@ -287,7 +307,7 @@ KeptAdmission(v, X) ==
 \* The admitted Pod count of w while its quota is charged, with the slots
 \* of X counted as finished: the count in status.admission, or the count
 \* that w keeps from the slot that it replaces (KeptAdmission). For a slot
-\* of the elastic Job, it can be above the charge after a scale-down. For
+\* of an elastic Job, it can be above the charge after a scale-down. For
 \* another Workload, it is the charge.
 AdmittedCountWithFinished(w, X) ==
     IF Charged(w) THEN Max(admission[w], KeptAdmission(w, X)) ELSE 0
@@ -298,7 +318,7 @@ AdmittedCount(w) == AdmittedCountWithFinished(w, {})
 \* The admitted Pod count of the Job j: the largest one of its Workloads.
 \* It bounds the running Pods of the Job (RunOnlyWithinAdmission).
 JobAdmittedCount(j) ==
-    IF IsSlice(j) THEN MaxOf({AdmittedCount(w) : w \in Slices}) ELSE AdmittedCount(j)
+    IF IsSlice(j) THEN MaxOf({AdmittedCount(w) : w \in SlicesOf(j)}) ELSE AdmittedCount(j)
 
 \* The admitted Pod count of the Job of w without w: after w is finished.
 JobAdmittedCountWithout(w) ==
@@ -310,9 +330,9 @@ JobAdmittedCountWithout(w) ==
 ScaleDownFreed(j) == JobAdmittedCount(j) - JobCharge(j)
 
 \* The quota that the ClusterQueue uses, derived from the reservations:
-\* the Workloads that are not slots, plus the charge of the elastic Job.
+\* the Workloads that are not slots, plus the charge of each elastic Job.
 Usage == SumOver(admission, {w \in NonSlices : Charged(w)})
-         + MaxOf({Charge(w) : w \in Slices})
+         + SumOver([j \in ElasticJobs |-> JobCharge(j)], ElasticJobs)
 
 \* The Pods that run, over all Jobs.
 RunningPods == SumOver(running, Jobs)
@@ -321,8 +341,8 @@ RunningPods == SumOver(running, Jobs)
 Pending(w) == ~reserved[w] /\ ~finished[w]
 
 \* The free quota covers a reservation of n Pods for w: the usage after the
-\* reservation is at most the current nominal quota. For a slot of the
-\* elastic Job, the reservation replaces the charge of the Job only if it
+\* reservation is at most the current nominal quota. For a slot of an
+\* elastic Job, the reservation replaces the charge of its Job only if it
 \* is larger.
 Fits(w, n) ==
     LET jc == JobCharge(JobOf(w))
@@ -477,7 +497,7 @@ RetryEvicts(w) == active[w] /\ HasRetry(w) /\ ~HasRejected(w)
 \* has a reservation or is evicted, and is not finished.
 RejectDeactivates(w) == HasRejected(w) /\ (reserved[w] \/ evicted[w]) /\ ~finished[w]
 
-\* No other slot of the elastic Job is evicted and keeps its reservation,
+\* No other slot of an elastic Job is evicted and keeps its reservation,
 \* except the slot that w replaces.
 SliceMayStart(w) ==
     \A v \in SlicesOf(JobOf(w)) \ {w} :
@@ -519,7 +539,7 @@ CanUnreserve(w) == (IsSlice(w) => CanRetire(w)) /\ ExternalDrained(w)
 (* Job. The webhook creates the Job suspended.                             *)
 
 \* The Workloads that exist at the start: all except the later slots of
-\* the elastic Job.
+\* each elastic Job.
 CreatedAtStart(w) == ~IsSlice(w) \/ SliceIndex(w) = 1
 
 \* The counts at the start: 0 for a slot that does not exist yet.
@@ -650,7 +670,7 @@ ResetChecksOfInactive(w) ==
 \* Kueue does not examine Evicted here, so an evicted w gets the same
 \* step, and Evicted stays True until the next reservation. The queue
 \* state is not modeled, so the step can happen at any time, as Evict
-\* can. For a slot of the elastic Job, see CanUnreserve.
+\* can. For a slot of an elastic Job, see CanUnreserve.
 UnreserveOnQueueStop(w) ==
     /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
     /\ CanUnreserve(w)
@@ -725,7 +745,7 @@ DeactivateOnReject(w) == RejectDeactivates(w) /\ Deactivate(w)
 
 \* The job reconciler tries to start the suspended Job of an admitted
 \* Workload. The start succeeds (StartJob) or fails for good
-\* (FailToStart). For the elastic Job, it first finishes the eviction of
+\* (FailToStart). For an elastic Job, it first finishes the eviction of
 \* each other slot that is evicted and has a reservation, except the slot
 \* that w replaces (SliceMayStart).
 TriesToStart(w) ==
@@ -749,7 +769,7 @@ StartJob(w) ==
 \* reconciler sets Finished (reason FailedToStart) on the admitted
 \* Workload. The Job stays suspended and gets no terminal condition. The
 \* cache drops the finished Workload, so its quota is free. For a slot of
-\* the elastic Job, the running Pods of the Job stay within the admitted
+\* an elastic Job, the running Pods of the Job stay within the admitted
 \* count of its other slots. For a Job with an external controller, see
 \* ExternalDrained.
 FailToStart(w) ==
@@ -761,7 +781,7 @@ FailToStart(w) ==
                    deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 \* The job reconciler stops the Job of an evicted, not admitted, or deleted
-\* Workload. It does not stop the elastic Job for a slot that is not
+\* Workload. It does not stop an elastic Job for a slot that is not
 \* admitted: the scheduling gate holds the new Pods
 \* (reconcileNotAdmittedJob).
 \* For batch/v1, Job.Stop does three API writes: (1) spec.suspend=true
@@ -838,7 +858,7 @@ ReleaseDeleted(w) ==
 \* enabled only for a w that names a Job (j \in Jobs).
 
 \* The Job controller creates a Pod, and the Pod runs. It creates Pods up
-\* to the PodSet count (spec.parallelism of the Job). For the elastic Job,
+\* to the PodSet count (spec.parallelism of the Job). For an elastic Job,
 \* a new Pod has the scheduling gate, and it runs only after Kueue removes
 \* the gate, up to the granted count (PodLimit). For a Job with an
 \* external controller, this step is a copy of status.active that rises,
@@ -888,7 +908,7 @@ JobComplete(j) ==
     /\ UNCHANGED <<wlVars, suspended, parallelism, nominalQuota>>
 
 -----------------------------------------------------------------------------
-(* The steps of the elastic Job                                            *)
+(* The steps of the elastic Jobs                                           *)
 
 \* The user changes spec.parallelism of the elastic Job j.
 Scale(j) ==
@@ -901,14 +921,14 @@ Scale(j) ==
 \* no slot.
 ReplacementTargets(w) == {NoSlice} \cup {v \in SlicesOf(JobOf(w)) : created[v]}
 
-\* Kueue creates the next free slot w of the elastic Job, for the count
+\* Kueue creates the next free slot w of an elastic Job, for the count
 \* spec.parallelism. The new Workload replaces a created slot of the Job,
 \* or no slot (replFor). Kueue creates a slot only for a Job that is not
 \* done.
 CreateSlice(w) ==
     LET j == JobOf(w) IN
     /\ IsSlice(w) /\ ~created[w] /\ ~jobDone[j]
-    /\ \A i \in 1..(SliceIndex(w) - 1) : created[ElasticSlices[i]]
+    /\ \A i \in 1..(SliceIndex(w) - 1) : created[ChainOf(w)[i]]
     /\ created' = [created EXCEPT ![w] = TRUE]
     /\ count'   = [count   EXCEPT ![w] = parallelism[j]]
     /\ \E r \in ReplacementTargets(w) : replFor' = [replFor EXCEPT ![w] = r]
@@ -997,7 +1017,7 @@ DisruptionStep(w) ==
     \/ \E c \in Checks, s \in CheckStates : SetCheckState(w, c, s)
     \/ ResetRetryChecks(w) \/ ResetChecksOfInactive(w)
 
-\* The steps of the elastic Job.
+\* The steps of the elastic Jobs.
 SliceStep(w) ==
     \/ Scale(w) \/ CreateSlice(w) \/ ResizeSlice(w) \/ RetireSlice(w)
     \/ \E n \in 1..MaxCount : ShrinkAdmission(w, n)
@@ -1033,11 +1053,11 @@ CheckFairness ==
 \* Fairness for the cleanup steps: the job reconciler, the Workload
 \* reconciler and the Job controller keep working. Evictions, reservations
 \* and user actions get no fairness. The job reconciler finishes an
-\* evicted slot of the elastic Job that it does not select
+\* evicted slot of an elastic Job that it does not select
 \* (normalizeActiveSlices: "Evicted workloads are always finished"). It
 \* runs again after each change of the Job, so the fairness is strong:
 \* the other slots can start and stop the Job again and again. For the
-\* same reason, the Job controller deletes the Pods of the elastic Job
+\* same reason, the Job controller deletes the Pods of an elastic Job
 \* above spec.parallelism with strong fairness: the user can change
 \* spec.parallelism again and again.
 CleanupFairness ==
@@ -1116,8 +1136,8 @@ TypeOK ==
 QuotaSafety == Usage <= nominalQuota
 
 \* The running Pods never exceed the nominal quota, plus the quota that a
-\* scale-down of the elastic Job freed while its extra Pods still run
-\* (ScaleDownFreed). This is stronger than QuotaSafety: it needs the release
+\* scale-down of an elastic Job freed while its extra Pods still run
+\* (ScaleDownFreed), over all Jobs. This is stronger than QuotaSafety: it needs the release
 \* to wait until the Job has no active Pods. Terminating Pods do not count
 \* (see the scope above). Without an elastic Job, the rule is "the running
 \* Pods never exceed the nominal quota".
@@ -1153,7 +1173,7 @@ CapacitySafety ==
 
 \* Pods run only while the quota of their Workload is charged, and only up
 \* to the admitted count. For a Job that is not elastic, the admitted
-\* count is the charge. For the elastic Job, it is the largest admitted
+\* count is the charge. For an elastic Job, it is the largest admitted
 \* count of its charged slots: after a scale-down in place, the charge is
 \* lower, and the extra Pods run until the Job controller deletes them.
 \* After a scale-down of a pending replacement, the new slot keeps the
@@ -1178,7 +1198,7 @@ RunOnlyWithinAdmission ==
 
 \* A Job runs only for an admitted Workload, or while Kueue stops it after
 \* an eviction.
-\* Origin: upstream intent. For the elastic Job (a slot with a charge that
+\* Origin: upstream intent. For an elastic Job (a slot with a charge that
 \* is admitted or evicted): a model requirement. Kueue finishes the old
 \* slot after the quota reservation of the new slot, also before its
 \* AdmissionChecks are Ready: open finding E8 of ElasticJob. The rule for
@@ -1210,6 +1230,7 @@ SliceChainSound ==
     \A w \in Workloads :
         replFor[w] # NoSlice =>
             /\ IsSlice(w) /\ IsSlice(replFor[w])
+            /\ JobOf(replFor[w]) = JobOf(w)
             /\ created[replFor[w]]
             /\ SliceIndex(replFor[w]) < SliceIndex(w)
 
@@ -1236,7 +1257,7 @@ JobDoneLemma(j) == jobDone[j] => running[j] = 0
 \* Without it, FailToStart can finish a Workload whose suspended Job still
 \* has running Pods (MCLifecycle.broken-inductive-stopping-lemma.cfg). j
 \* is a Job.
-\* For the elastic Job, the lemma does not hold: a new slot of the Job
+\* For an elastic Job, the lemma does not hold: a new slot of the Job
 \* can get a reservation (which clears Evicted) while the Pods of the
 \* stopped Job still run. For a Job with an external controller, it does
 \* not hold either: the copy of status.active can rise while the Job is
@@ -1245,14 +1266,14 @@ DrainLemma(j) ==
     ~IsSlice(j) /\ j \notin ExternalJobs /\ suspended[j] /\ running[j] > 0 =>
         evicted[j] \/ deleting[j]
 
-\* The lemmas of the elastic Job j. Without a charge, the Job has no
+\* The lemmas of the elastic Job j (a Job in ElasticJobs). Without a charge, the Job has no
 \* running Pods, and it is suspended or done. The slots are created in
 \* order.
 ElasticJobLemma(j) ==
     /\ (\A w \in SlicesOf(j) : ~Charged(w)) =>
            running[j] = 0 /\ (suspended[j] \/ jobDone[j])
-    /\ \A i, k \in DOMAIN ElasticSlices :
-           i < k /\ created[ElasticSlices[k]] => created[ElasticSlices[i]]
+    /\ \A i, k \in DOMAIN ChainOf(j) :
+           i < k /\ created[ChainOf(j)[k]] => created[ChainOf(j)[i]]
 
 \* The bound of the usage in IndInv: QuotaSafety, or with quota changes,
 \* the largest value of the quota. A reservation fits the current quota
@@ -1350,7 +1371,7 @@ EvictionResetsChecks ==
 
 \* The quota of w is uncharged only when its Job has no running Pods.
 \* Origin: upstream intent (reconcileEvicted).
-\* For the elastic Job: the admitted count of the Job drops only to a value
+\* For an elastic Job: the admitted count of the Job drops only to a value
 \* that still covers its running Pods. A scale-down in place lowers the
 \* charge, but not the admitted count (KEP-77, Story 1, see
 \* CapacitySafety). After a scale-down of a pending replacement, the
