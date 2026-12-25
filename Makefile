@@ -307,7 +307,7 @@ $(DRIFT): hack/tools/go.mod $(wildcard hack/tools/drift/*.go)
 #   is relative to this folder.
 # - TRACE_PKG, TRACE_FOCUS, TRACE_LABELS: the test package and the Ginkgo
 #   filters. One package at a time: the tests and TLC share TLC_LOCK.
-# - TRACE_SPEC: Lifecycle (default) or PodGroup.
+# - TRACE_SPEC: Lifecycle (default), PodGroup or MultiKueue.
 # - TRACE_OUT: the audit logs (audit/), the traces and the results.
 # - TRACE_KNOWN: the known mismatches (writes of the tests, not of Kueue).
 #   They do not fail trace-check. TRACE_KNOWN= shows each one as a failure.

@@ -147,7 +147,7 @@ func checkOne(t Trace, model, jar, heap, work string) (result, error) {
 	switch name {
 	case "":
 		name = "Lifecycle"
-	case "Lifecycle", "PodGroup":
+	case "Lifecycle", "PodGroup", "MultiKueue":
 	default:
 		return result{}, fmt.Errorf("unknown trace spec %q", name)
 	}
@@ -259,7 +259,9 @@ func interpretWitness(t Trace, out, outPath string) result {
 				last = n
 			}
 		}
-		if last < len(t.Lines) {
+		if t.Header.Spec == "MultiKueue" {
+			r.detail = []string{fmt.Sprintf("no path of MultiKueue matches all observations (%d of %d matched); see %s", last-1, len(t.Lines)-1, outPath)}
+		} else if last < len(t.Lines) {
 			l := t.Lines[last]
 			r.detail = []string{fmt.Sprintf("no path of %s explains write %d: %s (rv %d)", t.Header.Spec, last, l.Write, l.RV)}
 		} else {

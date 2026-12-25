@@ -113,6 +113,14 @@ func convertPodGroups(prefix string, events []event) []Trace {
 	for _, e := range events {
 		switch e.ObjectRef.Resource {
 		case "pods":
+			if e.deletedUID != "" {
+				for _, g := range groups {
+					if _, ok := g.pods[e.deletedUID]; ok {
+						g.stop("a Pod deletion")
+					}
+				}
+				continue
+			}
 			var p podObj
 			if json.Unmarshal(e.ResponseObject, &p) != nil || p.groupName() == "" || p.Metadata.UID == "" {
 				continue
@@ -145,6 +153,10 @@ func convertPodGroups(prefix string, events []event) []Trace {
 			}
 			object := key(w.Metadata.Namespace, w.Metadata.Name)
 			if g := groups[object]; g != nil && !g.cut {
+				if e.deletedUID != "" && e.deletedUID == g.wlUID {
+					g.stop("a Workload deletion")
+					continue
+				}
 				g.applyWorkload(e, w, object)
 			}
 		case "namespaces":

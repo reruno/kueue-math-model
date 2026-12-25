@@ -72,7 +72,7 @@ This is a signal to update the spec.
 ### Layer 3: trace validation (nightly)
 
 The nightly job checks `Lifecycle`. See "Results of layers 3 and 4".
-Use `TRACE_SPEC=PodGroup` for the focused check below.
+Use `TRACE_SPEC=PodGroup` or `TRACE_SPEC=MultiKueue` for the focused checks below.
 
 The check has four parts:
 
@@ -308,6 +308,50 @@ Tests that set a reservation directly can produce a mismatch. For
 example, two unscheduled Pod integration tests write `QuotaReserved`
 before `Admitted` despite the absence of an AdmissionCheck. The check
 reports these writes.
+
+#### MultiKueue dispatch
+
+This check covers one managed batch/v1 Job with one Pod. It uses two
+connected workers and the `AllAtOnce` dispatcher. Each API server needs
+its own log. The file names identify the manager and the workers
+independently of the Workload status.
+
+Create a separate tree at the pin. Apply the optional patch to name the
+three audit logs. Install the external CRDs for the MultiKueue suite.
+
+```sh
+run_dir=$(mktemp -d)
+make trace-tree TRACE_TREE="$run_dir/kueue"
+git -C "$run_dir/kueue" apply "$PWD/hack/conformance/kueue-multikueue-audit.patch"
+make -C "$run_dir/kueue" dep-crds
+make trace-run TRACE_TREE="$run_dir/kueue" TRACE_OUT="$run_dir/trace" \
+  TRACE_PKG=./test/integration/multikueue \
+  TRACE_FOCUS='MultiKueue Job admission and cleanup.*Should run a job on worker if admitted \(ManagedBy\)'
+make trace-check TRACE_SPEC=MultiKueue TRACE_OUT="$run_dir/trace"
+```
+
+The converter pairs the manager Job and Workload by owner UID. It pairs
+each worker Workload by namespace, name and origin label. The prebuilt
+Workload identifier pairs the worker Job with its Workload. The check
+covers nomination, remote Workload and Job creation, the choice of
+worker, the check state, the Job status copy and remote cleanup. It
+represents a worker Workload as reserved when both `QuotaReserved` and
+`Admitted` are true. This lets the test write a reservation before the
+worker reconciler sets `Admitted`.
+
+TLC searches for a path of `MultiKueue` through the three logs.
+The converter keeps each log in local `resourceVersion` order.
+A synchronous delete can return a UID without a version. The converter
+places it by response time and matches it by UID. All servers in this
+envtest run share a clock. A response before another server's request
+gives an order. TLC can try different orders for requests that overlap.
+
+The check uses worker Job `status.active` as the count of running Pods.
+It cannot see orphan Pods or the manager's connection state. It assumes
+the workers stay connected. It skips evictions, retries, object
+recreation and asynchronous deletion. It checks one Job at a time
+and does not verify quota across Jobs. It does not check dispatch modes
+other than `AllAtOnce`.
 
 ### Layer 4: test generation (weekly)
 
