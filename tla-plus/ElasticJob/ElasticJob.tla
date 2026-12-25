@@ -1028,7 +1028,7 @@ SlotRec(w) ==
      gone |-> gone[w], dt |-> dt[w], replFor |-> replFor[w],
      queue |-> queue[w], cache |-> cache[w], inflight |-> inflight[w],
      copyCount |-> copyCount[w], preemptExpected |-> preemptExpected[w],
-     checks |-> checks[w], copyChecks |-> copyChecks[w],
+     checks |-> checks[w], copyChecks |-> copyChecks[w], bo |-> bo[w],
      seen |-> seen[w], stale |-> stale[w], genCurrent |-> genCurrent[w],
      replTarget |-> replTarget[w], finishing |-> finishing[w]]
 
@@ -1036,7 +1036,8 @@ SlotRec(w) ==
 NewObj ==
     [active |-> TRUE, reserved |-> FALSE, admitted |-> FALSE, evicted |-> FALSE,
      finished |-> FALSE, deleting |-> FALSE, gone |-> FALSE, dt |-> FALSE,
-     count |-> 0, admission |-> 0, created |-> FALSE, checks |-> PendingChecks]
+     count |-> 0, admission |-> 0, created |-> FALSE, checks |-> PendingChecks,
+     bo |-> "none"]
 
 \* The lemmas of one Workload object o (the object in the API server, or
 \* an older object in the informer copy), with AdmissionChecks off: the

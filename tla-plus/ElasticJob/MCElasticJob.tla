@@ -402,8 +402,12 @@ IndAssign(f, j, sc, bm) ==
     /\ hist         = [w \in Workloads |-> <<>>]
     /\ cqObj        = "live"
     /\ cqMem        = "active"
-    /\ lqStop       = "None"
+    /\ lqStop       = [q \in LocalQueues |-> "None"]
     /\ cqStop       = "None"
+    /\ bo           = [w \in Workloads |-> f[w].bo]
+    /\ rqCount      = [w \in Workloads |-> 0]
+    /\ restarts     = 0
+    /\ orphan       = [w \in Workloads |-> {}]
     /\ gated        = [x \in Jobs |-> j.gated]
     /\ genCurrent   = [w \in Workloads |-> f[w].genCurrent]
     /\ probeLvl     = [w \in Workloads |-> 0]
