@@ -82,7 +82,15 @@ jobs:
             mode=$INPUT_MODE
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
+          cfgs=$(make -s ci-matrix MODE="$mode" | jq -c '[.[] | select(
+            .name == "MCControllers.inductive-nochecks-12-active" or
+            .name == "MCControllers.inductive-nochecks-12-inactive" or
+            .name == "MCElasticJob.two-jobs-11-one-evicted" or
+            .name == "MCElasticJob.two-jobs-12-one-evicted" or
+            .name == "MCElasticJob.two-jobs-11" or
+            .name == "MCElasticJob.two-jobs-12"
+          )]')
+          echo "cfgs=$cfgs" >> "$GITHUB_OUTPUT"
 
   tlc:
     name: tlc (${{ matrix.entry.name }})

@@ -629,6 +629,11 @@ TerminatingBound == \A w \in Workloads : terminating[w] <= MaxCount
 \* states that satisfy IndInv.
 StartFilter(r) == TRUE
 
+\* Split the mixed-count start states by the activity of the Workload
+\* with count 1. Both parts check all next steps.
+StartCountOneActive(r) == r.count # 1 \/ r.active
+StartCountOneInactive(r) == r.count # 1 \/ ~r.active
+
 \* The broken inductive check starts only from states that are not stale.
 \* Without this limit, TLC must build a very large set of start states.
 \* The limit does not weaken the result: one start state that satisfies
