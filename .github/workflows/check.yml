@@ -1,6 +1,5 @@
-# The checks of the model in CI. Each TLC configuration runs in its own job,
-# so the time of the checks is the time of the longest configuration, not
-# the sum of all runs (docs/check-performance.md).
+# The checks of the model in CI. In check mode, reuse successful TLC
+# results with the same inputs and run the other configurations.
 #
 # - Push and pull request: the lint, the findings check, the tests of the
 #   drift tool, and the check mode of "make check" (all configurations
@@ -27,9 +26,15 @@ on:
         type: choice
         options: [full, check, deep]
         default: full
+      reuse:
+        description: "Use previous TLC results or force a cold check"
+        type: choice
+        options: [auto, cold]
+        default: auto
 
 permissions:
   contents: read
+  actions: read
 
 # A new push to a pull request stops the older run of that pull request.
 # The event is in the group, so that a push to main does not stop the
@@ -69,11 +74,13 @@ jobs:
       # them out. The modes check and full skip the deep configurations,
       # and the mode deep has only them. Each correct configuration gets
       # its own job; the broken, witness and finding configurations run in
-      # groups (make ci-matrix).
+      # groups (make ci-matrix). Check mode reuses results before it creates jobs.
       - id: list
         env:
           EVENT: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}
+          REUSE: ${{ inputs.reuse }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           mode=check
           if [ "$EVENT" = schedule ]; then
@@ -81,12 +88,29 @@ jobs:
           elif [ "$EVENT" = workflow_dispatch ]; then
             mode=$INPUT_MODE
           fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
+          args=()
+          case "$REUSE" in
+            cold) args+=(--cold) ;;
+          esac
+          python3 hack/ci-results.py "$mode" "${args[@]}"
+      # Read a manifest only after its whole workflow passes. A pull request
+      # cannot supply results to another workflow.
+      - uses: actions/upload-artifact@v7
+        if: >-
+          steps.list.outputs.mode != 'deep' &&
+          ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule')) ||
+          (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/ci/') &&
+          github.actor == github.repository_owner && github.triggering_actor == github.repository_owner))
+        with:
+          name: tlc-results-v1
+          path: ${{ runner.temp }}/results.json
+          overwrite: true
+          if-no-files-found: error
 
   tlc:
     name: tlc (${{ matrix.entry.name }})
     needs: configurations
+    if: needs.configurations.outputs.cfgs != '[]'
     # The ARM runner was faster for TLC than ubuntu-latest in the
     # measurements (docs/check-performance.md, step 11).
     runs-on: ubuntu-24.04-arm

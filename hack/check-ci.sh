@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Runs the checks of the model in GitHub Actions, not on this machine
-# ("make check-ci"). CI runs each TLC configuration in its own job, so a
-# check takes about as long as the longest configuration.
+# Runs the checks of the model in GitHub Actions (make check-ci).
 #
 # 1. Make a commit of HEAD and the changes of the tracked files. The
 #    working tree, the index and the branch do not change. Untracked files
@@ -14,15 +12,16 @@
 # 5. Delete the temporary branch, also when the script stops early.
 #
 # Variables: MODE (check, full or deep, default check), CI_REMOTE (default
-# origin). The exit code is 0 only if the run passed. The mode deep runs
-# for hours (README.md, "The time of a CI job"), and the script waits for
-# it.
+# origin), CI_REUSE (auto or cold). The exit code is 0 only if the run passed.
+# The script waits for the run, including deep checks that take hours.
 
 set -euo pipefail
 
 mode=${MODE:-check}
 remote=${CI_REMOTE:-origin}
+reuse=${CI_REUSE:-auto}
 case $mode in check|full|deep) ;; *) echo "MODE must be check, full or deep" >&2; exit 2;; esac
+case $reuse in auto|cold) ;; *) echo "CI_REUSE must be auto or cold" >&2; exit 2;; esac
 
 url=$(git remote get-url "$remote")
 repo=$(printf '%s\n' "$url" | sed -E 's#^(git@github.com:|https://github.com/)##; s#\.git$##')
@@ -48,7 +47,7 @@ git push -q "$remote" "$commit:refs/heads/$branch" 2>&1 | { grep -v '^remote:' |
 trap 'rm -f "$index"; git push -q "$remote" --delete "$branch" >/dev/null 2>&1 || true' EXIT
 echo "== Pushed $commit to $branch"
 
-gh workflow run check.yml --repo "$repo" --ref "$branch" -f mode="$mode" >/dev/null
+gh workflow run check.yml --repo "$repo" --ref "$branch" -f mode="$mode" -f reuse="$reuse" >/dev/null
 
 # The run appears in the list a few seconds after the start.
 id=
