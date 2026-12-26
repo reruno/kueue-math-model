@@ -125,7 +125,7 @@
 \* @not-modeled: pkg/cache/scheduler.Cache.DeleteWorkloadIfUnchanged: a
 \*       failed admission patch is not modeled here (Controllers has it).
 
-EXTENDS Integers, FiniteSets, Sequences, KueueUtils
+EXTENDS Integers, FiniteSets, Sequences, KueueUtils, SchedulerPolicy, PreemptionSnapshot
 
 CONSTANT
     \* The cluster and the Workloads, as one record, because a .cfg file has
@@ -523,11 +523,10 @@ ClassIn(e, p, t, S0) ==
     LET c == QueueOf(p.w)
         d == QueueOf(t)
         i == Lca[c][d]
-    IN  IF d = c THEN "same"
-        ELSE IF i = 0 \/ Setup.reclaim[c] = "Never" THEN "none"
-        ELSE IF ~BelowOver(S0.u, d, Path[c][i], NeedFRs(p)) THEN "none"
-        ELSE IF AdvAt(S0.u, c, ReqOf(p), i - 1)[1] THEN "hierarchy"
-        ELSE "priority"
+    IN  ClassicalCandidateClass(
+            d = c, i # 0 /\ Setup.reclaim[c] # "Never",
+            LAMBDA q : BelowOver(S0.u, q, Path[c][i], NeedFRs(p)),
+            LAMBDA q : AdvAt(S0.u, c, ReqOf(p), i - 1)[1], d)
 
 \* The bucket of the ClusterQueue of t is still valid in the snapshot S:
 \* the ClusterQueue and each Cohort below the lowest common ancestor still
@@ -546,8 +545,8 @@ QuotaFitsIn(e, p, S, b) ==
     LET c == QueueOf(p.w)
         Q == ReqOf(p)
     IN  \A fr \in DOMAIN Q :
-            /\ b \/ ~BorrowingWith(S.u, c, fr, Q[fr])
-            /\ Q[fr] <= Available(S.u, c, fr)
+            PreemptionQuotaFits(Q[fr], Available(S.u, c, fr),
+                                b, BorrowingWith(S.u, c, fr, Q[fr]))
 
 \* The candidate t uses a resource that needs preemption for p.
 \* @code: pkg/scheduler/preemption/classical.WorkloadUsesResources
@@ -824,8 +823,7 @@ EntrySets(H) ==
 \* A tie keeps any order (model limit 3).
 \* @code: pkg/scheduler.compareEntries
 Before(a, b) ==
-    \/ a.borrow < b.borrow
-    \/ a.borrow = b.borrow /\ Prio(a.w) > Prio(b.w)
+    ClassicalEntryBefore(a.borrow, Prio(a.w), b.borrow, Prio(b.w), FALSE)
 
 \* The orders of the entries E that the classical iterator can give.
 Orders(E) ==
@@ -861,12 +859,13 @@ Book(acc, e, U) ==
     [acc EXCEPT !.booked[QueueOf(e.w)] =
         [fr \in FRs |-> acc.booked[QueueOf(e.w)][fr] + (IF fr \in DOMAIN U THEN U[fr] ELSE 0)]]
 
-\* The Workloads that the fit check of the entry e removes from the
-\* snapshot (simulatePreemptions): the targets of the earlier entries and
-\* of e, also for an entry in the mode Fit. This is the code behavior of
-\* the open finding S1 (see the header).
-\* @code: pkg/scheduler.simulatePreemptions
-FitsRemoves(acc, e) == acc.preempted \cup e.targets
+\* Scheduler models each preemption target as a full eviction.
+TargetsToRemove(earlier, new) ==
+    DOMAIN FitPreemptionTargets(Evictions(earlier), Evictions(new))
+
+\* With the code behavior of finding S1, the fit check counts targets
+\* from earlier entries even when the new entry is in the mode Fit.
+FitsRemoves(acc, e) == TargetsToRemove(acc.preempted, e.targets)
 
 \* All flavor-resource pairs in U fit in the snapshot of c.
 QuotaFits(u, c, U) ==
@@ -968,18 +967,6 @@ Cycle ==
             /\ flavor' = [w \in W |-> IF w \in new THEN AssignmentFlavors(EntryOf(A, w)) ELSE flavor[w]]
             /\ UNCHANGED <<wlVars, jobVars>>
 
-\* The admission patch of an assumed Workload commits: QuotaReserved,
-\* Admitted (no AdmissionChecks) and status.admission with the count and
-\* the flavor of the cache entry. It clears Evicted.
-\* @code: pkg/scheduler.Scheduler.admit
-\* @code: pkg/scheduler.Scheduler.patchWorkloadAdmission
-Patch(w) ==
-    /\ InCache(w) /\ ~reserved[w] /\ ~finished[w]
-    /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
-    /\ admission' = [admission EXCEPT ![w] = grant[w]]
-    /\ evicted'   = [evicted   EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<finished, jobVars, schedVars>>
-
 -----------------------------------------------------------------------------
 (* The contract                                                            *)
 
@@ -1005,6 +992,16 @@ Contract == INSTANCE Lifecycle WITH
     \* of Lifecycle).
     reclaimable      <- [w \in W |-> 0],
     succeeded        <- [w \in W |-> 0]
+
+\* The admission patch of an assumed Workload commits: QuotaReserved,
+\* Admitted (no AdmissionChecks) and status.admission with the count and
+\* the flavor of the cache entry. It clears Evicted.
+\* @code: pkg/scheduler.Scheduler.admit
+\* @code: pkg/scheduler.Scheduler.patchWorkloadAdmission
+Patch(w) ==
+    /\ InCache(w) /\ ~reserved[w] /\ ~finished[w]
+    /\ Contract!SetReservationAs(w, grant[w], TRUE)
+    /\ UNCHANGED <<finished, jobVars, schedVars>>
 
 ContractSpec == Contract!RefinementSpec
 

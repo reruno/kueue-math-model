@@ -518,14 +518,14 @@ ChecksAllowAdmit(w) == AllChecksReady(w)
 \* checks of w are Ready (the scheduler calls HasAllRequiredChecks, then
 \* SyncAdmittedCondition). With the abstract checks, the checks of a
 \* pending Workload are not all Ready.
-ReserveAdmits(w) ==
-    IF ~AdmissionChecks THEN TRUE ELSE TracksChecks /\ ChecksAllowAdmit(w)
+ReserveAdmitsWhen(ready) == IF ~AdmissionChecks THEN TRUE ELSE TracksChecks /\ ready
+
+ReserveAdmits(w) == ReserveAdmitsWhen(ChecksAllowAdmit(w))
 
 \* ReserveAdmits for a write from a copy with the check states ck. The
 \* Controllers spec uses it: the scheduler writes the reservation from the
 \* copy that it popped.
-ReserveAdmitsWith(ck) ==
-    IF ~AdmissionChecks THEN TRUE ELSE TracksChecks /\ ChecksReadyIn(ck)
+ReserveAdmitsWith(ck) == ReserveAdmitsWhen(ChecksReadyIn(ck))
 
 \* The check states of w after an eviction: the eviction write sets all
 \* checks to Pending (ResetChecksOnEviction). So a new eviction for a
@@ -619,20 +619,34 @@ Init ==
 \* AdmissionChecks, or all tracked checks of w are Ready. It clears
 \* Evicted. The check states do not change. SetReservationAs is the same
 \* write with the Admitted value a.
+SetReservationFlags(w, value, reservations, admissions, evictions) ==
+    /\ reservations' = [reservations EXCEPT ![w] = TRUE]
+    /\ admissions'   = [admissions   EXCEPT ![w] = value]
+    /\ evictions'    = [evictions    EXCEPT ![w] = FALSE]
+
 SetReservationAs(w, n, a) ==
-    /\ reserved'  = [reserved  EXCEPT ![w] = TRUE]
+    /\ SetReservationFlags(w, a, reserved, admitted, evicted)
     /\ admission' = [admission EXCEPT ![w] = n]
-    /\ admitted'  = [admitted  EXCEPT ![w] = a]
-    /\ evicted'   = [evicted   EXCEPT ![w] = FALSE]
 
 SetReservation(w, n) == SetReservationAs(w, n, ReserveAdmits(w))
 
 \* The status write of a release: no reservation, no admission, and not
 \* Admitted.
+ClearReservationFlags(w, reservations, admissions) ==
+    /\ reservations' = [reservations EXCEPT ![w] = FALSE]
+    /\ admissions'   = [admissions   EXCEPT ![w] = FALSE]
+
 ClearReservation(w) ==
-    /\ reserved'  = [reserved  EXCEPT ![w] = FALSE]
+    /\ ClearReservationFlags(w, reserved, admitted)
     /\ admission' = [admission EXCEPT ![w] = 0]
-    /\ admitted'  = [admitted  EXCEPT ![w] = FALSE]
+
+HasUnadmittedReservation(r, a, f) == r /\ ~a /\ ~f
+
+CanSetAdmitted(r, a, e, f) == HasUnadmittedReservation(r, a, f) /\ ~e
+
+SetAdmitted(w, condition) == condition' = [condition EXCEPT ![w] = TRUE]
+
+SetFinished(w, condition) == condition' = [condition EXCEPT ![w] = TRUE]
 
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
@@ -659,10 +673,14 @@ AdmitAfterChecks(w) ==
     /\ AdmissionChecks
     /\ CanAdmit(w)
     /\ ChecksAllowAdmit(w)
-    /\ reserved[w] /\ ~admitted[w] /\ ~evicted[w] /\ ~finished[w]
-    /\ admitted' = [admitted EXCEPT ![w] = TRUE]
+    /\ CanSetAdmitted(reserved[w], admitted[w], evicted[w], finished[w])
+    /\ SetAdmitted(w, admitted)
     /\ UNCHANGED <<count, active, reserved, admission, evicted, finished,
                    deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
+
+EvictionStatus(w) ==
+    /\ evicted' = [evicted EXCEPT ![w] = TRUE]
+    /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
 
 \* A component evicts a reserved w for any reason: preemption, PodsReady
 \* timeout, a Retry check, or a stopped queue with HoldAndDrain (only for
@@ -678,8 +696,7 @@ AdmitAfterChecks(w) ==
 \* difference (Preempt).
 Evict(w) ==
     /\ reserved[w] /\ ~evicted[w] /\ ~finished[w]
-    /\ evicted' = [evicted EXCEPT ![w] = TRUE]
-    /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
+    /\ EvictionStatus(w)
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
                    deleting, created, replFor, reclaimable, jobVars, nominalQuota>>
 
@@ -690,8 +707,7 @@ Evict(w) ==
 \* checks to Pending, as Evict does.
 EvictInactive(w) ==
     /\ ~active[w] /\ ~evicted[w] /\ ~finished[w]
-    /\ evicted' = [evicted EXCEPT ![w] = TRUE]
-    /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
+    /\ EvictionStatus(w)
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
                    deleting, created, replFor, reclaimable, jobVars, nominalQuota>>
 
@@ -718,7 +734,7 @@ ResetChecksOfInactive(w) ==
 \* state is not modeled, so the step can happen at any time, as Evict
 \* can. For a slot of an elastic Job, see CanUnreserve.
 UnreserveOnQueueStop(w) ==
-    /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
+    /\ HasUnadmittedReservation(reserved[w], admitted[w], finished[w])
     /\ CanUnreserve(w)
     /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
@@ -829,7 +845,7 @@ FailToStart(w) ==
     /\ TriesToStart(w)
     /\ IsSlice(w) => running[JobOf(w)] <= JobAdmittedCountWithout(w)
     /\ ExternalDrained(w)
-    /\ finished' = [finished EXCEPT ![w] = TRUE]
+    /\ SetFinished(w, finished)
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
@@ -879,7 +895,7 @@ ReleaseAfterEviction(w) ==
 \* Finished.
 MarkFinished(w) ==
     /\ jobDone[JobOf(w)] /\ created[w] /\ ~finished[w]
-    /\ finished' = [finished EXCEPT ![w] = TRUE]
+    /\ SetFinished(w, finished)
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
@@ -1084,7 +1100,7 @@ ShrinkAdmission(w, n) ==
 RetireSlice(w) ==
     /\ IsSlice(w) /\ created[w] /\ ~finished[w]
     /\ CanRetire(w)
-    /\ finished' = [finished EXCEPT ![w] = TRUE]
+    /\ SetFinished(w, finished)
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 

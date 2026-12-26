@@ -266,7 +266,7 @@ SetupResInd == [SetupRes EXCEPT !.workloads = {"w1", "w2"}]
 \* Open finding S1 off: the fit check of an entry in the mode Fit does not
 \* remove the targets of the earlier entries from the snapshot.
 FitsRemovesIfPreempting(acc, e) ==
-    IF e.mode = FitM THEN e.targets ELSE acc.preempted \cup e.targets
+    TargetsToRemove(IF e.mode = FitM THEN {} ELSE acc.preempted, e.targets)
 
 -----------------------------------------------------------------------------
 (* Broken variants                                                         *)

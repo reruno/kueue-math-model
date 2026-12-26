@@ -279,7 +279,9 @@
 \* @not-modeled: pkg/cache/queue.Manager.DeleteAndForgetWorkload: no
 \*       Workload deletion (model limits 2 and 9).
 
-EXTENDS Integers, FiniteSets, Sequences, KueueUtils
+EXTENDS Integers, FiniteSets, Sequences, KueueUtils, SchedulerPolicy, PreemptionSnapshot
+
+LOCAL SliceRules == INSTANCE WorkloadSliceRules
 
 CONSTANTS
     Workloads,        \* The Workloads. Each one belongs to its own Job.
@@ -543,8 +545,7 @@ Covered(w) ==
     /\ w \in Slots
     /\ LET v == IF w = Elastic THEN Probe ELSE Elastic IN
        /\ Contract!Charged(v)
-       /\ \/ Contract!Charge(v) > Contract!Charge(w)
-          \/ Contract!Charge(v) = Contract!Charge(w) /\ v = Probe
+       /\ SliceRules!CoversSlice(Contract!Charge(v), Contract!Charge(w), v = Probe)
 
 \* The quota that each Workload uses in the scheduler cache: its admission
 \* while it has a reservation and is not finished (an evicted Workload
@@ -560,7 +561,10 @@ ChargeFn == [w \in Workloads |-> IF Covered(w) THEN 0 ELSE Contract!Charge(w)]
 \* @code: pkg/workloadslicing.ReplacedWorkloadSlice
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.replacedSliceRequest
 \* @code: pkg/scheduler.entry.bookedUsage
-Credit(p, S) == IF Probe # None /\ p = Probe THEN S[Elastic] ELSE 0
+Credit(p, S) ==
+    LET replaced == IF Probe # None /\ p = Probe THEN Elastic ELSE None
+        Usage(w) == S[w]
+    IN  SliceRules!ReplacementCredit(replaced, None, Usage)
 
 \* There is a Cohort: the ClusterQueues have a parent (HasParent).
 HasParent == Cardinality(CQs) > 1
@@ -584,15 +588,6 @@ PendingShrink(w) ==
 
 \* The empty target map: no targets.
 NoTargets == [x \in {} |-> 0]
-
-\* The target map that evicts the Workloads of the set R.
-Evictions(R) == [t \in R |-> 0]
-
-\* The targets of M and N; a target of N replaces the same target of M
-\* (PreemptedWorkloads.Insert, MergeWithTargets).
-\* @code: pkg/scheduler/preemption.PreemptedWorkloads.MergeWithTargets
-Merge(M, N) ==
-    [v \in DOMAIN M \cup DOMAIN N |-> IF v \in DOMAIN N THEN N[v] ELSE M[v]]
 
 \* The values that a target map can give the target t.
 KeepValues(t) ==
@@ -657,8 +652,8 @@ BorrowingCQ(c, S) == BorrowingCQIn(SearchEnv, c, S)
 QuotaFitsIn(e, p, S, b) ==
     LET c    == CQOf(p)
         need == e.count[p] - Credit(p, S)
-    IN  /\ need <= TotalNominal - SimTotalIn(e, S)
-        /\ b \/ SimCQUsageIn(e, c, S) + need <= Nominal(c)
+    IN  PreemptionQuotaFits(need, TotalNominal - SimTotalIn(e, S),
+                            b, SimCQUsageIn(e, c, S) + need > Nominal(c))
 
 QuotaFits(p, S, b) == QuotaFitsIn(SearchEnv, p, S, b)
 
@@ -686,10 +681,10 @@ Advantage(p, S0) == AdvantageIn(SearchEnv, p, S0)
 \* @code: pkg/scheduler/preemption/classical.collectSameQueueCQ
 \* @code: pkg/scheduler/preemption/classical.collectHierarchicalReclaimCQs
 ClassIn(e, p, t, S0) ==
-    IF CQOf(t) = CQOf(p) THEN "same"
-    ELSE IF ~HasParent \/ ReclaimPolicy = "Never" \/ ~BorrowingCQIn(e, CQOf(t), S0) THEN "none"
-    ELSE IF AdvantageIn(e, p, S0) THEN "hierarchy"
-    ELSE "priority"
+    ClassicalCandidateClass(
+        CQOf(t) = CQOf(p), HasParent /\ ReclaimPolicy # "Never",
+        LAMBDA c : BorrowingCQIn(e, c, S0),
+        LAMBDA c : AdvantageIn(e, p, S0), CQOf(t))
 
 \* The target search of the classical algorithm, with the one-level Cohort
 \* of this spec. The bucket of a ClusterQueue of another ClusterQueue is
@@ -1351,9 +1346,9 @@ BorrowKeys(e) ==
 \* the higher priority, then the older queue order timestamp.
 \* @code: pkg/scheduler.compareEntries
 EntryLeq(a, b, bk) ==
-    \/ ~bk[a] /\ bk[b]
-    \/ bk[a] = bk[b] /\ prio[a.w] > prio[b.w]
-    \/ bk[a] = bk[b] /\ prio[a.w] = prio[b.w] /\ Rank(a.w) <= Rank(b.w)
+    ClassicalEntryBefore(IF bk[a] THEN 1 ELSE 0, prio[a.w],
+                         IF bk[b] THEN 1 ELSE 0, prio[b.w],
+                         Rank(a.w) <= Rank(b.w))
 
 \* The orders of the set E of entries of one cycle. With Fair Sharing,
 \* the order of the cycle does not matter: the scheduler selects the next
@@ -1456,8 +1451,7 @@ Overlaps(e) == DOMAIN e.targets \cap DOMAIN cyclePreempted # {}
 \* cycle and the target map T: an evicted target is not in it, and a
 \* partial target keeps its retained count (checkFits).
 \* @code: pkg/scheduler.fits
-\* @code: pkg/scheduler.simulatePreemptions
-EntryFits(e, T) == QuotaFits(e.w, SnapOf(Merge(cyclePreempted, T)), TRUE)
+EntryFits(e, T) == QuotaFits(e.w, SnapOf(FitPreemptionTargets(cyclePreempted, T)), TRUE)
 
 \* The snapshot of the recompute after an overlap: without all targets of
 \* the cycle. simulateOtherPreemptions removes each target whole, also a
@@ -1529,7 +1523,7 @@ IssueTargets(i, p, T) ==
     LET W == {t \in DOMAIN T : NeedsWrite(t, T[t])} IN
     /\ issuing' = [t \in W |-> T[t]]
     /\ issuer' = IF W = {} THEN None ELSE p
-    /\ AdvanceCycle(i, booked \cup {p}, Merge(cyclePreempted, T))
+    /\ AdvanceCycle(i, booked \cup {p}, MergePreemptionTargets(cyclePreempted, T))
     /\ sticky' = SetSticky(p)
     /\ UNCHANGED <<wlVars, retained, jobVars, prioVars, arrived, inadm, bulkMoved, retryReq>>
 
@@ -1713,7 +1707,8 @@ MarkFinished(w) ==
 \* @code: pkg/workloadslicing.evictedSliceOwningPods
 ReplacedByProbe(w) ==
     /\ w = Elastic /\ ProbeCreated
-    /\ admitted[Probe] /\ ~evicted[Probe] /\ ~finished[Probe]
+    /\ ~finished[Probe]
+    /\ SliceRules!TakesOverPods(admitted[Probe], evicted[Probe])
 
 \* The active slot of the elastic Job for the ungater: the probe if it is
 \* admitted, not finished and not evicted (the latest such slot), else
@@ -1762,7 +1757,8 @@ TwoSlots == ProbeCreated /\ ~finished[Elastic] /\ ~finished[Probe]
 \* The slot v is evicted and keeps its reservation, so it can own running
 \* Pods, and no admitted probe replaces it (evictedSliceOwningPods).
 \* @code: pkg/workloadslicing.evictedSliceOwningPods
-EvictedOwner(v) == evicted[v] /\ reserved[v] /\ ~ReplacedByProbe(v)
+EvictedOwner(v) ==
+    SliceRules!EvictedSliceOwnsPods(v, evicted[v], reserved[v], ReplacedByProbe)
 
 \* normalizeActiveSlices, for two slots that no evicted slot owns. The
 \* probe is a replacement of Elastic only if it is not evicted.
@@ -1783,12 +1779,9 @@ NormLatest ==
 NormPending == NormLatest = Elastic /\ ~evicted[Probe] /\ ~reserved[Probe]
 NormCancel  == NormPending /\ PendingShrink(Elastic)
 NormSelected ==
-    IF NormCancel THEN Elastic
-    ELSE IF NormPending THEN Probe
-    ELSE IF NormLatest # None THEN NormLatest
-    ELSE IF ~evicted[Probe] THEN Probe
-    ELSE IF ~evicted[Elastic] THEN Elastic
-    ELSE None
+    LET pending == IF NormPending THEN Probe ELSE None
+        latest == IF ~evicted[Probe] THEN Probe ELSE IF ~evicted[Elastic] THEN Elastic ELSE None
+    IN  SliceRules!SelectNormalizedSlice(pending, NormLatest, latest, None, NormCancel)
 NormDrop == Slots \ {NormSelected, NormLatest}
 
 \* The job reconciler selects the slot w (EnsureWorkloadSlices): the only

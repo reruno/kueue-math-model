@@ -921,9 +921,7 @@ ReleaseAfterEviction(g) ==
     /\ StopIssued(g)
     /\ ReleaseWaits(g)
     /\ ReleaseFromList(g)
-    /\ reserved'  = [reserved  EXCEPT ![g] = FALSE]
-    /\ admission' = [admission EXCEPT ![g] = 0]
-    /\ admitted'  = [admitted  EXCEPT ![g] = FALSE]
+    /\ Contract!ClearReservation(g)
     /\ parked'    = [parked    EXCEPT ![g] = Parks(g)]
     /\ stopping'  = [stopping  EXCEPT ![g] = FALSE]
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor,
@@ -1017,9 +1015,7 @@ RemoveWorkload(g) ==
     /\ StoppedForDeletion(g)
     /\ ~started[g] \/ groupDone[g]
     /\ exists'    = [exists    EXCEPT ![g] = FALSE]
-    /\ reserved'  = [reserved  EXCEPT ![g] = FALSE]
-    /\ admission' = [admission EXCEPT ![g] = 0]
-    /\ admitted'  = [admitted  EXCEPT ![g] = FALSE]
+    /\ Contract!ClearReservation(g)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created, replFor,
                    parked, pods, lag, made, started, groupDone, stopping>>
 

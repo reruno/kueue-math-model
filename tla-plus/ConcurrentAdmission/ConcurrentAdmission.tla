@@ -403,8 +403,7 @@ Init ==
 (* part of an action.                                                      *)
 
 ClearVariantReservation(v) ==
-    /\ vreserved' = [vreserved EXCEPT ![v] = FALSE]
-    /\ vadmitted' = [vadmitted EXCEPT ![v] = FALSE]
+    Contract!ClearReservationFlags(v, vreserved, vadmitted)
 
 -----------------------------------------------------------------------------
 (* Actions of the Kueue scheduler                                          *)
@@ -425,9 +424,7 @@ ReserveVariant(v) ==
     /\ vcreated[v] /\ vactive[v] /\ ~vreserved[v] /\ ~vfinished[v]
     /\ AdmittedSiblings(v) = {}
     /\ FlavorFits(v)
-    /\ vreserved' = [vreserved EXCEPT ![v] = TRUE]
-    /\ vadmitted' = [vadmitted EXCEPT ![v] = ~AdmissionChecks]
-    /\ vevicted'  = [vevicted  EXCEPT ![v] = FALSE]
+    /\ Contract!SetReservationFlags(v, ~AdmissionChecks, vreserved, vadmitted, vevicted)
     /\ UNCHANGED <<parentVars, jobVars, pflavor, vcreated, vactive, vfinished, getPending>>
 
 \* With TryPreferredFlavors, the Variant v fits on its flavor, and a less
@@ -475,9 +472,10 @@ EvictVariant(v) ==
 \* @code: pkg/workload.SyncAdmittedCondition
 AdmitVariant(v) ==
     /\ AdmissionChecks
-    /\ vactive[v] /\ vreserved[v] /\ ~vadmitted[v] /\ ~vevicted[v] /\ ~vfinished[v]
+    /\ vactive[v]
+    /\ Contract!CanSetAdmitted(vreserved[v], vadmitted[v], vevicted[v], vfinished[v])
     /\ AdmitVariantAllowed(v)
-    /\ vadmitted' = [vadmitted EXCEPT ![v] = TRUE]
+    /\ Contract!SetAdmitted(v, vadmitted)
     /\ UNCHANGED <<parentVars, jobVars, pflavor, vcreated, vactive, vreserved,
                    vevicted, vfinished, getPending>>
 
@@ -596,10 +594,7 @@ CopyAdmission(p) ==
     /\ EvictedReserved(p) = {}
     /\ a # NoVariant /\ ~admitted[p]
     /\ CopyAllowed(p)
-    /\ reserved'  = [reserved  EXCEPT ![p] = TRUE]
-    /\ admission' = [admission EXCEPT ![p] = count[p]]
-    /\ admitted'  = [admitted  EXCEPT ![p] = TRUE]
-    /\ evicted'   = [evicted   EXCEPT ![p] = FALSE]
+    /\ Contract!SetReservationAs(p, count[p], TRUE)
     /\ pflavor'   = [pflavor   EXCEPT ![p] = FlavorOf(a)]
     /\ UNCHANGED <<count, active, finished, jobVars, variantVars, getPending>>
 
@@ -623,7 +618,7 @@ FinishVariant(v) ==
     LET p == ParentOf(v) IN
     /\ SyncsFinished(p) /\ getPending[p] = NoVariant
     /\ vcreated[v] /\ ~vfinished[v]
-    /\ vfinished' = [vfinished EXCEPT ![v] = TRUE]
+    /\ Contract!SetFinished(v, vfinished)
     /\ UNCHANGED <<parentVars, jobVars, pflavor, vcreated, vactive, vreserved,
                    vadmitted, vevicted, getPending>>
 

@@ -341,6 +341,8 @@
 
 EXTENDS Naturals, FiniteSets, Sequences, KueueUtils
 
+SliceRules == INSTANCE WorkloadSliceRules
+
 CONSTANTS
     Workloads,        \* The Workloads. Each one belongs to its own Job.
     Quota,            \* The nominal quota of the ClusterQueue, in Pods.
@@ -864,12 +866,15 @@ Covered(w) ==
     /\ IsSlice(w)
     /\ \E v \in SlicesOf(JobOf(w)) \ {w} :
            /\ cache[v] # "none"
-           /\ \/ EntryCharge(v) > EntryCharge(w)
-              \/ EntryCharge(v) = EntryCharge(w) /\ SliceIndex(v) > SliceIndex(w)
+           /\ SliceRules!CoversSlice(EntryCharge(v), EntryCharge(w),
+                                     SliceIndex(v) > SliceIndex(w))
+
+\* The snapshot contains the cache entries that the ClusterQueue charges.
+InChargedSnapshot(w) == cache[w] # "none" /\ ~Covered(w)
 
 \* The quota that the scheduler cache charges for each Workload.
-CacheCharge == [w \in Workloads |->
-                  IF cache[w] = "none" \/ Covered(w) THEN 0 ELSE EntryCharge(w)]
+CacheChargeAt(w) == IF InChargedSnapshot(w) THEN EntryCharge(w) ELSE 0
+CacheCharge == [w \in Workloads |-> CacheChargeAt(w)]
 
 \* The quota that the scheduler sees as used.
 CacheUsage == SumOver(CacheCharge, Workloads)
@@ -878,7 +883,7 @@ CacheUsage == SumOver(CacheCharge, Workloads)
 \* The flavor assigner then needs only the difference.
 \* @code: pkg/workloadslicing.ReplacedWorkloadSlice
 \* @code: pkg/scheduler/flavorassigner.Assignment.append
-ReplacedCredit(w) == IF replFor[w] = NoSlice THEN 0 ELSE CacheCharge[replFor[w]]
+ReplacedCredit(w) == SliceRules!ReplacementCredit(replFor[w], NoSlice, CacheChargeAt)
 
 \* The free quota in the cache covers the requested count of the copy of
 \* w, less the charge of the slot that w replaces.
@@ -2118,6 +2123,12 @@ SetCQStop(p) ==
 \* MCControllers.broken-admit-checks-not-ready.cfg can replace it.
 AdmitChecksReady(w) == Contract!AllChecksReady(w)
 
+CanAdmitAfterChecks(w) ==
+    /\ AdmissionChecks
+    /\ AdmitsOnlyActive(w)
+    /\ AdmitChecksReady(w)
+    /\ Contract!CanSetAdmitted(reserved[w], admitted[w], evicted[w], finished[w])
+
 \* The Workload reconciler sets Admitted when all checks of w are Ready.
 \* @code: pkg/controller/core.WorkloadReconciler.syncAdmittedCondition
 \* @code: pkg/workload.SyncAdmittedCondition
@@ -2125,12 +2136,9 @@ AdmitChecksReady(w) == Contract!AllChecksReady(w)
 \* Note: the guard AdmitsOnlyActive is in WorkloadReconciler.Reconcile.
 \*       syncAdmittedCondition calls PatchAdmissionStatus (strict).
 AdmitAfterChecks(w) ==
-    /\ AdmissionChecks
-    /\ AdmitsOnlyActive(w)
-    /\ AdmitChecksReady(w)
-    /\ reserved[w] /\ ~admitted[w] /\ ~evicted[w] /\ ~finished[w]
+    /\ CanAdmitAfterChecks(w)
     /\ StrictWrite(w)
-    /\ admitted' = [admitted EXCEPT ![w] = TRUE]
+    /\ Contract!SetAdmitted(w, admitted)
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, evicted, finished,
                    deleting, gone, dt, checks, jobVars, schedVars, seen, cqVars, reclaimable>>
     /\ MarkWrite(w)
@@ -2246,10 +2254,7 @@ UnreserveAllowed(w) == TRUE
 \* first.
 \* @code: pkg/controller/core.WorkloadReconciler.Reconcile
 \* @code: pkg/controller/core.WorkloadReconciler.syncAdmittedCondition
-SyncAdmits(w) ==
-    /\ TracksChecks /\ AdmissionChecks
-    /\ AdmitsOnlyActive(w) /\ ~evicted[w]
-    /\ AdmitChecksReady(w)
+SyncAdmits(w) == TracksChecks /\ CanAdmitAfterChecks(w)
 
 \* The Workload reconciler removes the reservation of a Workload that is
 \* not admitted, because its LocalQueue or ClusterQueue is stopped,
@@ -2269,7 +2274,7 @@ SyncAdmits(w) ==
 \*       markUnadmitted calls PatchAdmissionStatus with the default
 \*       options (strict).
 UnreserveOnQueueStop(w) ==
-    /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
+    /\ Contract!HasUnadmittedReservation(reserved[w], admitted[w], finished[w])
     /\ QueueBlocks(w)
     /\ NoCheckEviction(w)
     /\ ~SyncAdmits(w)

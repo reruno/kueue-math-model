@@ -225,7 +225,7 @@ allVars     == <<vars, elasticVars>>
 \* j as a parameter: the job reconciler and the ungater reconcile one Job
 \* at a time, and they list only the slots of that Job (the owner of the
 \* Workload). JobSlots[j] gives the slots of the Job j.
-ElasticJobs == {ElasticSlices[k][1] : k \in DOMAIN ElasticSlices}
+ElasticJobs == Contract!ElasticJobs
 Slots       == UNION {Range(ElasticSlices[k]) : k \in DOMAIN ElasticSlices}
 
 \* Tables of the elastic Jobs and their slots: the Job of each slot
@@ -274,11 +274,13 @@ Listed(j) == {w \in JobSlots[j] : JobCopy(w).created /\ ~JobCopy(w).finished}
 \* reconciler selects it and changes nothing else.
 \* @code: pkg/workloadslicing.evictedSliceOwningPods
 EvictedOwners(j) ==
-    LET li == Listed(j) IN
-    {w \in li :
-        /\ JobCopy(w).evicted /\ JobCopy(w).reserved
-        /\ ~\E v \in li :
-               replFor[v] = w /\ JobCopy(v).admitted /\ ~JobCopy(v).evicted}
+    LET li == Listed(j)
+        Replaced(w) == \E v \in li :
+            /\ replFor[v] = w
+            /\ SliceRules!TakesOverPods(JobCopy(v).admitted, JobCopy(v).evicted)
+    IN  {w \in li :
+             LET c == JobCopy(w)
+             IN  SliceRules!EvictedSliceOwnsPods(w, c.evicted, c.reserved, Replaced)}
 
 \* The listed slots that are not evicted.
 NotEvicted(j) == {w \in Listed(j) : ~JobCopy(w).evicted}
@@ -312,10 +314,8 @@ NormSel(j) ==
     LET p  == PendRepl(j)
         l  == LatestRes(j)
         ne == NotEvicted(j)
-    IN  IF p # NoSlice THEN p
-    ELSE IF l # NoSlice THEN l
-    ELSE IF ne # {} THEN Last(ne)
-    ELSE NoSlice
+        latest == IF ne = {} THEN NoSlice ELSE Last(ne)
+    IN  SliceRules!SelectNormalizedSlice(p, l, latest, NoSlice, FALSE)
 
 \* The slot that the job reconciler selects for the Job j
 \* (EnsureWorkloadSlices), or NoSlice.
@@ -396,7 +396,8 @@ UngaterCopy(w) == seen[w]
 UngaterActive(j) ==
     LET s == {w \in JobSlots[j] :
                  LET c == UngaterCopy(w)
-                 IN  c.created /\ c.admitted /\ ~c.finished /\ ~c.evicted}
+                 IN  /\ c.created /\ ~c.finished
+                     /\ SliceRules!TakesOverPods(c.admitted, c.evicted)}
     IN  IF s = {} THEN NoSlice ELSE Last(s)
 
 \* The Pod count that the ungater allows: the admitted count of the active
@@ -491,7 +492,7 @@ ResizeAccepted(w, n) == ResizedMin(w, n) <= n
 \* (cq.Workloads has no covered slot).
 \* @code: pkg/workloadslicing.ReplacedWorkloadSlice
 ReplacedInSnapshot(w) ==
-    LET r == replFor[w] IN r # NoSlice /\ cache[r] # "none" /\ ~Covered(r)
+    LET r == replFor[w] IN r # NoSlice /\ InChargedSnapshot(r)
 
 \* The slot that w replaces is admitted in the snapshot. Then the Pods of
 \* that slot can run, and the new slot must grow (mustGrow).
@@ -627,7 +628,7 @@ FinishReplaced(w) ==
     /\ ~FinishWrites(w, t) \/ FinishApplies(t)
     /\ IF ~FinishWrites(w, t)
        THEN UNCHANGED <<wlVars, stale, hist>>
-       ELSE /\ finished' = [finished EXCEPT ![r] = TRUE]
+       ELSE /\ Contract!SetFinished(r, finished)
             /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                            deleting, gone, dt, checks, created, replFor, boVars, reclaimable>>
             /\ MarkWrite(r)
@@ -661,7 +662,7 @@ NormalizeFinish(w) ==
     /\ ~finished[w]
     /\ FinishOnReservation(w)
     /\ StrictWrite(w)
-    /\ finished' = [finished EXCEPT ![w] = TRUE]
+    /\ Contract!SetFinished(w, finished)
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    deleting, gone, dt, checks, created, replFor, reclaimable>>
     /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, elasticVars>>

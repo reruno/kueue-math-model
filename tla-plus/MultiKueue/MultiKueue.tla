@@ -755,7 +755,7 @@ MKFinishRemote(w) ==
     /\ \E c \in VisFinished(w) :
            /\ rjob[w, c] # "None" /\ ~CopyNeeded(w, c)
            /\ RemoteFinishMatches(w, c)
-    /\ finished' = [finished EXCEPT ![w] = TRUE]
+    /\ Contract!SetFinished(w, finished)
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
                    mkVars, jobVars, remoteVars, podVars, conn>>
 
@@ -817,14 +817,17 @@ WorkerReserve(w, c) ==
     /\ evOrder'  = [evOrder  EXCEPT ![w] = Remove(@, c)]
     /\ UNCHANGED <<mgrVars, mkVars, jobVars, rexists, rfin, ract, podVars, conn>>
 
+SetWorkerEvicted(w, c) ==
+    /\ rev'     = [rev     EXCEPT ![w, c] = TRUE]
+    /\ evOrder' = [evOrder EXCEPT ![w] = AppendNew(@, c)]
+
 \* A component of the worker evicts the remote Workload: preemption by a
 \* Workload of the worker, or a PodsReady timeout (model limit 3).
 \* @code: pkg/scheduler/preemption.Preemptor.IssuePreemptions
 \* @code: pkg/workload.Evict
 WorkerEvict(w, c) ==
     /\ rexists[w, c] /\ rres[w, c] /\ ~rev[w, c] /\ ~rfin[w, c]
-    /\ rev'     = [rev     EXCEPT ![w, c] = TRUE]
-    /\ evOrder' = [evOrder EXCEPT ![w] = AppendNew(@, c)]
+    /\ SetWorkerEvicted(w, c)
     /\ UNCHANGED <<mgrVars, mkVars, jobVars, rexists, rres, rfin, ract,
                    admOrder, podVars, conn>>
 
@@ -843,8 +846,7 @@ WorkerDeactivate(w, c) ==
 \* @code: pkg/workload.Evict
 WorkerEvictInactive(w, c) ==
     /\ rexists[w, c] /\ ract[w, c] = "Inactive" /\ ~rev[w, c] /\ ~rfin[w, c]
-    /\ rev'     = [rev     EXCEPT ![w, c] = TRUE]
-    /\ evOrder' = [evOrder EXCEPT ![w] = AppendNew(@, c)]
+    /\ SetWorkerEvicted(w, c)
     /\ UNCHANGED <<mgrVars, mkVars, jobVars, rexists, rres, rfin, ract,
                    admOrder, podVars, conn>>
 
