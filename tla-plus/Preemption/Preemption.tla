@@ -51,6 +51,12 @@
 (*     reconciler evicts the Pods above the retained count (ReclaimPod),   *)
 (*     and the elastic ungater lowers the admitted count when the Pods are *)
 (*     gone (ReleaseReclaimedQuota). Then the preemptor can fit.           *)
+(*   - The scale-up probe (constant Probe): after the release of a partial *)
+(*     preemption, the job reconciler creates a new WorkloadSlice for the  *)
+(*     full count of the Job (CreateProbe). The scheduler admits the probe *)
+(*     with the usage of the old slice as a credit (Credit). Then the      *)
+(*     scheduler or the job reconciler finishes the old slice, or the job  *)
+(*     reconciler finishes or deletes the probe (FinishSlice).             *)
 (*                                                                         *)
 (* Level of detail: the scheduler decision. Each step sees the current     *)
 (* state, as in Lifecycle. The informer copy, the cache, the async         *)
@@ -64,7 +70,9 @@
 (* is the sum of the nominal quotas of the ClusterQueues: they form one    *)
 (* Cohort, and no ClusterQueue has a borrowing limit or a lending limit,   *)
 (* so the Cohort can lend all unused quota. The elastic Workload (Elastic) *)
-(* is the one slot of the elastic Job of the contract (ElasticSlices).     *)
+(* and the probe (Probe) are the slots of the elastic Job of the contract  *)
+(* (ElasticSlices). The cache charges only the slot that covers the other  *)
+(* one (ChargeFn).                                                         *)
 (*                                                                         *)
 (* Abstraction:                                                            *)
 (*   - One ResourceFlavor and one resource. One Pod uses one unit. Each    *)
@@ -94,7 +102,8 @@
 (*     the same Workloads in the same places. The requeue worker is one    *)
 (*     request (retryReq) for the one Cohort; it runs some time after the  *)
 (*     request (RetryInadmissible), and the batch period is not a time.    *)
-(*     The scheduling hash is the count and the priority (Hash).           *)
+(*     The scheduling hash is the count, the priority, and the annotation  *)
+(*     replacement-for of the probe (Hash).                                *)
 (*   - The contract has all Workloads from the start. A Workload that a    *)
 (*     user did not create yet (not Arrived) is pending in the contract,   *)
 (*     but the queue does not have it. Its creation (Arrive) is a step     *)
@@ -153,7 +162,7 @@
 (*       InadmissibleRetriedIfFair with the gate on. Configuration:        *)
 (*       finding-shrink-stays-inadmissible.                                *)
 (*                                                                         *)
-(* Model limits (each one removes behaviors; 3 and 6 also add some):       *)
+(* Model limits (each one removes behaviors; 3, 6 and 10 also add some):   *)
 (*   1. One Cohort with one level, no borrowing limit, no lending limit,   *)
 (*      no Admission Fair Sharing, no configurable preemption              *)
 (*      (ConfigurablePreemptions, Alpha, off), no TAS, no                  *)
@@ -167,12 +176,18 @@
 (*   4. No second pass, no preemption gate. (The refill pass needs Fair    *)
 (*      Sharing.)                                                          *)
 (*   5. Partial preemption: at most one Workload opts in (Elastic), the    *)
-(*      one elastic Job of this spec. Its Job has one slot and does not    *)
-(*      scale, so a shrunk Workload does not grow back (no scale-up        *)
-(*      slice). The floor (MinRetained) is at least 1: a floor of 0 needs  *)
-(*      a second PodSet. No WaitForPodsReady (each Workload counts as      *)
-(*      ready, hasReachedPodsReady), no MultiKueue, no                     *)
-(*      PodDisruptionBudget (each Pod eviction succeeds).                  *)
+(*      one elastic Job of this spec. Its spec.parallelism does not        *)
+(*      change. Its Job has at most one probe (Probe) in a run: if the job *)
+(*      reconciler deletes the probe (NormCancel), it does not create a    *)
+(*      second one. Kueue copies the annotation of partial preemption to   *)
+(*      the probe, but in the model the probe does not opt in, so the      *)
+(*      scheduler evicts it whole. Its creation time is after all other    *)
+(*      Workloads (Rank), and it gets the effective priority of Elastic    *)
+(*      (Kueue copies spec.priority, not spec.priorityBoost). The floor    *)
+(*      (MinRetained) is at least 1: a floor of 0 needs a second PodSet.   *)
+(*      No WaitForPodsReady (each Workload counts as ready,                *)
+(*      hasReachedPodsReady), no MultiKueue, no PodDisruptionBudget (each  *)
+(*      Pod eviction succeeds).                                            *)
 (*   6. A Pod that Kueue evicts leaves running at once, as in the          *)
 (*      contract (terminating Pods are out of its scope). The ungater      *)
 (*      counts a terminating Pod until it is terminated, so the model can  *)
@@ -204,6 +219,16 @@
 (*      the queue order. The informer delivers each Workload event at      *)
 (*      once, in the step that writes the Workload (Controllers models the *)
 (*      informer delay).                                                   *)
+(*   10. The slots of the elastic Job: the model finishes Elastic for the  *)
+(*       probe only after the probe is admitted. The job reconciler of     *)
+(*       Kueue can finish Elastic when the probe has only a reservation    *)
+(*       and waits for its AdmissionChecks (normalizeActiveSlices). A step *)
+(*       that finishes a slot of a Job with two slots waits until the      *)
+(*       scheduling cycle does not have the slot (NotInCycle). For a done  *)
+(*       Job, the model lets the job reconciler finish each slot           *)
+(*       (MarkFinished); ElasticJob models the order of these finishes in  *)
+(*       depth. If both slots are evicted, the job reconciler finishes     *)
+(*       both, and the model does not create a third Workload.             *)
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
@@ -307,12 +332,20 @@ CONSTANTS
                       \* 0: the priorities never change.
     PriorityBoost,    \* The feature gate PriorityBoost (Alpha, off): the
                       \* effective priority adds spec.priorityBoost.
-    QueueingStrategy  \* spec.queueingStrategy of all ClusterQueues:
+    QueueingStrategy, \* spec.queueingStrategy of all ClusterQueues:
                       \* "BestEffortFIFO" or "StrictFIFO".
+    Probe             \* The scale-up probe of the elastic Job, or "none":
+                      \* the second WorkloadSlice of the Job of Elastic. The
+                      \* job reconciler creates it for the full count after
+                      \* the release of a partial preemption (CreateProbe).
+                      \* No user creates it, and its Job is the Job of
+                      \* Elastic. Rank(Probe) is its creation time, and
+                      \* Prio(Probe) is not used.
 
 ASSUME
     /\ Workloads # {} /\ CQs # {}
-    /\ \A w \in Workloads : CQOf(w) \in CQs /\ Prio(w) \in Nat /\ Rank(w) \in Nat
+    /\ \A w \in Workloads : CQOf(w) \in CQs /\ Rank(w) \in Nat
+    /\ \A w \in Workloads \ {Probe} : Prio(w) \in Nat
     /\ \A v, w \in Workloads : v # w => Rank(v) # Rank(w)
     /\ \A c \in CQs : Nominal(c) \in Nat
     /\ MaxCount \in Nat \ {0}
@@ -337,6 +370,28 @@ None == "none"
 
 ASSUME Elastic \in Workloads \cup {None}
 
+\* The probe is a second slot of the elastic Job, in the ClusterQueue of
+\* Elastic. It exists only with partial preemption: only the release of a
+\* partial preemption can leave the slot admitted with fewer Pods than its
+\* count.
+ASSUME
+    Probe # None =>
+        /\ Probe \in Workloads /\ Elastic # None /\ Probe # Elastic
+        /\ CQOf(Probe) = CQOf(Elastic) /\ PartialPreemption
+
+\* The Jobs: each Workload has its own Job, except the probe, which belongs
+\* to the Job of Elastic. The users create the Workloads of the Jobs
+\* (Arrive).
+Jobs == Workloads \ {Probe}
+
+\* The slots of the elastic Job that the model can create: Elastic and the
+\* probe; {} without a probe.
+Slots == IF Probe = None THEN {} ELSE {Elastic, Probe}
+
+\* The effective priority of w at its creation. The probe gets the
+\* priority of Elastic (see CreateProbe).
+InitPrio(w) == IF w = Probe THEN Prio(Elastic) ELSE Prio(w)
+
 \* The nominal quota of the Cohort: the quota of the contract.
 TotalNominal == SumOver([c \in CQs |-> Nominal(c)], CQs)
 
@@ -350,7 +405,8 @@ KeepAll == MaxCount + 1
 VARIABLES
     \* The Workload object.
     \* @writes: api kueue.x-k8s.io/Workload
-    count,      \* count[w]: spec.podSets[0].count.
+    count,      \* count[w]: spec.podSets[0].count. 0 for the probe while
+                \* the job reconciler did not create it.
     reserved,   \* reserved[w]: QuotaReserved=True.
     admission,  \* admission[w]: the Pod count in status.admission; 0 if unset.
     admitted,   \* admitted[w]: Admitted=True.
@@ -367,14 +423,16 @@ VARIABLES
     \* @writes: none: the model counts the priority changes, so that a run
     \*       has a finite number of them.
     prioChanges, \* prioChanges: the number of priority changes so far.
-    \* The Job object.
+    \* The Job object. The functions have the domain Jobs.
     \* @writes: api batch/Job
-    suspended,  \* suspended[w]: the Job of w is stopped (Job.IsSuspended).
-    jobDone,    \* jobDone[w]: the Job of w has a terminal condition.
+    suspended,  \* suspended[j]: the Job j is stopped (Job.IsSuspended).
+    jobDone,    \* jobDone[j]: the Job j has a terminal condition.
+    parallelism,\* parallelism[j]: spec.parallelism of the Job j. No Job
+                \* scales, so it is the count of the Workload of the Job.
     \* The Pods.
     \* @writes: api core/Pod
-    running,    \* running[w]: the active Pods of the Job of w. For the Job
-                \* of Elastic, only the Pods without the scheduling gate.
+    running,    \* running[j]: the active Pods of the Job j. For the Job of
+                \* Elastic, only the Pods without the scheduling gate.
     \* The scheduling cycle (the local variables of Scheduler.schedule).
     \* @writes: none: the scheduler keeps the entries of the cycle, the
     \*       snapshot usage that the entries booked, and the targets of the
@@ -439,7 +497,7 @@ VARIABLES
                 \* next pop resets it.
 
 wlVars    == <<count, reserved, admission, admitted, evicted, finished>>
-jobVars   == <<suspended, jobDone, running>>
+jobVars   == <<suspended, jobDone, running, parallelism>>
 cycleVars == <<cycle, booked, cyclePreempted>>
 schedVars == <<cycleVars, issuing, issuer, sticky>>
 prioVars  == <<prio, prioChanges>>
@@ -448,19 +506,19 @@ vars      == <<wlVars, retained, jobVars, schedVars, prioVars, queueVars>>
 
 \* The contract. The quota of the contract is the nominal quota of the
 \* Cohort. The facts that this spec does not change have their initial
-\* value: all Workloads are active and exist, and no Workload is deleted.
-\* Elastic is the one slot of the elastic Job: no Job scales, so
-\* spec.parallelism of each Job is the count of its Workload.
+\* value: all Workloads are active, and no Workload is deleted. Elastic and
+\* the probe are the slots of the elastic Job. The probe exists when its
+\* count is not 0, and it replaces Elastic. No Job scales.
 Contract == INSTANCE Lifecycle WITH
     Quota            <- TotalNominal,
     nominalQuota     <- TotalNominal,
     WorkloadDeletion <- FALSE,
-    ElasticSlices    <- IF Elastic = None THEN <<>> ELSE <<<<Elastic>>>>,
+    ElasticSlices    <- IF Elastic = None THEN <<>>
+                        ELSE IF Probe = None THEN <<<<Elastic>>>> ELSE <<<<Elastic, Probe>>>>,
     active           <- [x \in Workloads |-> TRUE],
     deleting         <- [x \in Workloads |-> FALSE],
-    created          <- [x \in Workloads |-> TRUE],
-    replFor          <- [x \in Workloads |-> "none"],
-    parallelism      <- count,
+    created          <- [x \in Workloads |-> count[x] # 0],
+    replFor          <- [x \in Workloads |-> IF x = Probe /\ count[x] # 0 THEN Elastic ELSE "none"],
     \* The spec does not track the AdmissionCheck states (the default
     \* CheckNames = {} of Lifecycle): the checks are abstract.
     checks           <- [x \in Workloads |-> [c \in {} |-> "Pending"]]
@@ -472,10 +530,38 @@ Contract == INSTANCE Lifecycle WITH
 Charged(w) == Contract!Charged(w)
 Pending(w) == Contract!Pending(w)
 
+\* The probe exists: the job reconciler created it.
+ProbeCreated == Probe # None /\ count[Probe] # 0
+
+\* The cache does not charge the slot w: the other slot of the elastic Job
+\* has a charge that covers it. A slot covers another one if its charge is
+\* larger, or the same and the slot is newer (the probe). Then the
+\* ClusterQueue charges only the covering slot, as the contract does
+\* (JobCharge).
+\* @code: pkg/cache/scheduler.clusterQueue.addOrUpdateWorkload
+\* @code: pkg/cache/scheduler.covers
+Covered(w) ==
+    /\ w \in Slots
+    /\ LET v == IF w = Elastic THEN Probe ELSE Elastic IN
+       /\ Contract!Charged(v)
+       /\ \/ Contract!Charge(v) > Contract!Charge(w)
+          \/ Contract!Charge(v) = Contract!Charge(w) /\ v = Probe
+
 \* The quota that each Workload uses in the scheduler cache: its admission
 \* while it has a reservation and is not finished (an evicted Workload
-\* keeps it until the release).
-ChargeFn == [w \in Workloads |-> Contract!Charge(w)]
+\* keeps it until the release), unless another slot covers it.
+ChargeFn == [w \in Workloads |-> IF Covered(w) THEN 0 ELSE Contract!Charge(w)]
+
+\* The credit of the probe p in the snapshot S: the usage of the slot that
+\* it replaces, if the ClusterQueue charges that slot. The flavor assigner
+\* takes the usage of the replaced slot off the request of the probe, and
+\* the scheduler books the full request with the replaced slot taken out
+\* of the snapshot. Both give the same quota as a request reduced by S of
+\* Elastic. 0 for every other Workload.
+\* @code: pkg/workloadslicing.ReplacedWorkloadSlice
+\* @code: pkg/scheduler/flavorassigner.FlavorAssigner.replacedSliceRequest
+\* @code: pkg/scheduler.entry.bookedUsage
+Credit(p, S) == IF Probe # None /\ p = Probe THEN S[Elastic] ELSE 0
 
 \* There is a Cohort: the ClusterQueues have a parent (HasParent).
 HasParent == Cardinality(CQs) > 1
@@ -543,14 +629,18 @@ SearchEnv == [count |-> count, booked |-> booked]
 \* The usage of the ClusterQueue c in the snapshot S, plus the usage that
 \* the entries of this cycle booked.
 \* @code: pkg/cache/scheduler.Snapshot.AddUsage
+\* A booked probe uses its count less its credit (bookedUsage).
 SimCQUsageIn(e, c, S) ==
     SumOver(S, {v \in Workloads : CQOf(v) = c})
     + SumOver(e.count, {v \in e.booked : CQOf(v) = c})
+    - (IF Probe \in e.booked /\ CQOf(Probe) = c THEN Credit(Probe, S) ELSE 0)
 
 SimCQUsage(c, S) == SimCQUsageIn(SearchEnv, c, S)
 
 \* The usage of the Cohort in the same snapshot.
-SimTotalIn(e, S) == SumOver(S, Workloads) + SumOver(e.count, e.booked)
+SimTotalIn(e, S) ==
+    SumOver(S, Workloads) + SumOver(e.count, e.booked)
+    - (IF Probe \in e.booked THEN Credit(Probe, S) ELSE 0)
 
 \* The ClusterQueue c uses more than its nominal quota in the snapshot S
 \* (it is not IsWithinNominalInResources).
@@ -563,12 +653,13 @@ BorrowingCQ(c, S) == BorrowingCQIn(SearchEnv, c, S)
 \* quota (ClusterQueueSnapshot.Available: without limits, the nominal
 \* quota of the Cohort minus its usage). If the attempt does not allow
 \* borrowing (b = FALSE), p must also fit in the nominal quota of its
-\* ClusterQueue (BorrowingWith).
+\* ClusterQueue (BorrowingWith). The probe needs its count less its credit.
 \* @code: pkg/scheduler/preemption.workloadQuotaFits
 QuotaFitsIn(e, p, S, b) ==
-    LET c == CQOf(p) IN
-    /\ e.count[p] <= TotalNominal - SimTotalIn(e, S)
-    /\ b \/ SimCQUsageIn(e, c, S) + e.count[p] <= Nominal(c)
+    LET c    == CQOf(p)
+        need == e.count[p] - Credit(p, S)
+    IN  /\ need <= TotalNominal - SimTotalIn(e, S)
+        /\ b \/ SimCQUsageIn(e, c, S) + need <= Nominal(c)
 
 QuotaFits(p, S, b) == QuotaFitsIn(SearchEnv, p, S, b)
 
@@ -576,7 +667,8 @@ QuotaFits(p, S, b) == QuotaFitsIn(SearchEnv, p, S, b)
 \* quota of its ClusterQueue (QuantitiesFitInQuota of the ClusterQueue).
 \* With one level of Cohort, only the ClusterQueue counts.
 \* @code: pkg/cache/scheduler.QuantitiesFitInQuota
-AdvantageIn(e, p, S0) == SimCQUsageIn(e, CQOf(p), S0) + e.count[p] <= Nominal(CQOf(p))
+AdvantageIn(e, p, S0) ==
+    SimCQUsageIn(e, CQOf(p), S0) + e.count[p] - Credit(p, S0) <= Nominal(CQOf(p))
 
 Advantage(p, S0) == AdvantageIn(SearchEnv, p, S0)
 
@@ -1123,11 +1215,13 @@ Targets(p, s, S0) ==
 -----------------------------------------------------------------------------
 (* The queue of each ClusterQueue in the queue manager                     *)
 
-\* The position of w in the creation order: 1 for the oldest Workload.
-ArrivalIdx(w) == Cardinality({v \in Workloads : Rank(v) <= Rank(w)})
+\* The position of the Workload w of a Job in the creation order of the
+\* users: 1 for the oldest Workload.
+ArrivalIdx(w) == Cardinality({v \in Jobs : Rank(v) <= Rank(w)})
 
-\* A user created w: the queue manager has it.
-Arrived(w) == ArrivalIdx(w) <= arrived
+\* A user created w, or the job reconciler created the probe w: the queue
+\* manager has it.
+Arrived(w) == IF w = Probe THEN ProbeCreated ELSE ArrivalIdx(w) <= arrived
 
 \* The ClusterQueues use BestEffortFIFO: the inadmissible list, the bulk
 \* move and the sticky preemptor.
@@ -1136,12 +1230,15 @@ BestEffort == QueueingStrategy = "BestEffortFIFO"
 \* The pending Workloads of the ClusterQueue c that a user created.
 PendingIn(c) == {w \in Workloads : CQOf(w) = c /\ Arrived(w) /\ Pending(w)}
 
-\* The scheduling hash of w (SchedulingEquivalenceHashing, Beta, on): the
-\* count and the effective priority. The other fields of the hash (the
-\* Pod template, the requests of one Pod, minCount, the annotation
-\* replacement-for) are the same for all Workloads of the model.
+\* The scheduling hash of w with the effective priority v
+\* (SchedulingEquivalenceHashing, Beta, on): the count, the priority, and
+\* the annotation replacement-for, which only the probe has (TRUE). The
+\* other fields of the hash (the Pod template, the requests of one Pod,
+\* minCount) are the same for all Workloads of the model.
 \* @code: pkg/workload.computeSchedulingHash
-Hash(w) == <<count[w], prio[w]>>
+HashWith(w, v) == <<count[w], v, w = Probe>>
+
+Hash(w) == HashWith(w, prio[w])
 
 \* The heap of c: the pending Workloads of c that are not in the
 \* inadmissible list. An entry of the cycle is out of the heap until its
@@ -1248,7 +1345,8 @@ Nominations(p) ==
 \* @code: pkg/scheduler/preemption.PreemptionOracle.SimulatePreemption
 \* @code: pkg/scheduler/preemption/classical.FindHeightOfLowestSubtreeThatFits
 BorrowKeys(e) ==
-    {SimCQUsage(CQOf(e.w), SnapOf(e.targets)) + count[e.w] > Nominal(CQOf(e.w))}
+    LET S == SnapOf(e.targets) IN
+    {SimCQUsage(CQOf(e.w), S) + count[e.w] - Credit(e.w, S) > Nominal(CQOf(e.w))}
 
 \* The entry a comes before or with the entry b: no borrowing first, then
 \* the higher priority, then the older queue order timestamp.
@@ -1579,32 +1677,6 @@ IssuePartial(t) ==
 \* @code: pkg/controller/core.WorkloadReconciler.syncAdmittedCondition
 AdmitAfterChecks(w) == Contract!AdmitAfterChecks(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
-\* @code: pkg/controller/jobframework.JobReconciler.reconcileSuspendedJob
-\* @code: pkg/controller/jobframework.JobReconciler.startJob
-StartJob(w) == Contract!StartJob(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
-
-\* The job reconciler stops the Job of an evicted Workload.
-\* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
-\* @code: pkg/controller/jobframework.JobReconciler.stopJob
-\* @code: pkg/controller/jobs/job.Job.Stop
-StopJob(w) == Contract!StopJob(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
-
-\* The job reconciler releases the quota of an evicted Workload after its
-\* Job stopped. The retained count goes with status.admission. The
-\* Workload event handler sees the Workload back to pending: it adds the
-\* Workload to the queue (PushInadm), and it asks the requeue worker to
-\* move the inadmissible Workloads of the Cohort back to the heap.
-\* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
-\* @code: pkg/workload.ReleaseQuotaAfterEviction
-\* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
-\* @code: pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
-ReleaseAfterEviction(w) ==
-    /\ Contract!ReleaseAfterEviction(w)
-    /\ retained' = [retained EXCEPT ![w] = 0]
-    /\ inadm' = PushInadm(w)
-    /\ retryReq' = TRUE
-    /\ UNCHANGED <<schedVars, prioVars, arrived, bulkMoved, retried>>
-
 \* The Workload event handler of a finished Workload asks the requeue
 \* worker to move the inadmissible Workloads of the Cohort back to the
 \* heap. It is a named guard.
@@ -1612,23 +1684,53 @@ ReleaseAfterEviction(w) ==
 \* @code: pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
 FinishRequeues == TRUE
 
+\* w is not in the scheduling cycle: not an entry, not a booked entry, and
+\* not the preemptor of the preemption writes. A Workload of a Job that is
+\* not elastic can finish only after its admission. A slot of the elastic
+\* Job can be pending while the Job runs with the other slot, so a step
+\* that finishes a slot of a Job with two slots waits until the cycle
+\* does not have the slot (model limit 10).
+NotInCycle(w) ==
+    /\ \A i \in DOMAIN cycle : cycle[i].w # w
+    /\ w \notin booked /\ w # issuer
+
 \* The job reconciler finishes the Workload. The Workload event handler
 \* removes it from the queue and asks the requeue worker to move the
 \* inadmissible Workloads of the Cohort back to the heap (FinishRequeues).
+\* For a done elastic Job with two slots, the model lets the job reconciler
+\* finish each slot (model limit 10).
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileFinishedJob
 \* @code: pkg/workload.Finish
 \* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
 MarkFinished(w) ==
+    /\ ProbeCreated /\ w \in Slots => NotInCycle(w)
     /\ Contract!MarkFinished(w)
     /\ inadm' = inadm \ {w}
     /\ retryReq' = (retryReq \/ FinishRequeues)
     /\ UNCHANGED <<retained, schedVars, prioVars, arrived, bulkMoved, retried>>
 
+\* The admitted probe replaces Elastic. The job reconciler skips the
+\* eviction of the old slice when the probe can take over its Pods.
+\* @code: pkg/workloadslicing.evictedSliceOwningPods
+ReplacedByProbe(w) ==
+    /\ w = Elastic /\ ProbeCreated
+    /\ admitted[Probe] /\ ~evicted[Probe] /\ ~finished[Probe]
+
+\* The active slot of the elastic Job for the ungater: the probe if it is
+\* admitted, not finished and not evicted (the latest such slot), else
+\* Elastic.
+\* @code: pkg/workloadslicing.FindActiveWorkload
+ActiveSlot == IF ReplacedByProbe(Elastic) THEN Probe ELSE Elastic
+
 \* The ungater removes the scheduling gate of a Pod of the elastic Job only
-\* below the retained count, while a retained count is set: a Pod that the
-\* Job controller creates again above it stays gated.
+\* below the retained count of the active slot, while a retained count is
+\* set: a Pod that the Job controller creates again above it stays gated.
+\* The granted count of the active slot is the cap of the contract
+\* (PodLimit). The probe never has a retained count (model limit 5).
 \* @code: pkg/controller/elasticjobs.elasticJobUngater.podsToUngate
-UngateWithinRetained(w) == retained[w] = 0 \/ running[w] < retained[w]
+UngateWithinRetained(w) ==
+    LET a == IF w = Elastic THEN ActiveSlot ELSE w
+    IN  retained[a] = 0 \/ running[w] < retained[a]
 
 \* @env: kubernetes: the Job controller creates a Pod, and the Pod runs.
 \*       For the elastic Job, the Pod runs after the ungater removes its
@@ -1646,6 +1748,157 @@ PodStop(w) == Contract!PodStop(w) /\ UNCHANGED <<retained, schedVars, prioVars, 
 JobComplete(w) == Contract!JobComplete(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
 
 -----------------------------------------------------------------------------
+(* The slots of the elastic Job: the scale-up probe                        *)
+(* After the release of a partial preemption (ReleaseReclaimedQuota),      *)
+(* Elastic is admitted with fewer Pods than its count. The job reconciler  *)
+(* then creates the probe: a new slot for the full count that replaces     *)
+(* Elastic (CreateProbe). The scheduler admits the probe with the usage of *)
+(* Elastic as a credit (Credit), and Kueue finishes Elastic (FinishSlice). *)
+(* While both slots exist, the job reconciler selects one of them          *)
+(* (EnsureWorkloadSlices, normalizeActiveSlices).                          *)
+
+\* Both slots exist and are not finished.
+TwoSlots == ProbeCreated /\ ~finished[Elastic] /\ ~finished[Probe]
+
+\* The slot v is evicted and keeps its reservation, so it can own running
+\* Pods, and no admitted probe replaces it (evictedSliceOwningPods).
+\* @code: pkg/workloadslicing.evictedSliceOwningPods
+EvictedOwner(v) == evicted[v] /\ reserved[v] /\ ~ReplacedByProbe(v)
+
+\* normalizeActiveSlices, for two slots that no evicted slot owns. The
+\* probe is a replacement of Elastic only if it is not evicted.
+\*   - NormLatest: the latest slot with a reservation that is not evicted
+\*     and that no reserved replacement replaces; None if there is none.
+\*   - NormPending: the probe is the pending replacement of NormLatest.
+\*   - NormCancel: Elastic got a new partial preemption request after the
+\*     job reconciler created the probe. The job reconciler deletes the
+\*     probe.
+\*   - NormSelected: the slot that the job reconciler continues with.
+\*   - NormDrop: the slots that the job reconciler finishes (or deletes, for
+\*     NormCancel): all except NormSelected and NormLatest.
+\* @code: pkg/workloadslicing.normalizeActiveSlices
+NormLatest ==
+    IF ~evicted[Probe] /\ reserved[Probe] THEN Probe
+    ELSE IF ~evicted[Elastic] /\ reserved[Elastic] THEN Elastic
+    ELSE None
+NormPending == NormLatest = Elastic /\ ~evicted[Probe] /\ ~reserved[Probe]
+NormCancel  == NormPending /\ PendingShrink(Elastic)
+NormSelected ==
+    IF NormCancel THEN Elastic
+    ELSE IF NormPending THEN Probe
+    ELSE IF NormLatest # None THEN NormLatest
+    ELSE IF ~evicted[Probe] THEN Probe
+    ELSE IF ~evicted[Elastic] THEN Elastic
+    ELSE None
+NormDrop == Slots \ {NormSelected, NormLatest}
+
+\* The job reconciler selects the slot w (EnsureWorkloadSlices): the only
+\* slot, the first evicted slot that owns Pods, or the slot that
+\* normalizeActiveSlices selects.
+\* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
+SelectedSlot(w) ==
+    IF ~TwoSlots THEN TRUE
+    ELSE IF EvictedOwner(Elastic) THEN w = Elastic
+    ELSE IF EvictedOwner(Probe) THEN w = Probe
+    ELSE w = NormSelected
+
+\* @code: pkg/controller/jobframework.JobReconciler.reconcileSuspendedJob
+\* @code: pkg/controller/jobframework.JobReconciler.startJob
+\* @code: pkg/controller/jobframework.JobReconciler.admittedSliceReplacedByProbe
+StartJob(w) ==
+    /\ w \in Slots =>
+           \/ SelectedSlot(w)
+           \/ w = Elastic /\ TwoSlots /\ SelectedSlot(Probe) /\ NormPending
+    /\ Contract!StartJob(w)
+    /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
+
+\* The job reconciler stops the Job of an evicted Workload.
+\* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
+\* @code: pkg/controller/jobframework.JobReconciler.stopJob
+\* @code: pkg/controller/jobs/job.Job.Stop
+StopJob(w) ==
+    /\ reserved[w] /\ (w \in Slots => SelectedSlot(w))
+    /\ Contract!StopJob(w) /\ UNCHANGED <<retained, schedVars, prioVars, queueVars>>
+
+\* The job reconciler releases the quota of an evicted Workload after its
+\* Job stopped. The retained count goes with status.admission. The
+\* Workload event handler sees the Workload back to pending: it adds the
+\* Workload to the queue (PushInadm), and it asks the requeue worker to
+\* move the inadmissible Workloads of the Cohort back to the heap.
+\* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
+\* @code: pkg/workload.ReleaseQuotaAfterEviction
+\* @code: pkg/controller/core.WorkloadReconciler.handleBackToPendingWorkload
+\* @code: pkg/cache/queue.Manager.QueueAssociatedInadmissibleWorkloadsAfter
+ReleaseAfterEviction(w) ==
+    /\ w \in Slots => SelectedSlot(w)
+    /\ Contract!ReleaseAfterEviction(w)
+    /\ retained' = [retained EXCEPT ![w] = 0]
+    /\ inadm' = PushInadm(w)
+    /\ retryReq' = TRUE
+    /\ UNCHANGED <<schedVars, prioVars, arrived, bulkMoved, retried>>
+
+\* The job reconciler creates the scale-up probe. Elastic is the only slot
+\* that is not finished, it is admitted with fewer Pods than its count
+\* (isPartiallyAdmitted), it is not evicted, and its partial preemption
+\* request is done (HasPendingPreemptionRetainedCount is false). The probe
+\* is a new Workload with the full count, the annotation replacement-for
+\* of Elastic, and the priority of the Job. The Workload event handler
+\* adds it to the queue. Its hash is new (the annotation replacement-for),
+\* so no bulk move holds it: it goes to the heap. In the contract, this is
+\* CreateSlice.
+\* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
+\* @code: pkg/workloadslicing.isPartiallyAdmitted
+\* @code: pkg/controller/jobframework.JobReconciler.handleJobWithNoWorkload
+\* @code: pkg/controller/jobframework.prepareWorkloadSlice
+\* @code: pkg/workload.Create
+\* @code: pkg/controller/core.WorkloadReconciler.handleCreate
+\* @code: pkg/cache/queue.Manager.AddOrUpdateWorkload
+CreateProbe ==
+    /\ Probe # None /\ count[Probe] = 0
+    /\ ~jobDone[Elastic]
+    /\ admitted[Elastic] /\ ~evicted[Elastic] /\ ~finished[Elastic]
+    /\ admission[Elastic] < count[Elastic]
+    /\ ~PendingShrink(Elastic)
+    /\ count' = [count EXCEPT ![Probe] = parallelism[Elastic]]
+    /\ prio'  = [prio  EXCEPT ![Probe] = prio[Elastic]]
+    /\ UNCHANGED <<reserved, admission, admitted, evicted, finished, retained,
+                   jobVars, schedVars, prioChanges, queueVars>>
+
+\* Kueue finishes the slot w of NormDrop, or deletes it for NormCancel:
+\*   - The scheduler finishes Elastic after the admission patch of the
+\*     probe (replaceWorkloadSlice), or the job reconciler does it later
+\*     (normalizeActiveSlices). Both write Finished with the reason
+\*     WorkloadSliceReplaced.
+\*   - The job reconciler finishes Elastic after its release when the
+\*     probe waits, or the probe after its release when Elastic keeps its
+\*     reservation (the reason OutOfSync).
+\*   - The job reconciler deletes the waiting probe for NormCancel. A
+\*     deleted Workload is out of the queue and the cache, as a finished
+\*     one, so the model marks it as finished. Then no probe is left
+\*     (model limit 5).
+\* The Workload event handler asks the requeue worker to move the
+\* inadmissible Workloads back (handleFinishedOrInactiveWorkload, and
+\* handleDelete for the deletion). In the contract, this is RetireSlice.
+\* The model finishes Elastic for the probe only after the probe is
+\* admitted, and not while the cycle has the slot (model limit 10).
+\* @code: pkg/scheduler.Scheduler.replaceWorkloadSlice
+\* @code: pkg/workloadslicing.normalizeActiveSlices
+\* @code: pkg/workload.Finish
+\* @code: pkg/workload.Delete
+\* @code: pkg/controller/core.WorkloadReconciler.handleFinishedOrInactiveWorkload
+\* @code: pkg/controller/core.WorkloadReconciler.handleDelete
+FinishSlice(w) ==
+    /\ TwoSlots /\ ~jobDone[Elastic]
+    /\ ~EvictedOwner(Elastic) /\ ~EvictedOwner(Probe)
+    /\ w \in NormDrop
+    /\ w = Elastic /\ NormLatest = Probe => admitted[Probe]
+    /\ NotInCycle(w)
+    /\ Contract!RetireSlice(w)
+    /\ inadm' = inadm \ {w}
+    /\ retryReq' = (retryReq \/ FinishRequeues)
+    /\ UNCHANGED <<retained, schedVars, prioVars, arrived, bulkMoved, retried>>
+
+-----------------------------------------------------------------------------
 (* The steps of a partial preemption after the request                     *)
 
 \* The job reconciler evicts one Pod above the retained count of the
@@ -1658,6 +1911,7 @@ JobComplete(w) == Contract!JobComplete(w) /\ UNCHANGED <<retained, schedVars, pr
 \* @code: pkg/controller/jobframework.evictPodForReclaim
 ReclaimPod(w) ==
     /\ PendingShrink(w)
+    /\ SelectedSlot(w)
     /\ admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ ~suspended[w] /\ ~jobDone[w]
     /\ running[w] > retained[w]
@@ -1695,6 +1949,7 @@ ShrinkRequeues == FALSE
 \* @code: pkg/controller/elasticjobs.elasticJobUngater.releaseReclaimedQuota
 ReleaseReclaimedQuota(w) ==
     /\ PendingShrink(w)
+    /\ w = ActiveSlot
     /\ admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ ReleasedCount(w) < admission[w]
     /\ admission' = [admission EXCEPT ![w] = ReleasedCount(w)]
@@ -1745,7 +2000,7 @@ CanChangePriority(w) ==
 \* @code: pkg/workload.PriorityChanged
 PrioQueue(w, v) ==
     IF Pending(w)
-    THEN /\ inadm' = IF w \in inadm /\ ~(BestEffort /\ <<CQOf(w), <<count[w], v>>>> \in bulkMoved)
+    THEN /\ inadm' = IF w \in inadm /\ ~(BestEffort /\ <<CQOf(w), HashWith(w, v)>> \in bulkMoved)
                      THEN inadm \ {w} ELSE inadm
          /\ UNCHANGED retryReq
     ELSE /\ retryReq' = TRUE
@@ -1784,26 +2039,28 @@ BoostPriority(w) ==
 (* Specification                                                           *)
 
 Init ==
-    /\ count     \in [Workloads -> 1..MaxCount]
+    /\ count     \in {f \in [Workloads -> 0..MaxCount] : \A w \in Workloads : f[w] = 0 <=> w = Probe}
     /\ reserved  = [w \in Workloads |-> FALSE]
     /\ admission = [w \in Workloads |-> 0]
     /\ admitted  = [w \in Workloads |-> FALSE]
     /\ evicted   = [w \in Workloads |-> FALSE]
     /\ finished  = [w \in Workloads |-> FALSE]
     /\ retained  = [w \in Workloads |-> 0]
-    /\ suspended = [w \in Workloads |-> TRUE]
-    /\ jobDone   = [w \in Workloads |-> FALSE]
-    /\ running   = [w \in Workloads |-> 0]
+    /\ suspended = [j \in Jobs |-> TRUE]
+    /\ jobDone   = [j \in Jobs |-> FALSE]
+    /\ running   = [j \in Jobs |-> 0]
+    /\ parallelism = [j \in Jobs |-> count[j]]
     /\ cycle = <<>> /\ booked = {} /\ cyclePreempted = NoTargets
     /\ issuing = NoTargets /\ issuer = None
     /\ sticky = [c \in CQs |-> None]
-    /\ prio = [w \in Workloads |-> Prio(w)]
+    /\ prio = [w \in Workloads |-> InitPrio(w)]
     /\ prioChanges = 0
     /\ arrived = 0 /\ inadm = {} /\ bulkMoved = {}
     /\ retryReq = FALSE /\ retried = FALSE
 
-\* All Workloads are finished.
-Done == \A w \in Workloads : finished[w]
+\* All Workloads are finished. A probe that the job reconciler did not
+\* create does not exist.
+Done == \A w \in Workloads : finished[w] \/ (w = Probe /\ ~ProbeCreated)
 
 \* @env: model: all Workloads are finished, and TLC needs a step that
 \*       stutters.
@@ -1817,7 +2074,7 @@ SchedulerStep ==
 
 \* The steps of the queue: a user creates a Workload, and the requeue
 \* worker runs.
-QueueStep == RetryInadmissible \/ \E w \in Workloads : Arrive(w)
+QueueStep == RetryInadmissible \/ \E w \in Jobs : Arrive(w)
 
 \* The steps of the reconcilers and of the Job controller for w.
 JobStep(w) ==
@@ -1825,13 +2082,27 @@ JobStep(w) ==
     \/ MarkFinished(w) \/ PodStart(w) \/ PodStop(w) \/ JobComplete(w)
     \/ ReclaimPod(w) \/ ReleaseReclaimedQuota(w)
 
+\* The steps of the job reconciler for the slots of the elastic Job.
+SlotStep == CreateProbe \/ \E w \in Slots : FinishSlice(w)
+
 \* The changes of the priority of w.
 PrioStep(w) == UpdatePriority(w) \/ BoostPriority(w)
+
+\* The steps of the Kueue controllers that need no actor outside Kueue: the
+\* scheduler, the requeue worker, and the job reconciler with the elastic
+\* ungater. The AdmissionCheck controllers, the Job controller, the Pods
+\* and the users are outside Kueue.
+KueueStep ==
+    \/ SchedulerStep \/ RetryInadmissible \/ SlotStep
+    \/ \E w \in Workloads :
+           \/ StartJob(w) \/ StopJob(w) \/ ReleaseAfterEviction(w) \/ MarkFinished(w)
+           \/ ReclaimPod(w) \/ ReleaseReclaimedQuota(w)
 
 Next ==
     \/ SchedulerStep
     \/ QueueStep
     \/ \E w \in Workloads : JobStep(w) \/ PrioStep(w)
+    \/ SlotStep
     \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -1851,22 +2122,24 @@ CycleOK ==
     /\ \A i, k \in DOMAIN cycle : i # k => CQOf(cycle[i].w) # CQOf(cycle[k].w)
 
 \* The values of prio[w].
-Priorities == {Prio(w) : w \in Workloads} \cup PrioValues
+Priorities == {InitPrio(w) : w \in Workloads} \cup PrioValues
 
 \* The values of retained[w].
 RetainedValues(w) == IF PartialPreemption /\ w = Elastic THEN 0..MaxCount ELSE {0}
 
 TypeOK ==
-    /\ count     \in [Workloads -> 1..MaxCount]
+    /\ count     \in [Workloads -> 0..MaxCount]
+    /\ \A w \in Jobs : count[w] # 0
     /\ reserved  \in [Workloads -> BOOLEAN]
     /\ admission \in [Workloads -> 0..MaxCount]
     /\ admitted  \in [Workloads -> BOOLEAN]
     /\ evicted   \in [Workloads -> BOOLEAN]
     /\ finished  \in [Workloads -> BOOLEAN]
     /\ \A w \in Workloads : retained[w] \in RetainedValues(w)
-    /\ suspended \in [Workloads -> BOOLEAN]
-    /\ jobDone   \in [Workloads -> BOOLEAN]
-    /\ running   \in [Workloads -> 0..MaxCount]
+    /\ suspended \in [Jobs -> BOOLEAN]
+    /\ jobDone   \in [Jobs -> BOOLEAN]
+    /\ running   \in [Jobs -> 0..MaxCount]
+    /\ parallelism \in [Jobs -> 1..MaxCount]
     /\ CycleOK
     /\ booked \subseteq Workloads
     /\ IsTargetMap(cyclePreempted) /\ IsTargetMap(issuing)
@@ -1874,9 +2147,9 @@ TypeOK ==
     /\ sticky \in [CQs -> Workloads \cup {None}]
     /\ prio \in [Workloads -> Priorities]
     /\ prioChanges \in 0..PrioBudget
-    /\ arrived \in 0..Cardinality(Workloads)
+    /\ arrived \in 0..Cardinality(Jobs)
     /\ inadm \subseteq Workloads
-    /\ bulkMoved \subseteq CQs \X ((1..MaxCount) \X Priorities)
+    /\ bulkMoved \subseteq CQs \X ((1..MaxCount) \X Priorities \X BOOLEAN)
     /\ retryReq \in BOOLEAN /\ retried \in BOOLEAN
 
 \* The preemptor evicts or shrinks a Workload only if the preemption policy
@@ -2045,17 +2318,24 @@ QueueLemma ==
 StaleHashes ==
     {b \in bulkMoved : \A v \in inadm : <<CQOf(v), Hash(v)>> # b}
 
+\* The slots of the elastic Job that are finished. A slot can finish while
+\* it is in the inadmissible list (FinishSlice, MarkFinished). The queue
+\* manager removes it from the list, but its hash stays in the bulk-move
+\* map until the requeue worker clears the map.
+FinishedSlots == {w \in Slots : finished[w]}
+
 \* Each Workload of the inadmissible list has its hash in the bulk-move map:
 \* a NoFit head puts both there, and the worker clears both. Each hash of
 \* the map has the count of a Workload of its ClusterQueue. Each priority
 \* change leaves at most one old hash: the hash of the changed Workload.
-\* The induction does not need this bound, but it removes start states of
-\* the inductive checks.
+\* Each finished slot leaves at most one old hash too. The induction does
+\* not need this bound, but it removes start states of the inductive
+\* checks.
 BulkLemma ==
     /\ \A w \in inadm : <<CQOf(w), Hash(w)>> \in bulkMoved
     /\ \A b \in bulkMoved :
            \E v \in Workloads : CQOf(v) = b[1] /\ count[v] = b[2][1]
-    /\ Cardinality(StaleHashes) <= prioChanges
+    /\ Cardinality(StaleHashes) <= prioChanges + Cardinality(FinishedSlots)
 
 SchedulerLemma ==
     BookedLemma /\ CycleLemma /\ IssuingLemma /\ StickyLemma /\ QueueLemma /\ BulkLemma
@@ -2070,17 +2350,47 @@ ArrivalLemma ==
         ~Arrived(w) =>
             /\ ~reserved[w] /\ admission[w] = 0 /\ ~admitted[w]
             /\ ~evicted[w] /\ ~finished[w] /\ retained[w] = 0
-            /\ suspended[w] /\ ~jobDone[w] /\ running[w] = 0
-            /\ prio[w] = Prio(w)
+            /\ w \in Jobs => suspended[w] /\ ~jobDone[w] /\ running[w] = 0
+            /\ prio[w] = InitPrio(w)
 
-\* The Job of a pending elastic Workload is not done. IndBody of Lifecycle
-\* has this fact only for a Workload that is not a slot: a slot of a
-\* larger elastic Job can be pending while the Job runs. Here the Job has
-\* one slot, and the slot releases its quota only while the Job is not
-\* done (ReleaseAfterEviction). Without it, MarkFinished can finish an
-\* entry of the cycle, which is then not pending
-\* (MCPreemption.broken-inductive-elastic-lemma.cfg).
-ElasticLemma == Elastic # None /\ Pending(Elastic) => ~jobDone[Elastic]
+\* The Job of a pending elastic Workload is not done, while the job
+\* reconciler did not create the probe. IndBody of Lifecycle has this fact
+\* only for a Workload that is not a slot: a slot of a larger elastic Job
+\* can be pending while the Job runs. Before the probe, the Job has one
+\* slot, and the slot releases its quota only while the Job is not done
+\* (ReleaseAfterEviction). With the probe, the Job can run with one slot
+\* while the other one is pending, and the steps that finish a slot wait
+\* until the cycle does not have it (NotInCycle). Without the lemma,
+\* MarkFinished can finish an entry of the cycle, which is then not
+\* pending (MCPreemption.broken-inductive-elastic-lemma.cfg).
+ElasticLemma == Elastic # None /\ Pending(Elastic) /\ ~ProbeCreated => ~jobDone[Elastic]
+
+\* spec.parallelism of each Job is the count of its Workload: no Job
+\* scales. The probe has the count of Elastic when the job reconciler
+\* creates it, and 0 before. A slot of the elastic Job is admitted with
+\* at most its count: the scheduler reserves the count, and the release
+\* of a partial preemption only lowers the admission. AdmissionLemma of
+\* Lifecycle has this fact only for a Workload that is not a slot.
+SlotLemma ==
+    /\ \A j \in Jobs : parallelism[j] = count[j]
+    /\ Probe # None => count[Probe] \in {0, count[Elastic]}
+    /\ \A w \in Slots : admission[w] <= count[w]
+
+\* The job reconciler creates the probe only for an elastic Workload that
+\* a user created and that the scheduler admitted, with an admitted count
+\* below its count. Only the release of a partial preemption lowers the
+\* admitted count, and not below the floor, so the count of Elastic is
+\* above the floor. After its first reservation, Elastic keeps the
+\* reservation or Evicted until it finishes. The induction needs the first
+\* conjunct: without it, FinishSlice finishes an Elastic that a user did
+\* not create. The other conjuncts remove start states of the inductive
+\* checks.
+ProbeLemma ==
+    ProbeCreated =>
+        /\ Arrived(Elastic)
+        /\ count[Elastic] > MinRetained
+        /\ reserved[Probe] => admission[Probe] = count[Probe]
+        /\ ~finished[Elastic] => reserved[Elastic] \/ evicted[Elastic]
 
 \* The contract invariants, under their own names.
 ContractQuotaSafety            == Contract!QuotaSafety
@@ -2091,13 +2401,13 @@ ContractConditionsConsistent   == Contract!ConditionsConsistent
 
 \* An inductive invariant: TypeOK, the lemmas of the contract (IndBody of
 \* Lifecycle), the lemmas of the scheduler and the queue, the lemma of the
-\* elastic Workload, the lemma of the creation, and the floor of a partial
-\* preemption.
-\* MCPreemption.inductive.cfg and MCPreemption.inductive-partial.cfg check
-\* it.
+\* elastic Workload, the lemma of the creation, the lemmas of the slots and
+\* of the probe, and the floor of a partial preemption.
+\* MCPreemption.inductive.cfg, MCPreemption.inductive-partial.cfg and
+\* MCPreemption.inductive-probe.cfg check it.
 IndInv ==
     /\ TypeOK /\ Contract!IndBody /\ SchedulerLemma /\ ElasticLemma /\ ArrivalLemma
-    /\ RetainedWithinFloor
+    /\ SlotLemma /\ ProbeLemma /\ RetainedWithinFloor
 
 -----------------------------------------------------------------------------
 (* Refinement of the contract and the properties of steps                  *)
@@ -2127,17 +2437,21 @@ ContractUnchargeOnlyWhenDrained == Contract!UnchargeOnlyWhenDrained
 \* leaves the pace to the external controller. So the rule applies only
 \* to the preemptions after the last change.
 PreemptionsStop ==
+    (\A w \in Slots : SF_vars(FinishSlice(w))) =>
     <>[][\A t \in Workloads : (evicted'[t] => evicted[t]) /\ ~NewShrink(t)]_vars
 
 \* The fairness of the steps that complete an eviction: the job reconciler
 \* stops the Job and releases the quota, the Job controller deletes the
-\* Pods, and the scheduler sends its eviction writes.
+\* Pods of the Job of w (the Job of Elastic for the probe), the scheduler
+\* sends its eviction writes, and Kueue finishes a replaced slot.
 EvictionFairness(w) ==
-    /\ WF_vars(StopJob(w))
-    /\ WF_vars(PodStop(w))
-    /\ WF_vars(ReleaseAfterEviction(w))
-    /\ WF_vars(MarkFinished(w))
-    /\ WF_vars(IssueEviction(w) \/ SkipEviction(w))
+    /\ WF_vars(PodStop(Contract!JobOf(w)))
+    /\ \A v \in Contract!SlicesOf(Contract!JobOf(w)) :
+           /\ WF_vars(StopJob(v))
+           /\ WF_vars(ReleaseAfterEviction(v))
+           /\ WF_vars(MarkFinished(v))
+           /\ WF_vars(IssueEviction(v) \/ SkipEviction(v))
+           /\ SF_vars(FinishSlice(v))
 
 \* Under the fairness of the cleanup steps, an evicted Workload eventually
 \* frees its quota, also when the scheduler preempts it.
@@ -2150,8 +2464,8 @@ ContractEvictionCompletesIfFair ==
 \* releases the quota. An eviction of the Workload also ends the request.
 ShrinkFairness(w) ==
     /\ EvictionFairness(w)
-    /\ WF_vars(ReclaimPod(w))
-    /\ WF_vars(ReleaseReclaimedQuota(w))
+    /\ SF_vars(ReclaimPod(w))
+    /\ SF_vars(ReleaseReclaimedQuota(w))
 
 \* Under that fairness, a pending partial preemption eventually frees the
 \* quota above the retained count, or the Workload is evicted and frees
@@ -2171,7 +2485,8 @@ PartialPreemptionCompletesIfFair ==
 \* the nominal quota of the Cohort minus the charges of the scheduler cache
 \* (QuotaFits outside a cycle, ClusterQueueSnapshot.Available without
 \* limits).
-FitsFree(w) == count[w] <= TotalNominal - SumOver(ChargeFn, Workloads)
+FitsFree(w) ==
+    count[w] - Credit(w, ChargeFn) <= TotalNominal - SumOver(ChargeFn, Workloads)
 
 \* A Workload in the inadmissible list does not wait there for good while
 \* the free quota covers it: the requeue worker moves it back to the heap,
@@ -2188,9 +2503,16 @@ InadmissibleRetried ==
     \A w \in Workloads :
         (w \in inadm /\ FitsFree(w)) ~> (w \notin inadm \/ ~FitsFree(w))
 
-\* InadmissibleRetried under the weak fairness of the requeue worker only.
-\* The other steps need no fairness: a Job can run for good, and the rule
-\* must hold also then. The configurations check it under Spec.
-InadmissibleRetriedIfFair == WF_vars(RetryInadmissible) => InadmissibleRetried
+\* InadmissibleRetried under the weak fairness of the requeue worker and of
+\* the Kueue controllers (KueueStep). Kueue runs its controllers in loops,
+\* so while one of them can take a step, Kueue eventually takes a step.
+\* The actors outside Kueue need no fairness: a Job can run for good, and
+\* the rule must hold also then. Without the fairness of KueueStep, a run
+\* where Kueue never creates or admits the probe, or never finishes the
+\* Workload of a done Job, breaks the rule, and Kueue cannot do that run.
+\* One fairness condition for all Kueue steps keeps the liveness check
+\* small. The configurations check it under Spec.
+InadmissibleRetriedIfFair ==
+    WF_vars(RetryInadmissible) /\ WF_vars(KueueStep) => InadmissibleRetried
 
 =============================================================================

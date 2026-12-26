@@ -82,7 +82,7 @@ jobs:
             mode=$INPUT_MODE
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
+          echo "cfgs=$(make -s ci-matrix SPEC=Preemption MODE="$mode")" >> "$GITHUB_OUTPUT"
 
   tlc:
     name: tlc (${{ matrix.entry.name }})

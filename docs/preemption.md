@@ -56,11 +56,12 @@ targets of an entry are a target map: each target with what it keeps
 
 | Variable | Fact |
 |---|---|
-| `count`, `reserved`, `admission`, `admitted`, `evicted`, `finished` | The Workload, as in `Lifecycle`. |
+| `count`, `reserved`, `admission`, `admitted`, `evicted`, `finished` | The Workload, as in `Lifecycle`. The count of the probe is 0 until the job reconciler creates it. |
 | `prio` | The effective priority of each Workload (`priority.EffectivePriority`): `spec.priority`, plus `spec.priorityBoost` with the gate `PriorityBoost`. |
 | `prioChanges` | The number of priority changes so far. It is a bound of the model, not a fact of Kueue. |
 | `retained` | `psa.partialPreemption.retainedCount` of the Workload: the count that a partial preemption asked for; 0 if unset. It goes with `status.admission`. |
-| `suspended`, `running`, `jobDone` | The Job and its Pods, as in `Lifecycle`. Each Workload has its own `batch/v1` Job. For the elastic Workload, `running` counts only the Pods without the scheduling gate. |
+| `suspended`, `running`, `jobDone` | The Job and its Pods, as in `Lifecycle`. Each Workload has its own `batch/v1` Job, and the probe has the Job of the elastic Workload. For the elastic Workload, `running` counts only the Pods without the scheduling gate. |
+| `parallelism` | `spec.parallelism` of each Job. It does not change, so it is the count of the Workload of the Job. The probe gets it as its count. |
 | `cycle` | The entries of the scheduling cycle that the scheduler did not process yet, in the entry order. An entry is a record: the Workload, the mode `Fit`, and the target map of the nomination. |
 | `booked` | The entries of the cycle that booked their usage in the snapshot without a reservation (`bookUsage`): a preemptor, or an entry that waits for the preemptions of an earlier entry. |
 | `cyclePreempted` | The target map of the entries of the cycle (`preemptedWorkloads`). |
@@ -68,7 +69,7 @@ targets of an entry are a target map: each target with what it keeps
 | `sticky` | For each ClusterQueue, the preemptor that the queue keeps at the head (`preemptorWorkload`, BestEffortFIFO). |
 | `arrived` | The number of Workloads that a user created, in the order of `Rank`. The queue has only these Workloads. |
 | `inadm` | The pending Workloads in the inadmissible list of their ClusterQueue (`inadmissibleWorkloads`, BestEffortFIFO). The heap of a ClusterQueue is not a variable: it is each other pending Workload that a user created (`Heap`). |
-| `bulkMoved` | The pairs of a ClusterQueue and a scheduling hash that the inadmissible list sends back to the heap at once (`hashToBulkMoveReason`): the count and the priority (`Hash`). |
+| `bulkMoved` | The pairs of a ClusterQueue and a scheduling hash that the inadmissible list sends back to the heap at once (`hashToBulkMoveReason`): the count, the priority, and the annotation `replacement-for` of the probe (`Hash`). |
 | `retryReq` | The requeue worker has a request to move the inadmissible Workloads back (`workqueueRequeuer`). |
 | `retried` | The requeue worker ran after the last pop of the heads (`queueInadmissibleCycle >= popCycle`), so a NoFit entry of this cycle goes back to the heap. |
 
@@ -83,15 +84,27 @@ each ClusterQueue (`Weight`, `fairSharing.weight`), and the strategies
 (`FsStrategies`, `fairSharing.preemptionStrategies`). Three
 constants are for partial preemption: the gate (`PartialPreemption`), the
 elastic Workload that opts in (`Elastic`, or `"none"`), and its floor
-(`MinRetained`, `minRetainedCount`). Three constants are for the
+(`MinRetained`, `minRetainedCount`). The constant `Probe` names the
+scale-up probe of the elastic Job (or `"none"`). Three constants are for the
 priority changes: the values that a change can set (`PrioValues`), the
 largest number of changes in a run (`PrioBudget`; 0 keeps the
 priorities fixed), and the gate `PriorityBoost`.
 
-The elastic Workload is the one slot of one elastic Job of the contract
-(`ElasticSlices <- <<<<Elastic>>>>`: one Job with one slot). Its Job
-does not scale, so the contract facts `count` and `parallelism` stay
-equal, as for the other Jobs.
+The elastic Workload and the probe are the slots of the elastic Job of
+the contract (`ElasticSlices <- <<<<Elastic, Probe>>>>`). The probe has the
+annotation `replacement-for` of the elastic Workload (`replFor`). The
+cache charges only the slot that covers the other one (`ChargeFn`,
+`sliceTracker`). The Job does not scale, so `parallelism` stays equal to
+the count of the Workload of the Job.
+
+After the release of a partial preemption, the elastic Workload is
+admitted with fewer Pods than its count. The job reconciler then creates
+the probe for the full count (`EnsureWorkloadSlices`). The scheduler
+admits the probe with the usage of the old slice as a credit (`Credit`,
+`replacedSliceRequest`). After the admission patch, the scheduler
+finishes the old slice (`replaceWorkloadSlice`). While both slots exist,
+the job reconciler selects one of them (`normalizeActiveSlices`), and
+finishes or deletes the other one.
 
 ## The steps
 
@@ -110,6 +123,8 @@ equal, as for the other Jobs.
 | `IssuePartial(t)` | One partial preemption write: the retained count (only lower) and `PartiallyPreempted=True`. The quota stays charged. | `Preemptor.partiallyPreempt`, `setRetainedCount` |
 | `ReclaimPod(w)` | The job reconciler evicts one Pod above the retained count (contract: `PodFail`). | `JobReconciler.reconcilePartialPreemption`, `PodsAboveTargets`, `evictPodForReclaim` |
 | `ReleaseReclaimedQuota(w)` | The ungater lowers the admitted count to the running Pods, not below the retained count (contract: `ShrinkAdmission`). The update of the Workload does not send a request to the requeue worker (`ShrinkRequeues`, open finding P3). | `elasticJobUngater.releaseReclaimedQuota`, `WorkloadReconciler.handleUpdate` |
+| `CreateProbe` | The job reconciler creates the probe: the elastic Workload is admitted with fewer Pods than its count, it is not evicted, and its partial preemption request is done. The probe has the full count and the priority of the elastic Workload. Its hash is new, so it goes to the heap (contract: `CreateSlice`). | `Manager.EnsureWorkloadSlices`, `isPartiallyAdmitted`, `prepareWorkloadSlice`, `handleCreate` |
+| `FinishSlice(w)` | The scheduler or the job reconciler finishes the slot that `normalizeActiveSlices` drops (`WorkloadSliceReplaced` or `OutOfSync`), or the job reconciler deletes the waiting probe after a new partial preemption of the old slice. The Workload event handler sends a request to the requeue worker (contract: `RetireSlice`). | `replaceWorkloadSlice`, `normalizeActiveSlices`, `workload.Finish`, `workload.Delete`, `handleDelete` |
 | `UpdatePriority(w)` | The job reconciler writes a new `spec.priority` from the priority class of the Job, or the WorkloadPriorityClass reconciler writes the new value of the class. One `Update` call writes the value. | `jobframework.updateWorkloadPriority`, `WorkloadPriorityClassReconciler.Reconcile` |
 | `BoostPriority(w)` | With the gate `PriorityBoost`, an external controller writes `spec.priorityBoost` (KEP-7990). | none (`@env`) |
 | The job steps | The contract steps of the job reconciler and the Job controller: start, stop, release after the eviction, Pods, completion, `Finished`. `PodStart` of the elastic Workload has the cap of the ungater: no Pod above the retained count (`UngateWithinRetained`). | `JobReconciler`, `elasticJobUngater.podsToUngate` |
@@ -452,7 +467,9 @@ The correct configurations with the gate on turn P3 off with
 ## Model limits
 
 Each limit removes behaviors, so TLC can miss an issue. Limits 3 and 6
-also add behaviors: a release can count earlier than in Kueue.
+also add behaviors: a release can count earlier than in Kueue. Limit 10
+also adds behaviors: the job reconciler can finish each slot of a done
+Job in any order.
 
 1. One Cohort with one level, no borrowing limit, no lending limit, no
    Admission Fair Sharing, no configurable preemption
@@ -466,10 +483,15 @@ also add behaviors: a release can count earlier than in Kueue.
    in the next cycle.
 4. No second pass, no preemption gate. (The refill pass needs Fair
    Sharing.)
-5. Partial preemption: at most one Workload opts in (`Elastic`), the
-   one elastic Job of this spec. Its Job has one slot and does not
-   scale, so a shrunk Workload does not grow back (no scale-up slice).
-   The floor is at least 1: a floor of 0 needs a second PodSet. No
+5. Partial preemption: at most one Workload opts in, for the
+   one elastic Job of this spec. Its `spec.parallelism` does not change.
+   Its Job has at most one probe in a run: if the job reconciler deletes
+   the probe, it does not create a second one. Kueue copies the
+   annotation of partial preemption to the probe, but in the model the
+   probe does not opt in, so the scheduler evicts it whole. The probe is
+   newer than all other Workloads, and it gets the effective priority of
+   the elastic Workload (Kueue copies `spec.priority`, not
+   `spec.priorityBoost`). The floor is at least 1: a floor of 0 needs a second PodSet. No
    `WaitForPodsReady` (each Workload counts as ready), no MultiKueue, no
    PodDisruptionBudget (each Pod eviction succeeds).
 6. A Pod that Kueue evicts leaves `running` at once, as in the contract.
@@ -492,6 +514,15 @@ also add behaviors: a release can count earlier than in Kueue.
    requests before it, and its Namespace reads do not fail. No Admission
    Fair Sharing in the queue order. The informer delivers each Workload
    event at once (`Controllers` models the informer delay).
+10. The slots of the elastic Job: the model finishes the old slice for
+    the probe only after the probe is admitted. The job reconciler of
+    Kueue can finish it when the probe has only a reservation and waits
+    for its AdmissionChecks. A step that finishes a slot of a Job with
+    two slots waits until the scheduling cycle does not have the slot
+    (`NotInCycle`). For a done Job, the model lets the job reconciler
+    finish each slot; `ElasticJob` models the order of these finishes in
+    depth. If both slots are evicted, the job reconciler finishes both,
+    and the model does not create a third Workload.
 
 ## Admission Fair Sharing: design note
 
