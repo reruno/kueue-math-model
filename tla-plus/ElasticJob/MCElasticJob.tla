@@ -483,6 +483,10 @@ IndAssign(f, j, sc, bm) ==
     /\ cqStop       = "None"
     /\ bo           = [w \in Workloads |-> f[w].bo]
     /\ rqCount      = [w \in Workloads |-> 0]
+    \* No succeeded Pods: the elastic configurations keep the default
+    \* ReclaimablePods = FALSE of Lifecycle.
+    /\ reclaimable  = [w \in Workloads |-> 0]
+    /\ succeeded    = [x \in Jobs |-> 0]
     /\ restarts     = 0
     /\ orphan       = [w \in Workloads |-> {}]
     /\ gated        = [x \in Jobs |-> j.gated]
@@ -510,7 +514,7 @@ IndInitOneSlot(res) ==
     \E r \in s1, j \in IndJobStates :
         /\ r.genCurrent => r.count = j.parallelism
         /\ \E sc \in 0..ScaleBudget,
-              bm \in IF r.queue = "inadm" /\ r.cache = "none"
+              bm \in IF r.queue = "inadm" /\ r.cache = "none" /\ ~Parked(r.seen)
                      THEN SUBSET {<<n, NoSlice>> : n \in 1..MaxCount}
                      ELSE {{}} :
                /\ IndAssign([w \in Workloads |-> IF w = EJ THEN r ELSE IndNewSlot(w)],

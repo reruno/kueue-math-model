@@ -107,12 +107,12 @@ jobs:
       # the slower Neoverse-N2), so the log shows it.
       - name: Show the CPU
         run: lscpu | grep -E 'Model name|^CPU\(s\)'
-      # In the mode deep, the step stops before the job: a job that
+      # The step stops before the job: a job that
       # reaches its limit is cancelled, and a cancelled job uploads no TLC
       # log. A step that reaches its limit fails, so the log shows how far
       # TLC got.
       - uses: ./.github/actions/tlc
-        timeout-minutes: ${{ needs.configurations.outputs.mode == 'deep' && 340 || 30 }}
+        timeout-minutes: ${{ needs.configurations.outputs.mode == 'deep' && 340 || 28 }}
         with:
           mode: ${{ needs.configurations.outputs.mode }}
           cfgs: ${{ matrix.entry.cfgs }}

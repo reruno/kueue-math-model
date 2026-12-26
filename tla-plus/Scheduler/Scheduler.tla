@@ -1000,7 +1000,11 @@ Contract == INSTANCE Lifecycle WITH
     deleting         <- [w \in W |-> FALSE],
     created          <- [w \in W |-> TRUE],
     replFor          <- [w \in W |-> "none"],
-    checks           <- [w \in W |-> [c \in {} |-> "Pending"]]
+    checks           <- [w \in W |-> [c \in {} |-> "Pending"]],
+    \* The spec has no succeeded Pods (the default ReclaimablePods = FALSE
+    \* of Lifecycle).
+    reclaimable      <- [w \in W |-> 0],
+    succeeded        <- [w \in W |-> 0]
 
 ContractSpec == Contract!RefinementSpec
 

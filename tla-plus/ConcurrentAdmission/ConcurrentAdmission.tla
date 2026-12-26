@@ -256,7 +256,11 @@ Contract == INSTANCE Lifecycle WITH
     created          <- [p \in Parents |-> TRUE],
     replFor          <- [p \in Parents |-> "none"],
     parallelism      <- count,
-    checks           <- [p \in Parents |-> [c \in {} |-> "Pending"]]
+    checks           <- [p \in Parents |-> [c \in {} |-> "Pending"]],
+    \* The spec has no succeeded Pods (the default ReclaimablePods = FALSE
+    \* of Lifecycle).
+    reclaimable      <- [p \in Parents |-> 0],
+    succeeded        <- [p \in Parents |-> 0]
 
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)

@@ -49,13 +49,15 @@ for cfg in Controllers/MCControllers*.cfg ElasticJob/MCElasticJob*.cfg \
       # preemption, a Cohort, reclaimWithinCohort Any, and the priority
       # order of PrioLoop (fixed, or reached by priority changes). P3 needs
       # the gate PartialPreemption, and it breaks only
-      # InadmissibleRetriedIfFair.
+      # InadmissibleRetriedIfFair. The one-unit release regression keeps
+      # the code behavior because the probe takes the full release.
       if (FILENAME ~ /MCPreemption/) {
         if (ov["ReserveFits"] != "ReserveFitsWithTargets") f = f " S1"
         if (c["FairSharing"] == "TRUE" && ov["FsStrategies"] != "StrategiesFinal" && stop) f = f " P1"
         if (c["FairSharing"] != "TRUE" && c["ReclaimPolicy"] == "\"Any\"" && ov["CQOf"] != "CQOfOne" &&
             (ov["Prio"] == "PrioLoop" || c["PrioBudget"] != "0") && stop) f = f " P2"
-        if (c["PartialPreemption"] == "TRUE" && ov["ShrinkRequeues"] != "ShrinkRequeuesAlways" && retry) f = f " P3"
+        if (c["PartialPreemption"] == "TRUE" && ov["ShrinkRequeues"] != "ShrinkRequeuesAlways" &&
+            retry && FILENAME !~ /[.]probe-restores-quota-use[.]cfg$/) f = f " P3"
         print f
         exit
       }

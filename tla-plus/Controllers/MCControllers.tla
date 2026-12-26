@@ -44,6 +44,11 @@ InitTwos0 == InitTwos(0)
 InitTwos2 == InitTwos(2)
 InitTwos3 == InitTwos(3)
 
+\* One two-Pod Job frees quota for the one-Pod Job. This check covers
+\* normal queue and cache events with no eviction, patch error, or
+\* external queue retry.
+ReclaimProgressSpec == InitTwos(1) /\ [][ProgressNext]_vars
+
 \* The bounds on the deactivation by the user (spec.active). The user can
 \* set spec.active to false or true at any time (Deactivate, Reactivate),
 \* and these steps make most of the states: with 3 Workloads at quota 2
@@ -173,7 +178,20 @@ OneBackoff == 1
 \* lq2. The configurations with two LocalQueues have no symmetry of the
 \* Workloads.
 TwoLocalQueues == {"lq1", "lq2"}
+
+\* Only lq1 changes its stop policy. The two-LocalQueue scenario
+\* keeps the queue of the waiting Workload open.
+StopOneLocalQueue == \E p \in StopPolicies : SetLQStop("lq1", p)
+
+\* Only the ClusterQueue changes its stop policy.
+StopOnlyClusterQueue == \E p \in StopPolicies : SetCQStop(p)
+HoldStopPolicies == {"None", "Hold"}
 LQOfTwo(w) == IF w = CHOOSE x \in Workloads : TRUE THEN "lq1" ELSE "lq2"
+
+\* The reclaim configurations replace Lifecycle!ReclaimablePods with this
+\* (ReclaimablePods <- [Lifecycle] ReclaimablePodsOn): Pods of a Job
+\* succeed one by one, and the job reconciler writes the reclaimable count.
+ReclaimablePodsOn == TRUE
 
 \* The names of the AdmissionChecks whose states the configurations with
 \* tracked check states use (CheckNames <- [Lifecycle] OneCheck).
@@ -232,6 +250,13 @@ RestartQueueNone(w, c) == "none"
 \* MCControllers.broken-backoff-ignored.cfg: BackoffBlocksReservation
 \* must fail.
 ParkedNever(c) == FALSE
+
+\* The Workload reconciler never sets Requeued=True after the restart of
+\* the LocalQueue: a Workload that HoldAndDrain of its LocalQueue evicted
+\* waits in the inadmissible list for good.
+\* MCControllers.broken-requeue-never.cfg:
+\* InadmissibleRetriedIfSchedulerFair must fail.
+LQRestartedNever(w) == FALSE
 
 \* The Workload reconciler never ends a backoff.
 \* MCControllers.broken-backoff-never-ends.cfg: BackoffEndsIfFair must
@@ -319,6 +344,18 @@ NoStoppingLemma(r) == TRUE
 \* must fail.
 NoBackoffLemma(r) == TRUE
 
+\* IndInv without ReclaimLemma. From a state where the reclaimable count is
+\* above the succeeded Pods, the Job starts more Pods than admitted.
+\* MCControllers.broken-inductive-reclaim-lemma.cfg: the inductive check
+\* must fail.
+NoReclaimLemma(r) == TRUE
+
+\* The event handler does not move the inadmissible Workloads back to the
+\* heap when the reclaimable count of an admitted Workload changes.
+\* MCControllers.broken-reclaim-no-requeue.cfg:
+\* InadmissibleRetriedIfSchedulerFair must fail.
+ReclaimRequeuesNever(w, n) == FALSE
+
 -----------------------------------------------------------------------------
 (* Witnesses: each invariant is FALSE in a scenario that must be reachable *)
 
@@ -396,10 +433,20 @@ NoRestartWithReservation ==
 NoRestartDuringPatch ==
     [][restarts' = restarts \/ ~\E w \in Workloads : inflight[w]]_vars
 
-\* A Workload waits for its backoff in the inadmissible list, while the
-\* quota is free for it.
+\* A Workload waits for Requeued=True (the end of its backoff, or the
+\* Requeued=True after another eviction) in the inadmissible list, while
+\* the quota is free for it.
 NoBackoffWait ==
     ~\E w \in Workloads : queue[w] = "inadm" /\ Parked(seen[w]) /\ FitsSnapshot(w)
+
+\* The Workload reconciler sets Requeued=True after the restart of the
+\* queue of a Workload without a reservation, which HoldAndDrain evicted.
+\* It is an action property, because the release for a stopped queue
+\* (UnreserveOnQueueStop) and the eviction of the preemptor reach the
+\* same state.
+NoRequeueAfterQueueRestart ==
+    [][\A w \in Workloads :
+          ~(bo[w] \in {"lq", "cq"} /\ bo'[w] = "none" /\ ~reserved[w] /\ ~reserved'[w])]_vars
 
 \* A Workload gets a reservation again after its backoff.
 NoReadmissionAfterBackoff ==
@@ -436,6 +483,11 @@ NoPodsStopBeforeRestore == ~\E w \in Workloads : stopping[w] /\ running[w] = 0
 \* does not show which step set Admitted.
 NoAdmitAtReservation ==
     [][\A w \in Workloads : ~(~reserved[w] /\ reserved'[w] /\ admitted'[w])]_vars
+
+\* The scheduler reserves quota that a Pod of a running Job gave back: the
+\* sum of the admitted counts of the charged Workloads is above the quota.
+NoAdmitOnReclaimedQuota ==
+    SumOver([w \in Workloads |-> IF Charged(w) THEN admission[w] ELSE 0], Workloads) <= Quota
 
 \* The Workload reconciler evicts a Workload for a Retry check.
 NoEvictionOnRetry ==
@@ -527,6 +579,15 @@ ContractDeactivationFreesQuotaIfFair ==
     \A w \in Workloads :
         ReleaseFairness(w) => Contract!DeactivationFreesQuotaFor(w)
 
+\* The job reconciler writes the reclaimable count (SF_: other writes make
+\* the copy stale), and the release of an evicted Workload completes
+\* (ReleaseFairness): the job reconciler skips an evicted Workload with a
+\* reservation.
+ContractReclaimCompletesIfFair ==
+    \A w \in Contract!NonSlices :
+        ReleaseFairness(w) /\ SF_vars(UpdateReclaimable(w))
+            => Contract!ReclaimCompletesFor(w)
+
 ContractDeletionFreesQuotaIfFair ==
     \A w \in Workloads :
         ReleaseFairness(w) => Contract!DeletionFreesQuotaFor(w)
@@ -562,12 +623,11 @@ CacheReleasesQuotaIfFair ==
 \* The backoff of w ends after the Workload reconciler clears requeueAt
 \* and sets Requeued=True. Both are strict writes, so the event handler
 \* must deliver the earlier writes. A user can make the copy stale again
-\* and again, so the writes need SF_.
+\* and again, so the writes need SF_ (RequeueStep).
 BackoffEndsIfFair ==
     \A w \in Workloads :
         /\ WF_vars(HandleEvent(w))
-        /\ SF_vars(ClearRequeueAt(w))
-        /\ SF_vars(BackoffFinished(w))
+        /\ SF_vars(RequeueStep(w))
         => BackoffEndsFor(w)
 
 \* DrainEvicts needs the eviction for HoldAndDrain. It is a strict write,
@@ -608,6 +668,11 @@ TerminatingBound == \A w \in Workloads : terminating[w] <= MaxCount
 \* states that satisfy IndInv.
 StartFilter(r) == TRUE
 
+\* Split the mixed-count start states by the activity of the Workload
+\* with count 1. Both parts check all next steps.
+StartCountOneActive(r) == r.count # 1 \/ r.active
+StartCountOneInactive(r) == r.count # 1 \/ ~r.active
+
 \* The broken inductive check starts only from states that are not stale.
 \* Without this limit, TLC must build a very large set of start states.
 \* The limit does not weaken the result: one start state that satisfies
@@ -618,8 +683,8 @@ StartNotStale(r) == ~r.stale
 \* without the informer copy. terminating is 0 when TerminatingPods is
 \* FALSE (a lemma of LocalLemmas), so the type uses only 0 then. In the
 \* same way, the variables of an extension that is off are only FALSE.
-ObjType ==
-    [count: 1..MaxCount, created: {TRUE}, active: BOOLEAN, reserved: BOOLEAN,
+ObjType(counts, reservations) ==
+    [count: counts, created: {TRUE}, active: BOOLEAN, reserved: reservations,
      admission: 0..MaxCount, admitted: BOOLEAN, evicted: BOOLEAN,
      finished: BOOLEAN,
      deleting: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
@@ -634,12 +699,16 @@ ObjType ==
      cache: CacheStates, inflight: BOOLEAN,
      copyDT: IF DTPossible THEN BOOLEAN ELSE {FALSE},
      preemptExpected: BOOLEAN,
-     bo: IF TracksBackoff THEN BackoffStates ELSE {"none"},
-     rqCount: IF TracksBackoff THEN 0..BackoffLimit ELSE {0}]
+     bo: BoStates,
+     rqCount: IF TracksBackoff THEN 0..BackoffLimit ELSE {0},
+     reclaimable: IF Reclaims THEN 0..MaxCount ELSE {0},
+     succeeded: IF Reclaims THEN 0..MaxCount ELSE {0},
+     copyCount: IF Reclaims THEN 1..MaxCount ELSE {0}]
 
 \* The fields of a copy without count, admission and created. Without an
 \* elastic Job, these three have one value for each record (CopyLemmas),
-\* so TLC does not enumerate them.
+\* so TLC does not enumerate them. With ReclaimablePods, the admission of
+\* the copy can be below the count (CopyLemmas), so the type has it.
 CopyStatusType ==
     [active: BOOLEAN, reserved: BOOLEAN, admitted: BOOLEAN, evicted: BOOLEAN,
      finished: BOOLEAN,
@@ -647,37 +716,42 @@ CopyStatusType ==
      gone: IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE},
      dt: IF DTPossible THEN BOOLEAN ELSE {FALSE},
      checks: [Checks -> CheckStates],
-     bo: IF TracksBackoff THEN BackoffStates ELSE {"none"}]
+     bo: BoStates,
+     reclaimable: IF Reclaims THEN 0..MaxCount ELSE {0},
+     admission: IF Reclaims THEN 0..MaxCount ELSE {0}]
 
 \* The copy c with the count, the admission and created of the record o.
 WithObjFields(c, o) ==
     [active |-> c.active, reserved |-> c.reserved, admitted |-> c.admitted,
      evicted |-> c.evicted, finished |-> c.finished, deleting |-> c.deleting,
      gone |-> c.gone, dt |-> c.dt, count |-> o.count,
-     admission |-> IF c.reserved THEN o.count ELSE 0, created |-> TRUE,
-     checks |-> c.checks, bo |-> c.bo]
+     admission |-> IF Reclaims THEN c.admission
+                   ELSE IF c.reserved THEN o.count ELSE 0,
+     created |-> TRUE,
+     checks |-> c.checks, bo |-> c.bo, reclaimable |-> c.reclaimable]
 
 \* The records of one Workload that satisfy the lemmas. TLC filters the
 \* records without the check states and the informer copy first
-\* (ObjInv), then adds the check states (ChecksLemma), then each copy, and
-\* filters again. The steps keep each set below the limit of TLC
+\* (ObjInv), then adds the check states (ChecksLemma). For a copy that
+\* is current, CopyLemmas allows only the current object. Enumerate
+\* other copies only for stale records, then filter the records again. The steps keep each set below the limit of TLC
 \* (1,000,000 elements): with the tracked check states, the set of all
 \* typed records is larger. A copy that is not stale is the object (a lemma of
 \* CopyLemmas). This is much smaller than all typed states of all
 \* Workloads.
-\* The dummy argument stops TLC from computing the set at the start of each
-\* run: TLC computes each constant definition without arguments at the
-\* start, also when the configuration does not use it. This took about
-\* 20 seconds in each configuration of Controllers and ElasticJob. IndInit
-\* computes the set one time and gives it to PickLocal.
-LocalStates(unused) ==
+\* Limit the object records to the counts and reservations of this part
+\* before generating their copies. If the scheduler has no copy of a
+\* Workload, ChecksLemma only allows PendingChecks in copyChecks.
+LocalStates(counts, reservations) ==
     LET CheckFns == [Checks -> CheckStates]
-        objs == {o \in UNION {{x @@ [checks |-> ck, copyChecks |-> cc] :
-                                  ck \in CheckFns, cc \in CheckFns} :
-                              x \in {y \in ObjType : ObjInv(y)}} :
-                   ChecksLemma(o)}
-    IN  UNION {{r \in {o @@ [seen |-> WithObjFields(c, o), stale |-> s] :
-                          c \in CopyStatusType, s \in BOOLEAN} :
+        CopyCheckFns(o) == IF o.inflight \/ o.queue = "nom" THEN CheckFns ELSE {PendingChecks}
+        objs == UNION {{o @@ [checks |-> ck, copyChecks |-> cc] :
+                            ck \in CheckFns, cc \in CopyCheckFns(o)} :
+                        o \in {r \in ObjType(counts, reservations) : ObjInv(r)}}
+    IN  UNION {{r \in
+                    ({o @@ [seen |-> RecObj(o), stale |-> FALSE]}
+                     \cup {o @@ [seen |-> WithObjFields(c, o), stale |-> TRUE] :
+                               c \in CopyStatusType}) :
                    CopyLemmas(r) /\ CacheLemma(r) /\ BackoffCopyLemma(r) /\ StartFilter(r)} :
                o \in objs}
 
@@ -708,7 +782,8 @@ AssignLocal(f) ==
     /\ inflight     = [w \in Workloads |-> f[w].inflight]
     /\ older        = [w \in Workloads |-> {}]
     /\ copyDT       = [w \in Workloads |-> f[w].copyDT]
-    /\ copyCount    = [w \in Workloads |-> f[w].count]
+    /\ copyCount    = [w \in Workloads |->
+                         IF Reclaims THEN f[w].copyCount ELSE f[w].count]
     /\ copyChecks   = [w \in Workloads |-> f[w].copyChecks]
     /\ preemptExpected = [w \in Workloads |-> f[w].preemptExpected]
     /\ seen         = [w \in Workloads |-> f[w].seen]
@@ -717,10 +792,12 @@ AssignLocal(f) ==
     \* Every set that satisfies BulkLemma. With the stop policies, every
     \* set of hashes (see BulkLemma).
     /\ bulkMoved    \in IF TracksStop THEN SUBSET Hashes
-                       ELSE SUBSET {Hash(f[v].seen, v) :
-                                      v \in {x \in Workloads :
-                                               (f[x].queue = "inadm" \/ f[x].deleting)
-                                               /\ f[x].cache = "none"}}
+                       ELSE SUBSET ({Hash(f[v].seen, v) :
+                                       v \in {x \in Workloads :
+                                                (f[x].queue = "inadm" \/ f[x].deleting)
+                                                /\ f[x].cache = "none"
+                                                /\ ~Parked(f[x].seen)}}
+                                    \cup StaleHashes)
     \* Without CQDeletion, only one value is possible (IndInvGlobal). The
     \* sets are small, so that TLC does not test the other values.
     /\ cqObj        \in IF CQDeletion THEN CQObjStates ELSE {"live"}
@@ -733,6 +810,8 @@ AssignLocal(f) ==
     /\ orphan       = [w \in Workloads |-> {}]
     /\ bo           = [w \in Workloads |-> f[w].bo]
     /\ rqCount      = [w \in Workloads |-> f[w].rqCount]
+    /\ reclaimable  = [w \in Workloads |-> f[w].reclaimable]
+    /\ succeeded    = [w \in Workloads |-> f[w].succeeded]
     \* TypeOK and the local lemmas hold by the construction of f.
     /\ IndInvGlobal
 
@@ -749,7 +828,30 @@ PickLocal(S, f, states) ==
 \* All states that satisfy IndInv. With NoCacheLemma as CacheLemma (or
 \* NoStoppingLemma as StoppingLemma), also the states that break only that
 \* lemma.
-IndInit == PickLocal(Workloads, [x \in {} |-> 0], LocalStates(0))
+IndInit == PickLocal(Workloads, [x \in {} |-> 0], LocalStates(1..MaxCount, BOOLEAN))
+
+\* Split the initial states of the one-Workload check by reservation.
+\* Each part checks all next steps, including steps that change it.
+IndInitReservation(res) ==
+    PickLocal(Workloads, [x \in {} |-> 0],
+              LocalStates(1..MaxCount, {res}))
+
+IndInitNoReservation == IndInitReservation(FALSE)
+IndInitCheckReserved == IndInitReservation(TRUE)
+
+\* Split the two-Workload start states by their counts. In the mixed
+\* case, the two names are interchangeable by Symmetry.
+IndInitCounts(a, b) ==
+    LET first == CHOOSE w \in Workloads : TRUE
+        second == CHOOSE w \in Workloads \ {first} : TRUE
+        firstStates == LocalStates({a}, BOOLEAN)
+        secondStates == IF a = b THEN firstStates ELSE LocalStates({b}, BOOLEAN)
+    IN  \E x \in firstStates, y \in secondStates :
+            AssignLocal((first :> x) @@ (second :> y))
+
+IndInitCounts11 == IndInitCounts(1, 1)
+IndInitCounts12 == IndInitCounts(1, 2)
+IndInitCounts22 == IndInitCounts(2, 2)
 
 \* The Workloads are symmetric: each one has its own Job, and no step
 \* depends on the name of a Workload. Only the configurations that check

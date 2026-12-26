@@ -12,7 +12,7 @@ the level below it.
 | Level | Spec | Question | State |
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
-| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 21 open findings, 10 model limits. |
+| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 21 open findings, 11 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 9 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
 | 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 4 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`; P3, the release of a partial preemption does not retry the inadmissible Workloads), 9 model limits (`docs/preemption.md`). |
@@ -95,12 +95,18 @@ upstream intent (`reconcileEvicted`, PR #15661).
 
 Model limits of level 1. Each limit removes behaviors:
 
-1. All Pods of a Job complete in one step. So the `ReclaimablePods` gate
-   (Beta, on by default) never applies: the quota stays charged at the
-   full count until `Finished`. To model it, the spec needs a count of
-   succeeded Pods, a reclaimable count in `Usage`, and the separate
-   Workload write of `JobReconciler.reconcileReclaimablePods`. Add it
-   when a feature (for example partial preemption) needs it.
+1. The `ReclaimablePods` gate (Beta, on by default) applies only in the
+   reclaim configurations (`ReclaimablePods <- ReclaimablePodsOn`). There,
+   a Pod of a running batch/v1 Job succeeds one at a time, and Kueue
+   writes `status.reclaimablePods` in a separate step. The charge is the smaller
+   of the admitted count and the PodSet count minus the reclaimable count. The other configurations
+   keep the old behavior: all Pods complete in one step, and the quota
+   stays charged at the full count until `Finished`. The reclaim
+   configurations have no partial admission in `Controllers`, no Indexed
+   Jobs, no elastic slots and no Pod groups. The `Controllers` inductive
+   check with reclaim uses one Workload. The queue liveness check uses
+   two Jobs with no disruptions. A separate liveness check uses one Job
+   and includes eviction.
 2. The Job gets `Complete` in the step in which its last active Pod ends.
    In Kubernetes, a suspended Job gets `SuccessCriteriaMet` first, and
    `Complete` only after its terminating Pods are gone. Then Kueue can
@@ -261,13 +267,14 @@ the liveness check slower.
   the Workload in the inadmissible list (`Parked`), and every move back to
   the heap skips it, also the move of `RequeueOnPatchFailAlways`. After
   the time passes `requeueAt`, the Workload reconciler clears it
-  (`ClearRequeueAt`), then sets `Requeued=True` (`BackoffFinished`), and
+  (`ClearRequeueAt`), then sets `Requeued=True` (`SetRequeuedActive`), and
   the event takes the Workload back to the heap. At the limit, the
   timeout sets `DeactivationTarget`. The deactivation clears
   `requeueState` (`EvictInactive`). The new properties are
   `BackoffBlocksReservation` (no reservation before the backoff ends),
   `RequeueCountBounded` (the loop of evictions and requeues ends),
-  `BackoffEndsIfFair` and `InadmissibleRetriedIfBackoffFair`.
+  `BackoffEndsIfFair` and `InadmissibleRetriedIfSchedulerFair` (with
+  `RequeueFairness`).
   `MCControllers.backoff.cfg`, `MCControllers.backoff-liveness.cfg`,
   `MCControllers.backoff-liveness-contract.cfg` and
   `MCControllers.inductive-backoff.cfg` check them with
@@ -433,9 +440,12 @@ a time, from the top:
    `InadmissibleRetried` with the tracked checks
    (`InadmissibleRetriedIfChecksFair`) assumes that a user eventually
    stops changing `spec.active` (`ActiveSettles`), and it uses one
-   Workload: with two, the run took more than 17 minutes. Still limits: the requeue backoff of
-   a `Retry` check (`requeueAfterSeconds`, `RequeueAt`) is not modeled, so
-   the model shows the immediate requeue only. The checks of a
+   Workload: with two, the run took more than 17 minutes. Still limits: the
+   duration of the requeue backoff of a `Retry` check
+   (`requeueAfterSeconds`, `RequeueAt`) is not modeled. The release after
+   a `Retry` eviction sets `Requeued=False`, and the Workload reconciler
+   sets `Requeued=True` after the checks are reset (`SetRequeuedActive`).
+   The checks of a
    ClusterQueue do not change (`reconcileSyncAdmissionChecks`), and the
    `onFlavors` filter is not modeled. The built-in check controllers
    (ProvisioningRequest, MultiKueue) and the admission gate annotation
@@ -483,9 +493,11 @@ a time, from the top:
    are `DrainEvicts` and `StopReleases` (liveness), and
    `QueueHoldsAdmissible` while the LocalQueue is not stopped. Still
    limits:
-   - The model does not track the `Requeued` condition. After the
-     restart, Kueue sets `Requeued=True` on a Workload that `HoldAndDrain`
-     evicted, and only then does the queue pop it.
+   - Since 2026-12-25, the model tracks the `Requeued` condition after a
+     `HoldAndDrain` eviction (`bo` is `"lq"` or `"cq"`). After the restart
+     of the queue, the Workload reconciler sets `Requeued=True`
+     (`SetRequeuedLQ`, `SetRequeuedCQ`), and only then does the queue pop
+     the Workload.
    - No deletion of the LocalQueue, and no stop of a deleted ClusterQueue.
    - The configurations with the stop policies do not track the check
      states, and the inductive check uses one Workload.
@@ -509,11 +521,12 @@ a time, from the top:
      (`ClearRequeueAt`). The backoff duration, the timestamp mode
      `Creation`, a null `backoffLimitCount` (no limit), `recoveryTimeout`
      and `maximumExecutionTimeSeconds` are not modeled.
-   - `Requeued=False` is tracked only after a PodsReady timeout. After the
-     other evictions that are not preemptions (for example for a check or
-     a stopped queue), Kueue also sets `Requeued=False`, and the model
-     requeues at once (errata draft
-     `2026-12-25-controllers-requeue-after-check-eviction`).
+   - Since 2026-12-25, the model tracks `Requeued=False` after each
+     eviction that is not a preemption (`EvictFor`; errata draft
+     `2026-12-25-controllers-requeue-after-check-eviction`). Only a
+     preemption requeues at once (`IsRequeuedOnEviction`). The reason
+     `NodeFailures` is not modeled. For a reserved Workload, `bo` holds
+     the value that the release will write, not the current condition.
    - The loose apply of the preemptor from an older copy does not remove
      `requeueState` in the model (see finding 10).
    - The backoff configurations have no AdmissionChecks, stop policies,
@@ -990,8 +1003,9 @@ The open findings PG1, PG2 and PG3 and the model limits are in the header of
 Not done yet:
 
 - Serving groups, several roles.
-- ReclaimablePods. It needs a change of the contract: the charge becomes
-  `admission - reclaimable` (an open question in `docs/pod-group.md`).
+- ReclaimablePods for Pod groups. The contract covers the reclaimable
+  count for batch/v1 Jobs (gate `ReclaimablePods`).
+  `PodGroup` maps the reclaimable count to 0.
 - The grace period of a terminating Pod (`PodActivity`). It needs a
   decision about `CapacitySafety` for Pods that are stuck in Terminating
   (an open question in `docs/pod-group.md`).

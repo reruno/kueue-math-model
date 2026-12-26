@@ -59,6 +59,11 @@ OneExternal == {"w1"}
 \* The single Job in the terminal event configurations.
 OneJob == {"w1"}
 
+\* The reclaim configurations replace ReclaimablePods with this: Pods of a
+\* Job succeed one by one, and the job reconciler writes the reclaimable
+\* count (the gate ReclaimablePods, on by default in Kueue).
+ReclaimablePodsOn == TRUE
+
 \* The configurations with quota changes replace QuotaValues with one of
 \* these: a user or a DynamicQuotaOrchestrator can set each value at any
 \* time (ChangeQuota).
@@ -90,12 +95,19 @@ SchedulableEvenIfInactive(w) == TRUE
 BrokenJobEndsDrained(j) ==
     /\ j \in Jobs /\ ~jobDone[j]
     /\ jobDone' = [jobDone EXCEPT ![j] = TRUE]
-    /\ UNCHANGED <<wlVars, suspended, running, parallelism, nominalQuota>>
+    /\ UNCHANGED <<wlVars, suspended, running, succeeded, parallelism, nominalQuota>>
+
+\* The job reconciler also counts the running Pods as reclaimable.
+\* MCLifecycle.broken-reclaim-too-many.cfg: RunOnlyWithinCharge must fail.
+ReclaimTargetCountsRunning(w) == Min(succeeded[w] + running[w], count[w] - 1)
+
+\* The job reconciler never records the Pods that succeeded.
+ReclaimWriteNever(w, r) == FALSE
 
 \* A lemma of IndInv that a broken inductive configuration removes:
-\* AdmissionLemma, JobDoneLemma or DrainLemma <- NoLemma. TLC must find a
-\* violation of IndInv. This shows that the inductive check is not vacuous
-\* and that the lemma matters.
+\* AdmissionLemma, JobDoneLemma, DrainLemma or ReclaimLemma <- NoLemma.
+\* TLC must find a violation of IndInv. This shows that the inductive
+\* check is not vacuous and that the lemma matters.
 NoLemma(w) == TRUE
 
 \* ElasticJobLemma without the order of the slots: a later slot can exist
@@ -261,6 +273,13 @@ NoScaleDownOvercommit == RunningPods <= Quota
 NoPartialRun ==
     ~\E w \in NonSlices :
         ~suspended[w] /\ running[w] > 0 /\ admission[w] < count[w]
+
+\* A Pod of a running Job succeeded, and the quota of the Workload is below
+\* its admitted count: Kueue gave back the quota of the Pod (the gate
+\* ReclaimablePods).
+NoQuotaGivenBack ==
+    ~\E w \in NonSlices :
+        ~suspended[w] /\ running[w] > 0 /\ Charge(w) < admission[w]
 
 \* Kueue lowers the admitted count of a slot of the elastic Job while the
 \* slot keeps its reservation (ShrinkAdmission, after a partial

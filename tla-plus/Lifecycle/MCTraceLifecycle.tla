@@ -39,6 +39,8 @@ VARIABLE line \* The index in TraceLog of the current state.
 \* replFor have one value: there is no elastic Job. checks has one value:
 \* the trace check uses the abstract check states (CheckNames = {}).
 \* nominalQuota has one value: the traces do not change the quota.
+\* reclaimable and succeeded have one value: the trace check uses the
+\* default ReclaimablePods = FALSE.
 IsLine(i) ==
     /\ count        = TraceLog[i].count
     /\ active       = TraceLog[i].active
@@ -55,6 +57,8 @@ IsLine(i) ==
     /\ running      = TraceLog[i].running
     /\ jobDone      = TraceLog[i].jobDone
     /\ parallelism  = TraceLog[i].parallelism
+    /\ reclaimable  = [w \in Workloads |-> 0]
+    /\ succeeded    = [j \in Jobs |-> 0]
     /\ nominalQuota = Quota
 
 \* The same for the next state. TLC does not assign the variables in a
@@ -75,6 +79,8 @@ IsNextLine(i) ==
     /\ running'     = TraceLog[i].running
     /\ jobDone'     = TraceLog[i].jobDone
     /\ parallelism' = TraceLog[i].parallelism
+    /\ reclaimable' = [w \in Workloads |-> 0]
+    /\ succeeded'   = [j \in Jobs |-> 0]
     /\ nominalQuota' = Quota
 
 TraceInit == line = 1 /\ IsLine(1)
@@ -100,7 +106,7 @@ PodSteps(j) ==
           /\ running'[j] <= PodLimit(j)
        \/ /\ running'[j] < running[j] - 1
           /\ suspended[j] \/ running'[j] >= parallelism[j]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism>>
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, succeeded>>
 
 \* PodSteps(j) or PodStart(j), then JobComplete(j): Pods start, and the Job
 \* completes in the same sync. The guard of JobComplete needs a running
@@ -110,7 +116,7 @@ PodsThenJobComplete(j) ==
     /\ ~suspended[j] /\ PodLimit(j) > 0
     /\ jobDone' = [jobDone EXCEPT ![j] = TRUE]
     /\ running' = running
-    /\ UNCHANGED <<wlVars, suspended, parallelism>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, succeeded>>
 
 \* The next write is one step of Lifecycle, a sequence of steps that one
 \* write merges, or a write that changes no variable.

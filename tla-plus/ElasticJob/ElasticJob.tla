@@ -629,7 +629,7 @@ FinishReplaced(w) ==
        THEN UNCHANGED <<wlVars, stale, hist>>
        ELSE /\ finished' = [finished EXCEPT ![r] = TRUE]
             /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                           deleting, gone, dt, checks, created, replFor, boVars>>
+                           deleting, gone, dt, checks, created, replFor, boVars, reclaimable>>
             /\ MarkWrite(r)
     /\ finishing'  = [finishing  EXCEPT ![w] = FALSE]
     /\ replTarget' = [replTarget EXCEPT ![w] = {}]
@@ -663,7 +663,7 @@ NormalizeFinish(w) ==
     /\ StrictWrite(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, gone, dt, checks, created, replFor>>
+                   deleting, gone, dt, checks, created, replFor, reclaimable>>
     /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, elasticVars>>
     /\ MarkWrite(w)
 
@@ -687,7 +687,7 @@ ResizeSlice(j) ==
     /\ count'    = [count    EXCEPT ![w] = parallelism[j]]
     /\ minCount' = [minCount EXCEPT ![w] = ResizedMin(w, parallelism[j])]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, gone, dt, checks, created, replFor>>
+                   deleting, gone, dt, checks, created, replFor, reclaimable>>
     /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, genCurrent, probeLvl, seenMin,
                    replTarget, finishing, scales>>
     /\ MarkWrite(w)
@@ -724,7 +724,7 @@ CreateSlice(j) ==
                /\ probeLvl'   = [probeLvl   EXCEPT ![w] = l]
                /\ minCount'   = [minCount   EXCEPT ![w] = NewMinCount(j, n)]
         /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                       deleting, gone, dt, checks>>
+                       deleting, gone, dt, checks, reclaimable>>
         /\ UNCHANGED <<jobVars, schedVars, seen, cqVars, gated, seenMin, replTarget, finishing,
                        scales>>
         /\ MarkWrite(w)
@@ -770,9 +770,9 @@ Scale(j) ==
     /\ genCurrent' = [w \in Workloads |-> genCurrent[w] /\ w \notin JobSlots[j]]
     /\ scales'     = scales + 1
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, gone, dt, checks, created, replFor>>
+                   finished, deleting, gone, dt, checks, created, replFor, reclaimable>>
     /\ UNCHANGED <<stopping, statusActive, terminating, schedVars, seen, stale, hist, cqVars,
-                   gated, probeLvl, minCount, seenMin, replTarget, finishing>>
+                   gated, probeLvl, minCount, seenMin, replTarget, finishing, succeeded>>
 
 \* The Job controller creates a Pod of the Job j with the scheduling gate,
 \* up to spec.parallelism. Kueue adds the gate (the Pod webhook).
@@ -785,7 +785,7 @@ PodCreate(j) ==
     /\ statusActive' = [statusActive EXCEPT ![j] = @ + 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, running, jobDone, parallelism, terminating,
                    schedVars, seen, stale, hist, cqVars,
-                   genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing>>
+                   genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing, succeeded>>
 
 \* The ungater removes the gate of one Pod of the Job j, if the active
 \* slot of j allows one more running Pod. It does not examine the Job.
@@ -800,7 +800,7 @@ Ungate(j) ==
     /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, statusActive,
                    terminating, schedVars, seen, stale, hist, cqVars,
                    genCurrent, probeLvl, minCount, seenMin, scales,
-                   replTarget, finishing>>
+                   replTarget, finishing, succeeded>>
 
 \* The Job controller deletes one Pod of the suspended Job j, or one Pod
 \* above spec.parallelism. It deletes a gated Pod first: a gated Pod is
@@ -819,7 +819,7 @@ PodStopE(j) ==
     /\ UNCHANGED <<wlVars, suspended, stopping, jobDone, parallelism, terminating,
                    schedVars, seen, stale, hist, cqVars,
                    genCurrent, probeLvl, minCount, seenMin, scales, replTarget,
-                   finishing>>
+                   finishing, succeeded>>
 
 \* The Pods of the elastic Job j complete, and the Job gets a terminal
 \* condition. The Job controller deletes the gated Pods.
@@ -833,7 +833,7 @@ JobCompleteE(j) ==
     /\ statusActive' = [statusActive EXCEPT ![j] = 0]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, terminating, schedVars, seen,
                    stale, hist, cqVars,
-                   genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing>>
+                   genCurrent, probeLvl, minCount, seenMin, scales, replTarget, finishing, succeeded>>
 
 -----------------------------------------------------------------------------
 (* Specification                                                           *)
@@ -850,7 +850,7 @@ WorkloadStep(w) ==
           \/ AdmitAfterChecks(w) \/ Preempt(w) \/ ObservePreemption(w)
           \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
           \/ Deactivate(w) \/ Reactivate(w) \/ TriggerDeactivation(w)
-          \/ DeactivateByTarget(w) \/ DeleteWorkload(w)
+          \/ DeactivateByTarget(w) \/ DeleteWorkload(w) \/ SetRequeuedActive(w)
        /\ UNCHANGED elasticVars
 
 \* The steps of the job reconciler and of the Pods of a Job that is not
@@ -1087,14 +1087,15 @@ SlotRec(w) ==
      copyCount |-> copyCount[w], preemptExpected |-> preemptExpected[w],
      checks |-> checks[w], copyChecks |-> copyChecks[w], bo |-> bo[w],
      seen |-> seen[w], stale |-> stale[w], genCurrent |-> genCurrent[w],
-     replTarget |-> replTarget[w], finishing |-> finishing[w]]
+     replTarget |-> replTarget[w], finishing |-> finishing[w],
+     reclaimable |-> reclaimable[w]]
 
 \* The object of a slot that Kueue did not create yet (see Init).
 NewObj ==
     [active |-> TRUE, reserved |-> FALSE, admitted |-> FALSE, evicted |-> FALSE,
      finished |-> FALSE, deleting |-> FALSE, gone |-> FALSE, dt |-> FALSE,
      count |-> 0, admission |-> 0, created |-> FALSE, checks |-> PendingChecks,
-     bo |-> "none"]
+     bo |-> "none", reclaimable |-> 0]
 
 \* The lemmas of one Workload object o (the object in the API server, or
 \* an older object in the informer copy), with AdmissionChecks off: the
@@ -1104,6 +1105,8 @@ ObjLemma(o) ==
     /\ o.reserved <=> o.admission # 0
     /\ o.created <=> o.count # 0
     /\ ~o.created => o = NewObj
+    \* Only a strict eviction sets bo (Controllers!BackoffLemma).
+    /\ o.bo # "none" => o.evicted
 
 \* The lemmas about the object, the scheduler and the queue of one slot. r
 \* is a record like SlotRec(w). It does not read seen, stale and the
@@ -1126,6 +1129,8 @@ SlotObjLemmas(r) ==
     /\ r.queue = "out" => r.inflight \/ r.reserved
     \* The preemptor.
     /\ r.preemptExpected => r.evicted
+    \* The requeue (Controllers!BackoffLemma).
+    /\ r.queue \in {"heap", "nom", "out"} \/ r.cache = "assumed" \/ r.inflight => r.bo = "none"
     \* CacheCoversReservations for one slot.
     /\ r.reserved /\ ~r.finished => r.cache # "none"
 
@@ -1188,6 +1193,9 @@ SlotCopyLemmas(r) ==
     \* QueueHoldsAdmissible for one slot.
     /\ CopyAdmissible(o) /\ o.created /\ ~r.stale /\ ~r.inflight =>
            r.queue \in {"heap", "inadm", "nom"}
+    \* The requeue in the copy (Controllers!BackoffCopyLemma).
+    /\ BackoffStep(c.bo, r.bo)
+    /\ r.queue = "inadm" /\ r.bo # "none" => Parked(c)
 
 \* The lemmas about the copy of the replaced slot that the scheduler keeps
 \* (replTarget) and the finish of the goroutine (finishing). r is a record
