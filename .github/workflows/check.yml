@@ -82,7 +82,7 @@ jobs:
             mode=$INPUT_MODE
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
+          echo "cfgs=$(make -s ci-matrix MODE="$mode" CFGS="$(git ls-files 'tla-plus/*/*reclaim*.cfg' | grep -E '^tla-plus/(Controllers|Lifecycle)/' | xargs)")" >> "$GITHUB_OUTPUT"
 
   tlc:
     name: tlc (${{ matrix.entry.name }})

@@ -463,7 +463,11 @@ Contract == INSTANCE Lifecycle WITH
     parallelism      <- count,
     \* The spec does not track the AdmissionCheck states (the default
     \* CheckNames = {} of Lifecycle): the checks are abstract.
-    checks           <- [x \in Workloads |-> [c \in {} |-> "Pending"]]
+    checks           <- [x \in Workloads |-> [c \in {} |-> "Pending"]],
+    \* The spec has no succeeded Pods (the default ReclaimablePods = FALSE
+    \* of Lifecycle).
+    reclaimable      <- [x \in Workloads |-> 0],
+    succeeded        <- [x \in Workloads |-> 0]
 
 -----------------------------------------------------------------------------
 (* Derived facts                                                           *)

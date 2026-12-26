@@ -33,12 +33,14 @@
 (* configurable).                                                          *)
 (*                                                                         *)
 (* Model limits (each one removes behaviors):                              *)
-(*   - All Pods of a Job complete in one step (JobComplete). So the        *)
-(*     ReclaimablePods gate (Beta, on by default) never applies: the quota *)
-(*     stays charged at the full count until Finished. To model it, the    *)
-(*     spec needs a count of succeeded Pods and a reclaimable count in     *)
-(*     Usage, with a separate Workload write                               *)
-(*     (JobReconciler.reconcileReclaimablePods).                           *)
+(*   - Succeeded Pods and the ReclaimablePods gate (Beta, on by default)   *)
+(*     are in the model only with ReclaimablePods <- ReclaimablePodsOn     *)
+(*     (the reclaim configurations). In the other configurations, all Pods *)
+(*     of a Job complete in one step (JobComplete), and the quota stays    *)
+(*     charged at the full count until Finished. The model has no failed   *)
+(*     Pods that count, no Indexed Jobs, and no completions other than the *)
+(*     count. The elastic Job and a Job with an external controller do not *)
+(*     reclaim Pods.                                                       *)
 (*   - After a Workload deletion, the Job keeps no Workload. In Kueue, the *)
 (*     job reconciler creates a new Workload for the Job after its Pods    *)
 (*     stop (JobReconciler.handleJobWithNoWorkload). The model does not.   *)
@@ -57,8 +59,8 @@
 (*                                                                         *)
 (* Kueue ref: kubernetes-sigs/kueue                                        *)
 (*   e79c27d20973ccf21853e6f220e5789a8e42dab4 (main, 2026-12-23).          *)
-(* Feature gates: the defaults of that ref. ReclaimablePods is on, but the *)
-(* model never reaches it (see the model limits).                          *)
+(* Feature gates: the defaults of that ref. ReclaimablePods is on, but     *)
+(* only the reclaim configurations reach it (see the model limits).        *)
 (* Wiki (background; the code is the truth):                               *)
 (*   https://github.com/reruno/kueue-llm-wiki/blob/main/wiki/              *)
 (*   workload-lifecycle.md                                                 *)
@@ -203,6 +205,16 @@ JobsThatCanEndWithoutRunning == {}
 \* Workload finish (OwnerNotFound).
 DeletableJobs == {}
 
+\* The gate ReclaimablePods (Beta, on by default): the job reconciler writes
+\* the Pods of a running Job that succeeded and are not needed again
+\* (status.reclaimablePods), and Kueue charges the quota without them. With
+\* FALSE (the default here), all Pods of a Job complete in one step
+\* (JobComplete), and the model has no succeeded Pods. A configuration
+\* that checks the gate replaces this operator
+\* (ReclaimablePods <- ReclaimablePodsOn, or
+\* ReclaimablePods <- [Lifecycle] ReclaimablePodsOn in a lower-level spec).
+ReclaimablePods == FALSE
+
 \* The values of the nominal quota that a user or a DynamicQuotaOrchestrator
 \* can set (ChangeQuota). By default, {Quota}: the quota does not change.
 \* A configuration with quota changes replaces this operator
@@ -239,6 +251,9 @@ VARIABLES
                 \* "Retry" or "Rejected" (see Checks). "Pending" also
                 \* stands for an entry that the Workload reconciler did
                 \* not add yet: Kueue treats both as not Ready.
+    reclaimable,\* reclaimable[w]: the count of the PodSet in
+                \* status.reclaimablePods; 0 if the list is empty. Kueue
+                \* does not charge the quota of these Pods.
     \* The Job object j (see Jobs) and its Pods.
     suspended,  \* suspended[j]: spec.suspend of the Job: the Job
                 \* controller stops its Pods. See StopJob.
@@ -252,6 +267,9 @@ VARIABLES
     parallelism,\* parallelism[j]: spec.parallelism of the Job. For a Job
                 \* that is not elastic, it is always the count of its
                 \* Workload.
+    succeeded,  \* succeeded[j]: status.succeeded of the Job: its Pods that
+                \* succeeded. The Job controller does not run them again.
+                \* Always 0 without ReclaimablePods.
     \* The ClusterQueue.
     nominalQuota \* The nominal quota of the ClusterQueue now, in Pods:
                  \* spec.resourceGroups, or status.effectiveQuotas when a
@@ -260,8 +278,8 @@ VARIABLES
                  \* changes (QuotaValues).
 
 wlVars  == <<count, active, reserved, admission, admitted, evicted, finished,
-            deleting, created, replFor, checks>>
-jobVars == <<suspended, running, jobDone, parallelism>>
+            deleting, created, replFor, checks, reclaimable>>
+jobVars == <<suspended, running, jobDone, parallelism, succeeded>>
 vars    == <<wlVars, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
@@ -277,14 +295,21 @@ vars    == <<wlVars, jobVars, nominalQuota>>
 \* Controllers spec models it: open finding deactivation-frees-cache.
 Charged(w) == reserved[w] /\ ~finished[w]
 
+\* The count of w without its reclaimable Pods
+\* (workload.PodSetsCountsAfterReclaim). The scheduler requests quota for
+\* this count.
+CountAfterReclaim(w) == count[w] - Min(reclaimable[w], count[w])
+
 \* The quota that w uses. For a slot of an elastic Job, it is the
 \* admitted count, capped at the current count: a scale-down in place
 \* lowers the charge at once (workload.totalRequestsFromAdmission). For
-\* another Workload, the count never changes, so it is the admission.
+\* another Workload, it is the admission, capped at the count without the
+\* reclaimable Pods: a Pod that succeeded gives back its quota while the
+\* Job runs (ReclaimablePods).
 Charge(w) ==
     IF ~Charged(w) THEN 0
     ELSE IF IsSlice(w) THEN Min(admission[w], count[w])
-    ELSE admission[w]
+    ELSE Min(admission[w], CountAfterReclaim(w))
 
 \* The quota that the Job j uses. The scheduler cache charges only the
 \* covering slot of an elastic Job, not the sum: the Pods belong to the
@@ -336,12 +361,12 @@ JobAdmittedCountWithout(w) ==
 
 \* The quota of the Job j that a scale-down freed while its Pods can
 \* still run: the admitted count above the charge. It is 0 for a Job
-\* that is not elastic.
-ScaleDownFreed(j) == JobAdmittedCount(j) - JobCharge(j)
+\* that is not elastic: the reclaimable Pods of such a Job do not run.
+ScaleDownFreed(j) == IF IsSlice(j) THEN JobAdmittedCount(j) - JobCharge(j) ELSE 0
 
 \* The quota that the ClusterQueue uses, derived from the reservations:
 \* the Workloads that are not slots, plus the charge of each elastic Job.
-Usage == SumOver(admission, {w \in NonSlices : Charged(w)})
+Usage == SumOver([w \in Workloads |-> Charge(w)], NonSlices)
          + SumOver([j \in ElasticJobs |-> JobCharge(j)], ElasticJobs)
 
 \* The Pods that run, over all Jobs.
@@ -370,9 +395,15 @@ MinCount(w) == count[w]
 \* The Pod counts that the scheduler can reserve for w. For a slot of the
 \* elastic Job, any count: the scheduler reserves the count of its copy,
 \* and the job reconciler can change the count after the copy. For another
-\* Workload, the count or, with partial admission, a smaller count down to
-\* MinCount(w).
-ReserveCounts(w) == IF IsSlice(w) THEN 1..MaxCount ELSE MinCount(w)..count[w]
+\* Workload, the count without the reclaimable Pods or, with partial
+\* admission, a smaller count down to MinCount(w). A larger count, up to
+\* the count, is also possible: the scheduler requests the count of its
+\* copy, and the job reconciler can write more reclaimable Pods after the
+\* copy. The charge is then the count without the reclaimable Pods
+\* (Charge).
+ReserveCounts(w) ==
+    IF IsSlice(w) THEN 1..MaxCount
+    ELSE Min(MinCount(w), CountAfterReclaim(w))..count[w]
 
 \* The granted Pod count of the elastic Job j: the admitted count, capped
 \* at the current count, of the latest slot that is Admitted, not
@@ -386,7 +417,10 @@ Granted(j) ==
          IN  Min(admission[a], count[a])
 
 \* The Job controller and Kueue run Pods of the Job j up to this count.
-PodLimit(j) == IF IsSlice(j) THEN Granted(j) ELSE parallelism[j]
+\* The Job controller does not run a Pod again after it succeeded: it runs
+\* at most the completions (the count) less the succeeded Pods.
+PodLimit(j) ==
+    IF IsSlice(j) THEN Granted(j) ELSE Min(parallelism[j], count[j] - succeeded[j])
 
 \* The Job j can get one more active Pod: the Job is not suspended. For a
 \* Job with an external controller, running[j] is the copy of
@@ -572,6 +606,8 @@ Init ==
     /\ running   = [j \in Jobs |-> 0]
     /\ jobDone   = [j \in Jobs |-> FALSE]
     /\ parallelism = [j \in Jobs |-> count[j]]
+    /\ reclaimable = [w \in Workloads |-> 0]
+    /\ succeeded = [j \in Jobs |-> 0]
     /\ nominalQuota = Quota
 
 -----------------------------------------------------------------------------
@@ -609,7 +645,7 @@ Reserve(w) ==
     /\ \E n \in ReserveCounts(w) :
            /\ Fits(w, n)
            /\ SetReservation(w, n)
-    /\ UNCHANGED <<count, active, finished, deleting, created, replFor,
+    /\ UNCHANGED <<count, active, finished, deleting, created, replFor, reclaimable,
                    checks, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
@@ -626,7 +662,7 @@ AdmitAfterChecks(w) ==
     /\ reserved[w] /\ ~admitted[w] /\ ~evicted[w] /\ ~finished[w]
     /\ admitted' = [admitted EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, evicted, finished,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* A component evicts a reserved w for any reason: preemption, PodsReady
 \* timeout, a Retry check, or a stopped queue with HoldAndDrain (only for
@@ -645,7 +681,7 @@ Evict(w) ==
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
-                   deleting, created, replFor, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, jobVars, nominalQuota>>
 
 \* The Workload reconciler evicts an inactive Workload that is not
 \* evicted. It does not examine the reservation: it also sets Evicted on
@@ -657,7 +693,7 @@ EvictInactive(w) ==
     /\ evicted' = [evicted EXCEPT ![w] = TRUE]
     /\ checks'  = [checks  EXCEPT ![w] = ChecksAfterEviction(w)]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, finished,
-                   deleting, created, replFor, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, jobVars, nominalQuota>>
 
 \* The Workload reconciler sets the checks of an inactive Workload that is
 \* already evicted to Pending. It does this when it removes
@@ -669,7 +705,7 @@ ResetChecksOfInactive(w) ==
     /\ checks[w] # PendingChecks
     /\ checks' = [checks EXCEPT ![w] = PendingChecks]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, created, replFor, jobVars,
+                   finished, deleting, created, replFor, reclaimable, jobVars,
                    nominalQuota>>
 
 
@@ -686,7 +722,7 @@ UnreserveOnQueueStop(w) ==
     /\ CanUnreserve(w)
     /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
-                   replFor, checks, jobVars, nominalQuota>>
+                   replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* A user, or Kueue for a DeactivationTarget, sets spec.active=false. A
 \* user can also do it for a finished Workload. Then Kueue does nothing,
@@ -695,14 +731,14 @@ Deactivate(w) ==
     /\ active[w] /\ created[w]
     /\ active' = [active EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<count, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* A user sets spec.active=true again, also for a finished Workload.
 Reactivate(w) ==
     /\ ~active[w] /\ created[w]
     /\ active' = [active EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* The AdmissionCheck states                                               *)
@@ -718,7 +754,7 @@ SetCheckState(w, c, s) ==
     /\ reserved[w] /\ ~finished[w]
     /\ checks' = [checks EXCEPT ![w][c] = s]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, created, replFor, jobVars,
+                   finished, deleting, created, replFor, reclaimable, jobVars,
                    nominalQuota>>
 
 \* A check of w becomes Ready: the step of SetCheckState without a
@@ -740,7 +776,7 @@ ResetRetryChecks(w) ==
     /\ ~reserved[w] /\ evicted[w] /\ ~finished[w]
     /\ checks' = [checks EXCEPT ![w] = PendingChecks]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, deleting, created, replFor, jobVars,
+                   finished, deleting, created, replFor, reclaimable, jobVars,
                    nominalQuota>>
 
 \* The Workload reconciler deactivates w, because a check of w is in the
@@ -763,16 +799,23 @@ TriesToStart(w) ==
     /\ CanStart(w)
     /\ IsSlice(w) => SliceMayStart(w)
 
+\* spec.parallelism of the Job of w, a Workload that is not a slot, after
+\* the start: the admitted count if the Job requests partial admission
+\* (a minCount below the count), else the count. The admitted count is
+\* below the count also without partial admission, when Pods succeeded
+\* before the reservation (ReclaimablePods): then the Job controller runs
+\* only the Pods that did not succeed.
+StartParallelism(w) == IF MinCount(w) < count[w] THEN admission[w] ELSE count[w]
+
 \* The job reconciler unsuspends the Job of an admitted Workload. For a
-\* Job that is not elastic, it also sets spec.parallelism to the admitted
-\* count. The count differs only after a partial admission (Job.
-\* RunWithPodSetsInfo, if the Job requests partial admission).
+\* Job that is not elastic, it also sets spec.parallelism
+\* (StartParallelism, Job.RunWithPodSetsInfo).
 StartJob(w) ==
     /\ TriesToStart(w)
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = FALSE]
     /\ parallelism' = [parallelism EXCEPT ![JobOf(w)] =
-                          IF IsSlice(w) THEN @ ELSE admission[w]]
-    /\ UNCHANGED <<wlVars, running, jobDone, nominalQuota>>
+                          IF IsSlice(w) THEN @ ELSE StartParallelism(w)]
+    /\ UNCHANGED <<wlVars, running, jobDone, succeeded, nominalQuota>>
 
 \* The Job cannot start because of a permanent error: a conflict in
 \* podset.Merge, or the API server rejects the Job as Invalid. The job
@@ -788,7 +831,7 @@ FailToStart(w) ==
     /\ ExternalDrained(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* The job reconciler stops the Job of an evicted, not admitted, or deleted
 \* Workload. It does not stop an elastic Job for a slot that is not
@@ -816,7 +859,7 @@ StopJob(w) ==
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = TRUE]
     /\ parallelism' = [parallelism EXCEPT ![JobOf(w)] =
                           IF IsSlice(w) THEN @ ELSE count[w]]
-    /\ UNCHANGED <<wlVars, running, jobDone, nominalQuota>>
+    /\ UNCHANGED <<wlVars, running, jobDone, succeeded, nominalQuota>>
 
 \* The job reconciler releases the quota of an evicted Workload after the
 \* Job stops. The Workload goes back to the queue. Evicted stays True until
@@ -827,7 +870,7 @@ ReleaseAfterEviction(w) ==
     /\ CanRelease(w)
     /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
-                   replFor, checks,
+                   replFor, reclaimable, checks,
                    jobVars, nominalQuota>>
 
 \* The job reconciler sets Finished on the Workload of a done Job. The
@@ -838,7 +881,7 @@ MarkFinished(w) ==
     /\ jobDone[JobOf(w)] /\ created[w] /\ ~finished[w]
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* A user deletes the Workload. The finalizer keeps the object, so the API
 \* server only sets deletionTimestamp. The Job stays.
@@ -847,7 +890,7 @@ DeleteWorkload(w) ==
     /\ created[w] /\ ~deleting[w] /\ ~finished[w]
     /\ deleting' = [deleting EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   finished, created, replFor, checks, jobVars, nominalQuota>>
+                   finished, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* The job reconciler removes the finalizer of a deleted Workload with a
 \* reservation, and the API server removes the object. The quota is free.
@@ -858,8 +901,38 @@ ReleaseDeleted(w) ==
     /\ CanRemove(w)
     /\ ClearReservation(w)
     /\ UNCHANGED <<count, active, evicted, finished, deleting, created,
-                   replFor, checks,
+                   replFor, reclaimable, checks,
                    jobVars, nominalQuota>>
+
+\* The reclaimable count that the job reconciler computes for the Job of
+\* w, a Workload that is not a slot: the Pods that succeeded, beyond the
+\* Pods that the remaining completions still need. c is the PodSet count of
+\* the Job (min(parallelism, completions)), and the completions are the
+\* count. The count limits the result.
+ReclaimTarget(w) ==
+    LET c   == Min(parallelism[w], count[w])
+        s   == succeeded[w]
+        rem == Max(count[w] - s, 0)
+    IN  IF c > 1 /\ s > 0 /\ rem < c THEN Min(c - rem, count[w]) ELSE 0
+
+\* The Workload webhook allows the new reclaimable count r of w: the count
+\* does not go down, except to 0 for a Workload without a reservation.
+ReclaimWriteAllowed(w, r) == r >= reclaimable[w] \/ (~reserved[w] /\ r = 0)
+
+\* The job reconciler writes the reclaimable count of the Job in the status
+\* of its Workload, in a separate write. It skips a finished or deleted
+\* Workload and a done Job (it examines them first), and an evicted
+\* Workload with a reservation (the webhook would reject a lower count,
+\* and the eviction would not finish).
+UpdateReclaimable(w) ==
+    /\ ReclaimablePods /\ ~IsSlice(w)
+    /\ ~finished[w] /\ ~deleting[w] /\ JobNotDone(w)
+    /\ ~(evicted[w] /\ reserved[w])
+    /\ ReclaimTarget(w) # reclaimable[w]
+    /\ ReclaimWriteAllowed(w, ReclaimTarget(w))
+    /\ reclaimable' = [reclaimable EXCEPT ![w] = ReclaimTarget(w)]
+    /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted, finished,
+                   deleting, created, replFor, checks, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* Actions of the Kubernetes Job controller and the kubelet                *)
@@ -878,7 +951,7 @@ PodStart(j) ==
     /\ PodMayStart(j) /\ ~jobDone[j]
     /\ running[j] < PodLimit(j)
     /\ running' = [running EXCEPT ![j] = @ + 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, nominalQuota>>
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, succeeded, nominalQuota>>
 
 \* The Job controller deletes a Pod of a suspended Job, or a Pod above
 \* spec.parallelism after a scale-down. The Pod leaves status.active when
@@ -888,7 +961,7 @@ PodStop(j) ==
     /\ running[j] > 0
     /\ suspended[j] \/ running[j] > parallelism[j]
     /\ running' = [running EXCEPT ![j] = @ - 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, nominalQuota>>
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, succeeded, nominalQuota>>
 
 \* A Pod of the Job j fails, or an actor deletes it: the kubelet, the
 \* taint manager after a node failure, or Kueue, which evicts the Pods
@@ -900,7 +973,7 @@ PodFail(j) ==
     /\ j \in Jobs
     /\ running[j] > 0
     /\ running' = [running EXCEPT ![j] = @ - 1]
-    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, nominalQuota>>
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, succeeded, nominalQuota>>
 
 \* The Pods of the Job complete, and the Job gets a terminal condition.
 \* The Job controller can also complete a suspended Job: it deletes the
@@ -915,7 +988,21 @@ JobComplete(j) ==
     /\ ~jobDone[j] /\ CanComplete(j)
     /\ jobDone' = [jobDone EXCEPT ![j] = TRUE]
     /\ running' = [running EXCEPT ![j] = 0]
-    /\ UNCHANGED <<wlVars, suspended, parallelism, nominalQuota>>
+    /\ UNCHANGED <<wlVars, suspended, parallelism, succeeded, nominalQuota>>
+
+\* A Pod of the Job j succeeds, and the Job is not complete yet: more
+\* completions are left. The Pod leaves status.active, and
+\* status.succeeded counts it. The last completion is JobComplete. Only
+\* with ReclaimablePods, for a Job that is not elastic and has no external
+\* controller.
+PodSucceeds(j) ==
+    /\ j \in Jobs /\ ReclaimablePods
+    /\ ~IsSlice(j) /\ j \notin ExternalJobs
+    /\ ~jobDone[j] /\ running[j] > 0
+    /\ succeeded[j] + 1 < count[j]
+    /\ running'   = [running   EXCEPT ![j] = @ - 1]
+    /\ succeeded' = [succeeded EXCEPT ![j] = @ + 1]
+    /\ UNCHANGED <<wlVars, suspended, jobDone, parallelism, nominalQuota>>
 
 \* A terminal Job with no active Pods keeps its Workload until the job
 \* reconciler sets Finished or removes a deleted Workload.
@@ -942,7 +1029,7 @@ Scale(j) ==
     /\ j \in Jobs /\ IsSlice(j) /\ ~jobDone[j]
     /\ \E n \in (1..MaxCount) \ {parallelism[j]} :
            parallelism' = [parallelism EXCEPT ![j] = n]
-    /\ UNCHANGED <<wlVars, suspended, running, jobDone, nominalQuota>>
+    /\ UNCHANGED <<wlVars, suspended, running, jobDone, succeeded, nominalQuota>>
 
 \* The slots that a new slot w can replace: a created slot of the Job, or
 \* no slot.
@@ -960,7 +1047,7 @@ CreateSlice(w) ==
     /\ count'   = [count   EXCEPT ![w] = parallelism[j]]
     /\ \E r \in ReplacementTargets(w) : replFor' = [replFor EXCEPT ![w] = r]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, checks, jobVars, nominalQuota>>
+                   deleting, reclaimable, checks, jobVars, nominalQuota>>
 
 \* Kueue changes the count of the slot w in place to spec.parallelism of
 \* its Job (CanResize).
@@ -971,7 +1058,7 @@ ResizeSlice(w) ==
     /\ CanResize(w)
     /\ count' = [count EXCEPT ![w] = parallelism[j]]
     /\ UNCHANGED <<active, reserved, admission, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* After a partial preemption, Kueue lowers the admitted count of the
 \* admitted slot w to n, once the running Pods of the Job are within n.
@@ -991,7 +1078,7 @@ ShrinkAdmission(w, n) ==
     /\ running[JobOf(w)] <= n
     /\ admission' = [admission EXCEPT ![w] = n]
     /\ UNCHANGED <<count, active, reserved, admitted, evicted, finished,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 \* Kueue finishes the slot w, because another slot of the Job took over
 \* (CanRetire). The cache drops the finished slot.
@@ -1000,7 +1087,7 @@ RetireSlice(w) ==
     /\ CanRetire(w)
     /\ finished' = [finished EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, reserved, admission, admitted, evicted,
-                   deleting, created, replFor, checks, jobVars, nominalQuota>>
+                   deleting, created, replFor, reclaimable, checks, jobVars, nominalQuota>>
 
 -----------------------------------------------------------------------------
 (* The quota of the ClusterQueue                                           *)
@@ -1032,6 +1119,7 @@ Terminate == Done /\ UNCHANGED vars
 ProgressStep(w) ==
     \/ Reserve(w) \/ CheckReady(w) \/ AdmitAfterChecks(w)
     \/ StartJob(w) \/ PodStart(w) \/ JobComplete(w) \/ MarkFinished(w)
+    \/ PodSucceeds(w) \/ UpdateReclaimable(w)
 
 \* The events that disrupt a Workload, and their cleanup steps. A check
 \* controller can set any state (Retry, Rejected, and also Pending or
@@ -1087,7 +1175,8 @@ CheckFairness ==
 \* the other slots can start and stop the Job again and again. For the
 \* same reason, the Job controller deletes the Pods of an elastic Job
 \* above spec.parallelism with strong fairness: the user can change
-\* spec.parallelism again and again.
+\* spec.parallelism again and again. UpdateReclaimable is enabled only
+\* with ReclaimablePods and for a Workload that is not a slot.
 CleanupFairness ==
     /\ \A w \in Workloads :
            /\ WF_vars(StopJob(w))
@@ -1096,6 +1185,7 @@ CleanupFairness ==
            /\ WF_vars(MarkFinished(w))
            /\ WF_vars(EvictInactive(w))
            /\ WF_vars(ReleaseDeleted(w))
+           /\ WF_vars(UpdateReclaimable(w))
     /\ \A w \in Slices :
            /\ SF_vars(evicted[w] /\ RetireSlice(w))
            /\ SF_vars(PodStop(w))
@@ -1129,12 +1219,21 @@ SlotVarsTypeOK ==
     \* enumerate the other values.
     /\ \A w \in NonSlices :
            /\ count[w] # 0
-           /\ parallelism[w] \in MinCount(w)..count[w]
+           /\ parallelism[w] \in (IF ReclaimablePods THEN 1 ELSE MinCount(w))..count[w]
            /\ created[w]
            /\ replFor[w] = NoSlice
 
 TypeOK ==
     /\ SlotVarsTypeOK
+    /\ succeeded \in [Jobs -> IF ReclaimablePods THEN 0..MaxCount ELSE {0}]
+    /\ reclaimable \in [Workloads -> IF ReclaimablePods THEN 0..MaxCount ELSE {0}]
+    \* Only a Job that is not elastic has succeeded Pods, at least one
+    \* completion is left, and the reclaimable count is at most the
+    \* succeeded Pods (see ReclaimLemma). This conjunct comes early, so that
+    \* the inductive check does not enumerate the other values.
+    /\ \A w \in Workloads :
+           IF IsSlice(w) THEN reclaimable[w] = 0 /\ succeeded[JobOf(w)] = 0
+           ELSE succeeded[w] < count[w] /\ reclaimable[w] <= succeeded[w]
     /\ active    \in [Workloads -> BOOLEAN]
     /\ reserved  \in [Workloads -> BOOLEAN]
     /\ admission \in [Workloads -> 0..MaxCount]
@@ -1224,6 +1323,20 @@ RunOnlyWithinAdmission ==
     \A j \in Jobs :
         running[j] > 0 => running[j] <= JobAdmittedCount(j)
 
+\* The Pods of a Job that is not elastic run only within the charge of its
+\* Workload: the admitted count without the reclaimable Pods. A Pod that
+\* succeeded gives back its quota, and the Job does not run it again.
+\* Without ReclaimablePods, the charge is the admitted count, so this is
+\* RunOnlyWithinAdmission for such a Job.
+\* Origin: upstream intent: KEP-78 (dynamically reclaiming resources):
+\* "the quota of the Pods that are not needed any more is released"; the
+\* comment of Job.ReclaimablePods ("one whose remaining work still needs
+\* every Pod in the PodSet" has nothing to reclaim), and PR #16111, which
+\* fixed a reclaimable count above the remaining work.
+RunOnlyWithinCharge ==
+    \A j \in Jobs :
+        ~IsSlice(j) /\ running[j] > 0 => running[j] <= Charge(j)
+
 \* A Job runs only for an admitted Workload, or while Kueue stops it after
 \* an eviction.
 \* Origin: upstream intent. For an elastic Job (a slot with a charge that
@@ -1273,8 +1386,19 @@ SliceChainSound ==
 \* (MCLifecycle.broken-inductive-lemma.cfg).
 AdmissionLemma(w) ==
     ~IsSlice(w) =>
-        /\ reserved[w] => admission[w] \in MinCount(w)..count[w]
-        /\ ~suspended[w] /\ ~jobDone[w] => parallelism[w] = admission[w]
+        /\ reserved[w] => admission[w] \in Min(MinCount(w), CountAfterReclaim(w))..count[w]
+        /\ ~suspended[w] /\ ~jobDone[w] => parallelism[w] = StartParallelism(w)
+
+\* The succeeded Pods of a Job that is not elastic: the running and the
+\* succeeded Pods are at most the count. TypeOK has the other facts: at
+\* least one completion is left, and the reclaimable count is at most the
+\* succeeded Pods. Without the lemma, a Job can run all its Pods after one
+\* Pod succeeded, and the reclaimable count of that Pod lowers the charge
+\* below the running Pods (MCLifecycle.broken-inductive-reclaim-lemma.cfg,
+\* RunOnlyWithinCharge in IndBody). j is a Job.
+ReclaimLemma(j) ==
+    ReclaimablePods /\ ~IsSlice(j) /\ j \notin ExternalJobs =>
+        running[j] + succeeded[j] <= count[j]
 
 \* Without it, MarkFinished can finish a Workload whose done Job still has
 \* running Pods (MCLifecycle.broken-inductive-jobdone-lemma.cfg). j is a
@@ -1324,6 +1448,7 @@ UsageBound ==
 IndBody ==
     /\ UsageBound
     /\ RunOnlyWithinAdmission
+    /\ RunOnlyWithinCharge
     /\ RunOnlyWhenAdmitted
     /\ ConditionsConsistent
     /\ SliceChainSound
@@ -1338,6 +1463,7 @@ IndBody ==
     /\ \A j \in Jobs :
         /\ JobDoneLemma(j)
         /\ DrainLemma(j)
+        /\ ReclaimLemma(j)
         /\ IsSlice(j) => ElasticJobLemma(j)
 
 \* An inductive invariant: it holds in Init, and every step from a state
@@ -1462,6 +1588,17 @@ DeactivationFreesQuota == \A w \in Workloads : DeactivationFreesQuotaFor(w)
 \* deleted Workload, reconcileDeletedWorkload).
 DeletionFreesQuotaFor(w) == deleting[w] ~> ~Charged(w)
 DeletionFreesQuota == \A w \in Workloads : DeletionFreesQuotaFor(w)
+
+\* Under FairSpec: when Pods of a running Job succeed, the job reconciler
+\* writes the reclaimable count, unless the quota is free first or the Job
+\* is done. The count can only go up here: ReclaimTarget grows with the
+\* succeeded Pods.
+\* Origin: upstream intent: KEP-78; the job reconciler writes the count in
+\* each reconcile of the Job (reconcileReclaimablePods).
+ReclaimCompletesFor(w) ==
+    Charged(w) /\ reclaimable[w] < ReclaimTarget(w)
+        ~> reclaimable[w] >= ReclaimTarget(w) \/ ~Charged(w) \/ jobDone[w]
+ReclaimCompletes == \A w \in NonSlices : ReclaimCompletesFor(w)
 
 \* Under FairSpec: a Retry check of a reserved, active Workload leads to an
 \* eviction, unless the check controller changes the state first or a

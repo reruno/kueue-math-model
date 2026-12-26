@@ -347,8 +347,8 @@ ones:
 2. A parked Workload of a single Pod stays parked after a reactivation. No prebuilt Workload and no Deployment or
    ReplicaSet owner.
 3. ReclaimablePods: the Succeeded Pods of a running group still use the
-   quota. In Kueue, `reconcileReclaimablePods` frees it. The contract has
-   no reclaimable Pods (limit 1 of `Lifecycle`).
+   quota. In Kueue, `reconcileReclaimablePods` frees it. The contract
+   covers reclaimable Pods for batch Jobs (limit 1 of `Lifecycle`).
 4. The informer lag (`PodLag`) covers the Pods of a group only. The job
    reconciler reads the current Workload. The informer delivers only the
    last version of a Pod. The Pods of a single Pod have no lag. With
@@ -362,11 +362,8 @@ ones:
 
 ## Open questions
 
-1. A contract change for ReclaimablePods: the charge of a Workload would
-   be `admission - reclaimable`, and the scheduler could admit other
-   Workloads in the freed quota. `CapacitySafety` stays true, because a
-   Succeeded Pod does not run. This needs a change of `Lifecycle`, so the
-   spec does not do it now (limit 3).
+1. ReclaimablePods for Pod groups: map the reclaimable count into
+   `Lifecycle` and check that other Workloads can use the quota (limit 3).
 2. A contract change for the Pods after the grace period
    (`PodActivity`): Kueue releases the quota of an evicted group while a
    Pod that is stuck in Terminating still runs. The contract counts the

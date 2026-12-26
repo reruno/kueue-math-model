@@ -115,7 +115,7 @@
 (*      Workload or Deployment owner.                                     *)
 (*   4. ReclaimablePods: the Succeeded Pods of a running group still use   *)
 (*      the quota. In Kueue, reconcileReclaimablePods frees it. The        *)
-(*      contract has no reclaimable Pods (limit 1 of Lifecycle).          *)
+(*      contract models reclaimable Pods for batch Jobs (limit 1).          *)
 (*   5. The informer lag (PodLag): the job reconciler reads the Pods of a  *)
 (*      group from an informer copy (List), and the store finalizedPods    *)
 (*      stops it until it observes its own writes (PendingOps). Limits:   *)
@@ -500,7 +500,11 @@ Contract == INSTANCE Lifecycle
                      \* The spec does not track the AdmissionCheck states
                      \* (the default CheckNames = {} of Lifecycle): the
                      \* checks are abstract.
-                     checks <- [w \in Workloads |-> [c \in {} |-> "Pending"]]
+                     checks <- [w \in Workloads |-> [c \in {} |-> "Pending"]],
+                     \* The spec has no succeeded Pods (the default
+                     \* ReclaimablePods = FALSE of Lifecycle).
+                     reclaimable <- [w \in Workloads |-> 0],
+                     succeeded <- [w \in Workloads |-> 0]
 
 -----------------------------------------------------------------------------
 (* The Pods that the job reconciler keeps                                  *)

@@ -262,6 +262,16 @@
 (*      not separate). The restart configurations have no stop policies,   *)
 (*      deletion, WaitForPodsReady or tracked check states. ElasticJob has *)
 (*      no restart.                                                        *)
+(*  11. ReclaimablePods: only the reclaim configurations turn the gate on  *)
+(*      (ReclaimablePods <- [Lifecycle] ReclaimablePodsOn). A Pod of a     *)
+(*      running Job succeeds (PodSucceeds), and the job reconciler writes  *)
+(*      status.reclaimablePods (UpdateReclaimable). The scheduler and the  *)
+(*      cache use the count without the reclaimable Pods (ReqCount,        *)
+(*      EntryCharge). The model has no partial admission with reclaim, so  *)
+(*      the Job runs at most count - succeeded Pods. The reclaim           *)
+(*      configurations have no AdmissionChecks, stop policies, deletion,   *)
+(*      WaitForPodsReady or restart. The inductive check with reclaim uses *)
+(*      one Workload. ElasticJob has no reclaim.                           *)
 (*                                                                         *)
 (* Deadlock check: in Spec and FairSpec, every state has a successor. For  *)
 (* each w that is not gone, HandleEvent(w) is enabled if stale[w], and     *)
@@ -468,6 +478,8 @@ VARIABLES
     checks,        \* checks[w][c]: the state of the AdmissionCheck c in
                    \* status.admissionChecks (see Lifecycle). The function
                    \* is empty if the model does not track the states.
+    reclaimable,   \* reclaimable[w]: status.reclaimablePods (see
+                   \* Lifecycle). Always 0 without ReclaimablePods.
     \* The Job object j (see Lifecycle!Jobs).
     \* @writes: api batch/Job
     suspended,     \* suspended[j]: spec.suspend of the Job.
@@ -481,6 +493,8 @@ VARIABLES
                    \* controller last wrote it.
     parallelism,   \* parallelism[j]: spec.parallelism of the Job (see
                    \* Lifecycle).
+    succeeded,     \* succeeded[j]: status.succeeded of the Job (see
+                   \* Lifecycle). Always 0 without ReclaimablePods.
     \* The Pods of the Job.
     \* @writes: api core/Pod
     running,       \* running[j]: the active Pods: created and not
@@ -646,9 +660,9 @@ VARIABLES
                    \*   requeueState is not set.
 
 wlVars    == <<count, active, reserved, admission, admitted, evicted, finished,
-              deleting, gone, dt, created, replFor, checks>>
+              deleting, gone, dt, created, replFor, checks, reclaimable>>
 jobVars   == <<suspended, stopping, running, jobDone, statusActive, terminating,
-              parallelism>>
+              parallelism, succeeded>>
 schedVars == <<queue, bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks,
               preemptExpected>>
 mgrVars   == <<restarts, orphan>>
@@ -673,6 +687,11 @@ Contract == INSTANCE Lifecycle WITH nominalQuota <- Quota
 Checks        == Contract!Checks
 CheckStates   == Contract!CheckStates
 TracksChecks  == Contract!TracksChecks
+
+\* The gate ReclaimablePods is in the model (see Lifecycle!ReclaimablePods).
+\* A configuration replaces the operator of Lifecycle:
+\* ReclaimablePods <- [Lifecycle] ReclaimablePodsOn.
+Reclaims == Contract!ReclaimablePods
 PendingChecks == Contract!PendingChecks
 
 \* DeactivationTarget can be set: by a PodsReady timeout
@@ -688,7 +707,8 @@ CopyType ==
      dt: IF DTPossible THEN BOOLEAN ELSE {FALSE},
      count: 0..MaxCount, admission: 0..MaxCount, created: BOOLEAN,
      checks: [Checks -> CheckStates],
-     bo: BoStates]
+     bo: BoStates,
+     reclaimable: IF Reclaims THEN 0..MaxCount ELSE {0}]
 
 \* The copy of the scheduler for one admission patch: DeactivationTarget
 \* and the check states of the copy that the scheduler popped.
@@ -738,7 +758,7 @@ Obj(w) ==
      evicted |-> evicted[w], finished |-> finished[w],
      deleting |-> deleting[w], gone |-> gone[w], dt |-> dt[w],
      count |-> count[w], admission |-> admission[w], created |-> created[w],
-     checks |-> checks[w], bo |-> bo[w]]
+     checks |-> checks[w], bo |-> bo[w], reclaimable |-> reclaimable[w]]
 
 \* The informer delivered the current object of w to the event handler.
 \* Else a write to w is not handled yet: the event handler gets the update
@@ -806,14 +826,26 @@ UserWrite(w) == created[w] /\ ~gone[w]
 -----------------------------------------------------------------------------
 (* The scheduler cache and the queue                                       *)
 
-\* The usage of the cache entry of w (workload.Info.ResourceUsage). For a
-\* Workload that is not a slot, the count never changes, so it is the
-\* count. For a slot, the assumed entry has the count of the popped copy.
-\* An entry of the event handler has the admission of seen, capped at its
-\* count (totalRequestsFromAdmission).
+\* The Pod count that the scheduler requests for the copy c: the count
+\* without the reclaimable Pods (totalRequestsFromPodSets).
+\* @code: pkg/workload.PodSetsCountsAfterReclaim
+ReqCount(c) == c.count - Min(c.reclaimable, c.count)
+
+\* The usage of the cache entry of w (workload.Info.ResourceUsage). The
+\* assumed entry has the count of the popped copy. An entry of the event
+\* handler has the admission of seen, capped at its count: for a slot,
+\* the count of the slot; for another Workload, the count without the
+\* reclaimable Pods (totalRequestsFromAdmission). For a Workload that is
+\* not a slot, the admission is never below that count: the scheduler
+\* reserved the requested count of an older copy, and the reclaimable
+\* count only grows here (Controllers has no partial admission). So the
+\* charge is that count. Without ReclaimablePods, the count of the copy
+\* of such a Workload is its count, so both entries charge the count.
 \* @code: pkg/workload.totalRequestsFromAdmission
 EntryCharge(w) ==
-    IF ~IsSlice(w) THEN count[w]
+    IF ~IsSlice(w)
+    THEN IF Reclaims /\ cache[w] = "assumed" THEN copyCount[w]
+         ELSE count[w] - Min(seen[w].reclaimable, count[w])
     ELSE IF cache[w] = "assumed" THEN copyCount[w]
     ELSE Min(seen[w].admission, seen[w].count)
 
@@ -848,10 +880,10 @@ CacheUsage == SumOver(CacheCharge, Workloads)
 \* @code: pkg/scheduler/flavorassigner.Assignment.append
 ReplacedCredit(w) == IF replFor[w] = NoSlice THEN 0 ELSE CacheCharge[replFor[w]]
 
-\* The free quota in the cache covers the count of the copy of w, less the
-\* charge of the slot that w replaces.
+\* The free quota in the cache covers the requested count of the copy of
+\* w, less the charge of the slot that w replaces.
 \* @code: pkg/scheduler/flavorassigner.FlavorAssigner.AssignFlavors
-QuotaFitsSnapshot(w) == CacheUsage - ReplacedCredit(w) + seen[w].count <= Quota
+QuotaFitsSnapshot(w) == CacheUsage - ReplacedCredit(w) + ReqCount(seen[w]) <= Quota
 
 \* The capacity of the only Ready hostname in the TAS copy check.
 \* Zero keeps TAS outside the scope of the other configurations.
@@ -941,11 +973,18 @@ RequeueFindsCQ(w) == ~LQStopped(w)
 \* reservation and a lower count. The earlier cases of handleUpdate take
 \* the finished, inactive and back-to-pending updates. The other trigger
 \* of shouldRequeueInadmissibleWorkloads, a change of reclaimablePods, is
-\* out of scope (the model has no reclaimable Pods).
+\* ReclaimRequeues.
 \* @code: pkg/controller/core.shouldRequeueInadmissibleWorkloads
 \* @code: pkg/workloadslicing.ScaledDown
 ScaledDownWhileReserved(w) ==
     CopyCharged(seen[w]) /\ Delivered(w).reserved /\ Delivered(w).count < seen[w].count
+
+\* The update of an admitted Workload changes the reclaimable count, so the
+\* quota of the Pods that succeeded is free: the event handler moves the
+\* inadmissible Workloads back to the heap. n is the new copy.
+\* @code: pkg/controller/core.shouldRequeueInadmissibleWorkloads
+ReclaimRequeues(w, n) ==
+    seen[w].admitted /\ n.admitted /\ seen[w].reclaimable # n.reclaimable
 
 \* The event of w makes the queue move the inadmissible Workloads back to
 \* the heap: w is deleted, finished or inactive, w goes back to pending,
@@ -970,6 +1009,7 @@ RequeuesInadmissible(w) ==
     /\ \/ n.gone \/ n.finished \/ ~n.active
        \/ CopyCharged(seen[w]) /\ CopyPending(n)
        \/ ScaledDownWhileReserved(w)
+       \/ ReclaimRequeues(w, n)
 
 \* The scheduling hash of w in the copy c (SchedulingEquivalenceHashing,
 \* Beta, on by default). The hash has the priority, the Pod template, the
@@ -979,8 +1019,9 @@ RequeuesInadmissible(w) ==
 \* the one resource. So two Workloads with the same count have the same
 \* hash, except a slot with replacement-for. With different counts, the
 \* hashes differ: the configurations with counts 1..2 check both cases.
+\* The count is the count without the reclaimable Pods (effectiveCount).
 \* @code: pkg/workload.computeSchedulingHash
-Hash(c, w) == <<c.count, replFor[w]>>
+Hash(c, w) == <<ReqCount(c), replFor[w]>>
 
 \* All hashes.
 Hashes == (0..MaxCount) \X (Workloads \cup {NoSlice})
@@ -1010,8 +1051,9 @@ InadmissibleStays(w, n) == TRUE
 \* and whose hash a NoFit moved to the inadmissible list (bulkMoved), goes
 \* to the inadmissible list (BestEffortFIFO). A Workload whose backoff
 \* did not end (Parked) goes to the inadmissible list, if it is not in
-\* the heap. A change of the backoff (requeueState, Requeued) takes a
-\* Workload out of the inadmissible list (admissibilityStatusChanged).
+\* the heap. A change of the backoff (requeueState, Requeued) or of the
+\* reclaimable count takes a Workload out of the inadmissible list
+\* (admissibilityStatusChanged).
 \* @code: pkg/controller/core.WorkloadReconciler.handleUpdate
 \* @code: pkg/cache/queue.ClusterQueue.PushOrUpdate
 \* Note: PushOrUpdate examines HasInflight, admissibilityStatusChanged,
@@ -1025,6 +1067,7 @@ QueueAfterEvent(w) ==
     ELSE IF queue[w] = "out" THEN "out"
     ELSE IF queue[w] = "inadm" /\ CopyPending(seen[w])
             /\ seen[w].evicted = n.evicted /\ seen[w].bo = n.bo
+            /\ seen[w].reclaimable = n.reclaimable
             /\ InadmissibleStays(w, n) THEN "inadm"
     ELSE IF queue[w] # "heap" /\ Parked(n) THEN "inadm"
     ELSE IF queue[w] # "heap" /\ Hash(n, w) \in bulkMoved THEN "inadm"
@@ -1426,7 +1469,9 @@ Init ==
     /\ created      = [w \in Workloads |-> Contract!CreatedAtStart(w)]
     /\ replFor      = [w \in Workloads |-> NoSlice]
     /\ checks       = [w \in Workloads |-> PendingChecks]
-    \* Before seen: Obj(w) reads bo.
+    /\ reclaimable  = [w \in Workloads |-> 0]
+    /\ succeeded    = [j \in Jobs |-> 0]
+    \* Before seen: Obj(w) reads bo and reclaimable.
     /\ bo           = [w \in Workloads |-> "none"]
     /\ rqCount      = [w \in Workloads |-> 0]
     /\ suspended    = [j \in Jobs |-> TRUE]
@@ -1484,7 +1529,7 @@ PopAs(w, n) ==
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/cache/queue.Manager.heads
 \* Note: the guard HeadOfActiveCQ has the other functions.
-Pop(w) == NominationHead(w) /\ FitsSnapshot(w) /\ PopAs(w, seen[w].count)
+Pop(w) == NominationHead(w) /\ FitsSnapshot(w) /\ PopAs(w, ReqCount(seen[w]))
 
 \* The scheduler assumes the popped w in the cache, if the cache accepts it
 \* (CQAcceptsAssume). It starts the admission patch in a goroutine. The
@@ -1573,7 +1618,7 @@ WriteNotNominated(w) ==
             /\ finished'  = [finished  EXCEPT ![w] = seen[w].finished]
             /\ dt'        = [dt        EXCEPT ![w] = NoFitDT(w)]
             /\ checks'    = [checks    EXCEPT ![w] = NoFitChecks(w)]
-            /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
+            /\ UNCHANGED <<count, active, created, replFor, deleting, gone, reclaimable>>
     /\ UNCHANGED <<jobVars, cache, inflight, older, copyDT, copyCount, copyChecks, preemptExpected, seen, cqVars>>
     /\ MarkWrite(w)
 
@@ -1678,7 +1723,7 @@ WriteReservationOf(w, n, pc) ==
     /\ finished'  = [finished  EXCEPT ![w] = FALSE]
     /\ dt'        = [dt        EXCEPT ![w] = pc.dt]
     /\ checks'    = [checks    EXCEPT ![w] = ck]
-    /\ UNCHANGED <<count, active, created, replFor, deleting, gone>>
+    /\ UNCHANGED <<count, active, created, replFor, deleting, gone, reclaimable>>
 
 \* The reservation write from the copy of the last pop (copyCount,
 \* copyDT, copyChecks).
@@ -1876,7 +1921,7 @@ Preempt(w) ==
     /\ bo'        = [bo        EXCEPT ![w] = PreemptBo(w)]
     /\ UNCHANGED <<count, active, created, replFor, deleting, gone, jobVars, queue,
                    bulkMoved, cache, inflight, older, copyDT, copyCount, copyChecks, seen,
-                   cqObj, cqMem, lqStop, cqStop, mgrVars, rqCount>>
+                   cqObj, cqMem, lqStop, cqStop, mgrVars, rqCount, reclaimable>>
     /\ MarkWrite(w)
 
 \* The preemptor selects w as a target again, and the cache copy of w is
@@ -2087,7 +2132,7 @@ AdmitAfterChecks(w) ==
     /\ StrictWrite(w)
     /\ admitted' = [admitted EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, evicted, finished,
-                   deleting, gone, dt, checks, jobVars, schedVars, seen, cqVars>>
+                   deleting, gone, dt, checks, jobVars, schedVars, seen, cqVars, reclaimable>>
     /\ MarkWrite(w)
 
 \* The strict eviction of w (Lifecycle!Evict). The release after it writes
@@ -2101,7 +2146,7 @@ EvictFor(w, r) ==
     /\ StrictWrite(w)
     /\ bo' = [bo EXCEPT ![w] = r]
     /\ UNCHANGED <<gone, dt, stopping, statusActive, terminating, schedVars, seen, cqObj, cqMem,
-                   lqStop, cqStop, mgrVars, rqCount>>
+                   lqStop, cqStop, mgrVars, rqCount, succeeded>>
     /\ MarkWrite(w)
 
 \* A component evicts w with a strict write, for any reason of
@@ -2234,7 +2279,7 @@ UnreserveOnQueueStop(w) ==
     /\ bo' = [bo EXCEPT ![w] = IF @ = "wait" THEN @ ELSE "none"]
     /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, gone, dt,
                    checks, jobVars, schedVars, seen, cqObj, cqMem, lqStop, cqStop, mgrVars,
-                   rqCount>>
+                   rqCount, reclaimable>>
     /\ MarkWrite(w)
 
 \* status.requeueState of w is set. After the backoff, requeueAt is not
@@ -2279,7 +2324,7 @@ EvictInactive(w) ==
                      IF (reserved[w] /\ (~evicted[w] \/ dt[w])) \/ @ = "wait" THEN "off" ELSE @]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, finished,
                    deleting, gone, jobVars, schedVars, seen, cqObj, cqMem, lqStop, cqStop,
-                   mgrVars>>
+                   mgrVars, reclaimable>>
     /\ MarkWrite(w)
 
 \* The controller of the AdmissionCheck c sets the state s of c in the
@@ -2294,6 +2339,24 @@ EvictInactive(w) ==
 \* @code: pkg/workload/patching.SetAdmissionCheckState
 SetCheckState(w, c, s) ==
     /\ Contract!SetCheckState(w, c, s)
+    /\ StrictWrite(w)
+    /\ UNCHANGED codeVars
+    /\ MarkWrite(w)
+
+\* The job reconciler writes the reclaimable count of the Job in the
+\* status of the Workload (Lifecycle!UpdateReclaimable). It is a strict
+\* write of its own field manager. It comes after the checks of a finished
+\* Workload, a deleted Workload and a done Job, and before the other steps
+\* of the job reconciler, which run in the next reconcile.
+\* @code: pkg/controller/jobframework.JobReconciler.reconcileReclaimablePods
+\* @code: pkg/controller/jobs/job.Job.ReclaimablePods
+\* @code: pkg/workload.LimitReclaimablePodsToPodSetSizes
+\* @code: pkg/workload.UpdateReclaimablePods
+\* Note: UpdateReclaimablePods calls PatchStatus with the default options
+\*       (strict). The Workload webhook (validateReclaimablePodsUpdate)
+\*       rejects a lower count while the Workload has a reservation.
+UpdateReclaimable(w) ==
+    /\ Contract!UpdateReclaimable(w)
     /\ StrictWrite(w)
     /\ UNCHANGED codeVars
     /\ MarkWrite(w)
@@ -2355,7 +2418,7 @@ TargetOnReject(w) ==
     /\ StrictWrite(w)
     /\ dt' = [dt EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, evicted,
-                   finished, deleting, gone, checks, jobVars, schedVars, seen, cqVars>>
+                   finished, deleting, gone, checks, jobVars, schedVars, seen, cqVars, reclaimable>>
     /\ MarkWrite(w)
 
 \* @env: user: the user sets spec.active=false. Kueue sets it only for a
@@ -2398,7 +2461,7 @@ TriggerDeactivation(w) ==
     /\ StrictWrite(w)
     /\ dt' = [dt EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, reserved, admission, admitted, evicted,
-                   finished, deleting, gone, checks, jobVars, schedVars, seen, cqVars>>
+                   finished, deleting, gone, checks, jobVars, schedVars, seen, cqVars, reclaimable>>
     /\ MarkWrite(w)
 
 \* With WaitForPodsReady and a requeue count under backoffLimitCount: the
@@ -2422,7 +2485,7 @@ TimeoutEvict(w) ==
     /\ rqCount' = [rqCount EXCEPT ![w] = @ + 1]
     /\ bo'      = [bo      EXCEPT ![w] = "wait"]
     /\ UNCHANGED <<gone, dt, stopping, statusActive, terminating, schedVars, seen, cqObj, cqMem,
-                   lqStop, cqStop, mgrVars>>
+                   lqStop, cqStop, mgrVars, succeeded>>
     /\ MarkWrite(w)
 
 \* The Workload reconciler acts on the backoff and on Requeued=False of an
@@ -2583,7 +2646,7 @@ StartJob(w) ==
     /\ IsSuspended(JobOf(w)) /\ ~jobDone[JobOf(w)] /\ ~finished[w]
     /\ c.admitted /\ ~c.evicted /\ ~c.deleting /\ ~c.finished
     /\ suspended' = [suspended EXCEPT ![JobOf(w)] = FALSE]
-    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale, hist>>
+    /\ UNCHANGED <<wlVars, running, jobDone, parallelism, codeVars, stale, hist, succeeded>>
 
 \* The Job cannot start because of a permanent error. The job reconciler
 \* sets Finished. The event handler then removes w from the cache and
@@ -2631,7 +2694,7 @@ StopJob(w) ==
     /\ suspended' = [suspended EXCEPT ![j] = TRUE]
     /\ stopping'  = [stopping  EXCEPT ![j] = RestoreFails(j)]
     /\ UNCHANGED <<wlVars, running, jobDone, parallelism, statusActive, terminating,
-                   gone, dt, schedVars, seen, cqVars, stale, hist>>
+                   gone, dt, schedVars, seen, cqVars, stale, hist, succeeded>>
 
 \* The job reconciler releases the quota of an evicted Workload when it
 \* sees the Job as stopped. For a deleted Workload, the job reconciler
@@ -2649,7 +2712,7 @@ ReleaseAfterEviction(w) ==
     /\ StrictWrite(w)
     /\ Contract!ClearReservation(w)
     /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, gone, dt,
-                   checks, jobVars, schedVars, seen, cqVars>>
+                   checks, jobVars, schedVars, seen, cqVars, reclaimable>>
     /\ MarkWrite(w)
 
 \* The job reconciler removes the finalizer of a deleted Workload. The API
@@ -2667,7 +2730,7 @@ ReleaseDeleted(w) ==
     /\ Contract!ClearReservation(w)
     /\ gone' = [gone EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<count, active, created, replFor, evicted, finished, deleting, dt, checks,
-                   jobVars, schedVars, seen, cqVars>>
+                   jobVars, schedVars, seen, cqVars, reclaimable>>
     /\ MarkWrite(w)
 
 \* For a deleted Workload, the job reconciler takes the branch of
@@ -2734,16 +2797,17 @@ HandleCQDelete ==
 (* Actions of the Kubernetes Job controller and the kubelet                *)
 
 \* The Job controller creates a Pod, and the Pod runs. Terminating Pods of
-\* an earlier run do not stop it (the default podReplacementPolicy).
+\* an earlier run do not stop it (the default podReplacementPolicy). It
+\* runs at most the completions (the count) less the succeeded Pods.
 \* @env: kubernetes: the Job controller creates a Pod
 \*       (Controller.manageJob, CreatePodsWithGenerateName).
 PodStart(w) ==
     /\ ~suspended[w] /\ ~jobDone[w]
-    /\ running[w] < count[w]
+    /\ running[w] < count[w] - succeeded[w]
     /\ running'      = [running      EXCEPT ![w] = @ + 1]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] + 1)]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, jobDone, terminating, schedVars, seen, stale,
-                   hist, cqVars>>
+                   hist, cqVars, succeeded>>
 
 \* The Job controller deletes a Pod of a suspended Job. It reads
 \* spec.suspend, so it also deletes the Pods of a Job with the stopping
@@ -2758,7 +2822,18 @@ PodStop(w) ==
                           IF TerminatingPods THEN @ + 1 ELSE @]
     /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] - 1)]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, jobDone, schedVars, seen, stale, hist,
-                   cqVars>>
+                   cqVars, succeeded>>
+
+\* A Pod of the Job succeeds, and more completions are left
+\* (Lifecycle!PodSucceeds). The Pod is not active, and it does not
+\* terminate: it is done.
+\* @env: kubernetes: a Pod of the Job succeeds, and the Job controller
+\*       counts it in status.succeeded (Controller.syncJob,
+\*       trackJobStatusAndRemoveFinalizers).
+PodSucceeds(w) ==
+    /\ Contract!PodSucceeds(w)
+    /\ statusActive' = [statusActive EXCEPT ![w] = StatusAfter(w, running[w] - 1)]
+    /\ UNCHANGED <<gone, dt, stopping, terminating, schedVars, seen, stale, hist, cqVars>>
 
 \* A terminating Pod is gone. In TLC runs with TerminatingPods, the count
 \* has no upper bound: a Job can run and stop again while old Pods
@@ -2768,7 +2843,7 @@ PodGone(w) ==
     /\ terminating[w] > 0
     /\ terminating' = [terminating EXCEPT ![w] = @ - 1]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, running, jobDone, statusActive,
-                   schedVars, seen, stale, hist, cqVars>>
+                   schedVars, seen, stale, hist, cqVars, succeeded>>
 
 \* The Job controller writes status.active from the Pods.
 \* @env: kubernetes: the Job controller writes status.active
@@ -2778,7 +2853,7 @@ SyncJobStatus(w) ==
     /\ statusActive[w] # running[w]
     /\ statusActive' = [statusActive EXCEPT ![w] = running[w]]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, running, jobDone, terminating,
-                   schedVars, seen, stale, hist, cqVars>>
+                   schedVars, seen, stale, hist, cqVars, succeeded>>
 
 \* The Pods of the Job complete. The Job controller writes the terminal
 \* condition and status.active = 0 in one status write. It adds the
@@ -2794,7 +2869,7 @@ JobComplete(w) ==
     /\ running'      = [running      EXCEPT ![w] = 0]
     /\ statusActive' = [statusActive EXCEPT ![w] = 0]
     /\ UNCHANGED <<wlVars, suspended, stopping, parallelism, terminating, schedVars, seen, stale, hist,
-                   cqVars>>
+                   cqVars, succeeded>>
 
 -----------------------------------------------------------------------------
 (* The restart of the Kueue manager, and the change of the leader          *)
@@ -2971,6 +3046,7 @@ ProgressStep(w) ==
     \/ Pop(w) \/ Assume(w) \/ DropAccounted(w) \/ RejectNoFit(w) \/ RejectFailedChecks(w)
     \/ PatchSucceeds(w) \/ HandleEvent(w) \/ CheckReady(w) \/ AdmitAfterChecks(w) \/ StartJob(w) \/ PodStart(w)
     \/ SyncJobStatus(w) \/ JobComplete(w) \/ MarkFinished(w)
+    \/ PodSucceeds(w) \/ UpdateReclaimable(w)
 
 \* The events that disrupt a Workload, and their cleanup steps.
 DisruptionStep(w) ==
@@ -3031,6 +3107,7 @@ ExtensionFairness ==
            /\ WF_vars(ReconcileDeletedCQ)
            /\ WF_vars(HandleCQDelete)
     /\ \A w \in Workloads : SF_vars(RequeueStep(w))
+    /\ Reclaims => \A w \in Workloads : SF_vars(UpdateReclaimable(w))
 
 \* Fairness: the controllers keep working, as in Lifecycle!CleanupFairness.
 \* The steps that write the Workload get strong fairness: other writes to
@@ -3094,6 +3171,7 @@ ContractSliceChainSound         == Contract!SliceChainSound
 ContractSafeRetirement          == Contract!SafeRetirement
 ContractAdmittedOnlyWhenChecksReady == Contract!AdmittedOnlyWhenChecksReady
 ContractEvictionResetsChecks    == Contract!EvictionResetsChecks
+ContractRunOnlyWithinCharge     == Contract!RunOnlyWithinCharge
 
 -----------------------------------------------------------------------------
 (* Invariants of the controllers                                           *)
@@ -3110,6 +3188,8 @@ TypeOK ==
     /\ gone         \in [Workloads -> IF WorkloadDeletion THEN BOOLEAN ELSE {FALSE}]
     /\ dt           \in [Workloads -> IF DTPossible THEN BOOLEAN ELSE {FALSE}]
     /\ checks       \in [Workloads -> [Checks -> CheckStates]]
+    /\ reclaimable  \in [Workloads -> IF Reclaims THEN 0..MaxCount ELSE {0}]
+    /\ succeeded    \in [Jobs -> IF Reclaims THEN 0..MaxCount ELSE {0}]
     /\ suspended    \in [Jobs -> BOOLEAN]
     /\ stopping     \in [Jobs -> IF StopWaitsForPods THEN BOOLEAN ELSE {FALSE}]
     /\ running      \in [Jobs -> 0..MaxCount]
@@ -3247,6 +3327,8 @@ Local(w) ==
      copyDT |-> copyDT[w], preemptExpected |-> preemptExpected[w],
      checks |-> checks[w], copyChecks |-> copyChecks[w],
      bo |-> bo[w], rqCount |-> rqCount[w],
+     reclaimable |-> reclaimable[w], succeeded |-> succeeded[w],
+     copyCount |-> copyCount[w],
      seen |-> seen[w], stale |-> stale[w]]
 
 \* The object of a record r like Local(w), as Obj(w).
@@ -3255,7 +3337,7 @@ RecObj(r) ==
      evicted |-> r.evicted, finished |-> r.finished, deleting |-> r.deleting,
      gone |-> r.gone, dt |-> r.dt, count |-> r.count,
      admission |-> r.admission, created |-> r.created, checks |-> r.checks,
-     bo |-> r.bo]
+     bo |-> r.bo, reclaimable |-> r.reclaimable]
 
 \* The lemma "the cache charges every Workload whose informer copy has a
 \* reservation" for one Workload. r is a record like Local(w). With the
@@ -3271,6 +3353,21 @@ CacheLemma(r) ==
 \* MCControllers.broken-inductive-stopping-lemma.cfg can remove it.
 StoppingLemma(r) == r.suspended /\ r.running > 0 => r.evicted \/ r.deleting
 
+\* The lemmas about the succeeded Pods of one Workload (Lifecycle!
+\* ReclaimLemma), and about the count of the copy of the scheduler: it is
+\* the requested count of an older copy, and the reclaimable count only
+\* grows. An assumed Workload with a reservation has the count of the
+\* copy (the patch committed). r is a record like Local(w). It is a
+\* separate operator, so that MCControllers.broken-inductive-reclaim-lemma.cfg
+\* can remove it.
+ReclaimLemma(r) ==
+    Reclaims =>
+        /\ r.reclaimable <= r.succeeded
+        /\ r.running + r.succeeded <= r.count
+        /\ r.succeeded < r.count
+        /\ r.copyCount \in ReqCount(r)..r.count
+        /\ r.cache = "assumed" /\ r.reserved => r.admission = r.copyCount
+
 \* The other lemmas about one Workload. r is a record like Local(w).
 LocalLemmas(r) ==
     LET charged == CopyCharged(r)
@@ -3282,7 +3379,7 @@ LocalLemmas(r) ==
     \* JobStatusLag to FALSE. StoppingLemma is a separate operator.
     /\ r.admitted => r.reserved
     /\ r.reserved <=> r.admission # 0
-    /\ r.reserved => r.admission = r.count
+    /\ r.reserved => r.admission \in ReqCount(r)..r.count
     /\ ~r.admitted /\ ~r.finished =>
            /\ r.running = 0
            /\ r.suspended \/ r.jobDone
@@ -3317,6 +3414,7 @@ LocalLemmas(r) ==
     /\ r.queue \in {"heap", "inadm"} => pending \/ (charged /\ r.cache # "none")
     \* The preemptor.
     /\ r.preemptExpected => r.evicted
+    /\ ReclaimLemma(r)
 
 \* The lemmas about the requeue of one Workload (bo). r is a record like
 \* Local(w). Only a strict eviction sets bo to a value other than "none"
@@ -3351,12 +3449,14 @@ BackoffStep(a, b) ==
 \* keeps "wait". So the copy is at most one strict write behind the
 \* object. The queue holds the copy, so a Workload with Requeued=False in
 \* the inadmissible list has a copy with Requeued=False. An eviction
-\* that sets Requeued=False starts from a reserved copy.
+\* that sets Requeued=False starts from a reserved copy. The queue moves
+\* a parked copy to the heap only after it observes Requeued=True.
 BackoffCopyLemma(r) ==
     /\ BackoffStep(r.seen.bo, r.bo)
     /\ r.seen.bo = "none" /\ r.bo # "none" => r.seen.reserved
     /\ r.seen.bo # "none" => r.seen.evicted
     /\ r.queue = "inadm" /\ r.bo # "none" => Parked(r.seen)
+    /\ r.queue = "heap" => ~Parked(r.seen)
 
 \* The lemmas about the informer copy seen of one Workload. r is a record
 \* like Local(w). seen is the object that the event handler last handled.
@@ -3368,7 +3468,10 @@ CopyLemmas(r) ==
     /\ ~r.stale => r.seen = RecObj(r)
     \* Without an elastic Job, count and created never change.
     /\ r.seen.count = r.count /\ r.seen.created
-    /\ r.seen.admission = IF r.seen.reserved THEN r.count ELSE 0
+    /\ r.seen.reserved => r.seen.admission \in ReqCount(r.seen)..r.count
+    /\ ~r.seen.reserved => r.seen.admission = 0
+    /\ r.seen.reclaimable <= r.reclaimable
+    /\ Reclaims => r.copyCount \in ReqCount(r.seen)..r.count
     /\ r.seen.gone => r.gone
     /\ r.seen.deleting => r.deleting
     /\ r.seen.finished => /\ r.finished /\ r.cache = "none" /\ ~r.inflight
@@ -3430,8 +3533,14 @@ LocalInv(r) == ObjInv(r) /\ ChecksLemma(r) /\ CopyLemmas(r) /\ CacheLemma(r) /\ 
 \* move, so it does not keep the hash. Before 2026-12-24, the lemma also
 \* accepted the hash of any Workload with a cache entry: the inductive
 \* start states were 1.8 times more (docs/check-performance.md, step 8).
+\* A holder has a copy with Requeued not False: the scheduler popped it
+\* from the heap, so it had Requeued not False (BackoffLemma), and only
+\* the eviction of a reserved Workload sets Requeued=False. A Workload with
+\* Requeued=False leaves the list without a move, when Requeued becomes
+\* True (QueueAfterEvent), so it must not keep a hash.
 BulkHolders ==
-    {v \in Workloads : (queue[v] = "inadm" \/ deleting[v]) /\ cache[v] = "none"}
+    {v \in Workloads : (queue[v] = "inadm" \/ deleting[v]) /\ cache[v] = "none"
+                       /\ ~Parked(seen[v])}
 
 \* Each hash in the bulk-move map is the hash of a Workload of
 \* BulkHolders: every other step that takes the last such Workload out of
@@ -3440,7 +3549,16 @@ BulkHolders ==
 \* With the stop policies, the stop of the LocalQueue removes its
 \* Workloads from the ClusterQueue, but keeps their hashes in the map
 \* (DeleteFromLocalQueue), so the lemma does not apply.
-BulkLemma == TracksStop \/ bulkMoved \subseteq {Hash(seen[v], v) : v \in BulkHolders}
+\* With ReclaimablePods, the hash of a Workload changes when the
+\* reclaimable count grows. The event handler then moves the Workload
+\* from the inadmissible list to the heap (admissibilityStatusChanged),
+\* and the map keeps its old hash: only the bulk move clears the map
+\* (queueInadmissibleWorkloads). So the map can also hold any hash of a
+\* Workload that is not a slot (StaleHashes).
+StaleHashes == IF Reclaims THEN {<<n, NoSlice>> : n \in 1..MaxCount} ELSE {}
+
+BulkLemma ==
+    TracksStop \/ bulkMoved \subseteq {Hash(seen[v], v) : v \in BulkHolders} \cup StaleHashes
 
 \* At most one admission patch of each Workload is in flight: the
 \* scheduler pops w again only after the event or the patch result
@@ -3458,7 +3576,7 @@ IndInvGlobal ==
     \* its own). Then the new variables of the slots have one value.
     /\ \A w \in Workloads :
            /\ created[w] /\ replFor[w] = NoSlice /\ parallelism[w] = count[w]
-           /\ copyCount[w] = count[w]
+           /\ ~Reclaims => copyCount[w] = count[w]
     /\ AtMostOnePatchInFlight
     /\ SnapshotQuotaSafety
     /\ SnapshotTopologySafety
@@ -3473,8 +3591,9 @@ IndInvGlobal ==
     /\ NoReservationInDeletedCQ
     /\ \A v, u \in Workloads : queue[v] = "nom" /\ queue[u] = "nom" => v = u
     \* Pop checks the quota in the snapshot. Until Assume, no step adds
-    \* usage to the cache.
-    /\ \A v \in Workloads : queue[v] = "nom" => FitsSnapshot(v)
+    \* usage to the cache. Assume adds the count of the copy.
+    /\ \A v \in Workloads :
+           queue[v] = "nom" => CacheUsage - ReplacedCredit(v) + copyCount[v] <= Quota
     /\ BulkLemma
     \* The informer keeps older objects only while the copy is stale.
     /\ \A v \in Workloads : hist[v] # <<>> => stale[v]

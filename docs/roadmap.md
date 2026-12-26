@@ -12,7 +12,7 @@ the level below it.
 | Level | Spec | Question | State |
 |---|---|---|---|
 | 1. Contract | `tla-plus/Lifecycle/` | What must Kueue guarantee for every Workload? | Done. |
-| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 21 open findings, 10 model limits. |
+| 2. Controllers | `tla-plus/Controllers/` | Does the real architecture keep the contract, with stale caches and separate writes? | In progress: 21 open findings, 11 model limits. |
 | 3. Features | `tla-plus/ElasticJob/`, then the others | Does the feature keep the contract and its own rules? | In progress: elastic jobs and the partial scale-up, 8 open findings (E1 to E4, E6 to E9), 9 model limits. |
 | 3. Features | `tla-plus/Scheduler/` | Does the quota decision of the scheduler keep the quota of the Cohort, the limits and the contract? | In progress: 1 open finding (S1), 6 model limits (`docs/scheduler.md`). |
 | 3. Features | `tla-plus/Preemption/` | Does the preemptor evict only what the policies allow, without a loop, also when priorities change, and keep the contract? | In progress: 4 open findings (S1, the same code as in `Scheduler`; P1, the Fair Sharing loop; P2, a classical loop with `reclaimWithinCohort: Any`; P3, the release of a partial preemption does not retry the inadmissible Workloads), 9 model limits (`docs/preemption.md`). |
@@ -95,12 +95,18 @@ upstream intent (`reconcileEvicted`, PR #15661).
 
 Model limits of level 1. Each limit removes behaviors:
 
-1. All Pods of a Job complete in one step. So the `ReclaimablePods` gate
-   (Beta, on by default) never applies: the quota stays charged at the
-   full count until `Finished`. To model it, the spec needs a count of
-   succeeded Pods, a reclaimable count in `Usage`, and the separate
-   Workload write of `JobReconciler.reconcileReclaimablePods`. Add it
-   when a feature (for example partial preemption) needs it.
+1. The `ReclaimablePods` gate (Beta, on by default) applies only in the
+   reclaim configurations (`ReclaimablePods <- ReclaimablePodsOn`). There,
+   a Pod of a running batch/v1 Job succeeds one at a time, and Kueue
+   writes `status.reclaimablePods` in a separate step. The charge is the smaller
+   of the admitted count and the PodSet count minus the reclaimable count. The other configurations
+   keep the old behavior: all Pods complete in one step, and the quota
+   stays charged at the full count until `Finished`. The reclaim
+   configurations have no partial admission in `Controllers`, no Indexed
+   Jobs, no elastic slots and no Pod groups. The `Controllers` inductive
+   check with reclaim uses one Workload. The queue liveness check uses
+   two Jobs with no disruptions. A separate liveness check uses one Job
+   and includes eviction.
 2. The Job gets `Complete` in the step in which its last active Pod ends.
    In Kubernetes, a suspended Job gets `SuccessCriteriaMet` first, and
    `Complete` only after its terminating Pods are gone. Then Kueue can
@@ -997,8 +1003,9 @@ The open findings PG1, PG2 and PG3 and the model limits are in the header of
 Not done yet:
 
 - Serving groups, several roles.
-- ReclaimablePods. It needs a change of the contract: the charge becomes
-  `admission - reclaimable` (an open question in `docs/pod-group.md`).
+- ReclaimablePods for Pod groups. The contract covers the reclaimable
+  count for batch/v1 Jobs (gate `ReclaimablePods`).
+  `PodGroup` maps the reclaimable count to 0.
 - The grace period of a terminating Pod (`PodActivity`). It needs a
   decision about `CapacitySafety` for Pods that are stuck in Terminating
   (an open question in `docs/pod-group.md`).

@@ -483,6 +483,10 @@ IndAssign(f, j, sc, bm) ==
     /\ cqStop       = "None"
     /\ bo           = [w \in Workloads |-> f[w].bo]
     /\ rqCount      = [w \in Workloads |-> 0]
+    \* No succeeded Pods: the elastic configurations keep the default
+    \* ReclaimablePods = FALSE of Lifecycle.
+    /\ reclaimable  = [w \in Workloads |-> 0]
+    /\ succeeded    = [x \in Jobs |-> 0]
     /\ restarts     = 0
     /\ orphan       = [w \in Workloads |-> {}]
     /\ gated        = [x \in Jobs |-> j.gated]
