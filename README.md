@@ -318,7 +318,7 @@ copy.
 | `MCControllers.restart-liveness.cfg` | 2 Workloads, quota 1, count 1, with AdmissionChecks, no patch failures, one restart | 81,274 | No error: `ContractEvictionCompletesIfFair`, `CacheReleasesQuotaIfFair` and `InadmissibleRetriedIfSchedulerFair`. |
 | `MCControllers.inductive-restart.cfg` | 2 Workloads, quota 1, count 1, with AdmissionChecks, one restart | 697,727 | No error: `IndInv` is inductive, also for the restart. |
 | `MCControllers.backoff.cfg` | 2 Workloads, quota 1, count 1, no AdmissionChecks, patch failures, WaitForPodsReady with `backoffLimitCount = 1` (`BackoffLimit <- OneBackoff`), `SYMMETRY` | 474,043 | No error: the safety properties, `BackoffBlocksReservation`, `RequeueCountBounded`, `IndInv`, `ContractSpec` and `DeactivationTargetKept`. |
-| `MCControllers.backoff-liveness.cfg` | the same, no patch failures, no symmetry | 947,812 | No error: `BackoffEndsIfFair`, `InadmissibleRetriedIfBackoffFair` and `CacheReleasesQuotaIfFair`. |
+| `MCControllers.backoff-liveness.cfg` | the same, no patch failures, no symmetry | 947,812 | No error: `BackoffEndsIfFair`, `InadmissibleRetriedIfSchedulerFair` and `CacheReleasesQuotaIfFair`. |
 | `MCControllers.backoff-liveness-contract.cfg` | the same | 947,812 | No error: the liveness properties of the contract. With the six properties in one configuration, the run took 15 min 49 s in CI. |
 | `MCControllers.inductive-backoff.cfg` | 1 Workload, quota 1, count 1, no AdmissionChecks, patch failures, `backoffLimitCount = 1` | 32,796 | No error: `IndInv` is inductive. |
 | 26 broken configurations | 1 or 2 Workloads, quota 1 or 2 | small to about 290,000 | Each fails on its own property, as expected. 3 of them remove one lemma of `IndInv`. |

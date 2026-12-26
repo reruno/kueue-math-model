@@ -510,7 +510,7 @@ IndInitOneSlot(res) ==
     \E r \in s1, j \in IndJobStates :
         /\ r.genCurrent => r.count = j.parallelism
         /\ \E sc \in 0..ScaleBudget,
-              bm \in IF r.queue = "inadm" /\ r.cache = "none"
+              bm \in IF r.queue = "inadm" /\ r.cache = "none" /\ ~Parked(r.seen)
                      THEN SUBSET {<<n, NoSlice>> : n \in 1..MaxCount}
                      ELSE {{}} :
                /\ IndAssign([w \in Workloads |-> IF w = EJ THEN r ELSE IndNewSlot(w)],

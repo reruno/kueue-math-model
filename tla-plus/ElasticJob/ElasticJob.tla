@@ -850,7 +850,7 @@ WorkloadStep(w) ==
           \/ AdmitAfterChecks(w) \/ Preempt(w) \/ ObservePreemption(w)
           \/ Evict(w) \/ EvictInactive(w) \/ UnreserveOnQueueStop(w)
           \/ Deactivate(w) \/ Reactivate(w) \/ TriggerDeactivation(w)
-          \/ DeactivateByTarget(w) \/ DeleteWorkload(w)
+          \/ DeactivateByTarget(w) \/ DeleteWorkload(w) \/ SetRequeuedActive(w)
        /\ UNCHANGED elasticVars
 
 \* The steps of the job reconciler and of the Pods of a Job that is not
@@ -1104,6 +1104,8 @@ ObjLemma(o) ==
     /\ o.reserved <=> o.admission # 0
     /\ o.created <=> o.count # 0
     /\ ~o.created => o = NewObj
+    \* Only a strict eviction sets bo (Controllers!BackoffLemma).
+    /\ o.bo # "none" => o.evicted
 
 \* The lemmas about the object, the scheduler and the queue of one slot. r
 \* is a record like SlotRec(w). It does not read seen, stale and the
@@ -1126,6 +1128,8 @@ SlotObjLemmas(r) ==
     /\ r.queue = "out" => r.inflight \/ r.reserved
     \* The preemptor.
     /\ r.preemptExpected => r.evicted
+    \* The requeue (Controllers!BackoffLemma).
+    /\ r.queue \in {"heap", "nom", "out"} \/ r.cache = "assumed" \/ r.inflight => r.bo = "none"
     \* CacheCoversReservations for one slot.
     /\ r.reserved /\ ~r.finished => r.cache # "none"
 
@@ -1188,6 +1192,9 @@ SlotCopyLemmas(r) ==
     \* QueueHoldsAdmissible for one slot.
     /\ CopyAdmissible(o) /\ o.created /\ ~r.stale /\ ~r.inflight =>
            r.queue \in {"heap", "inadm", "nom"}
+    \* The requeue in the copy (Controllers!BackoffCopyLemma).
+    /\ BackoffStep(c.bo, r.bo)
+    /\ r.queue = "inadm" /\ r.bo # "none" => Parked(c)
 
 \* The lemmas about the copy of the replaced slot that the scheduler keeps
 \* (replTarget) and the finish of the goroutine (finishing). r is a record

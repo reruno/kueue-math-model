@@ -261,13 +261,14 @@ the liveness check slower.
   the Workload in the inadmissible list (`Parked`), and every move back to
   the heap skips it, also the move of `RequeueOnPatchFailAlways`. After
   the time passes `requeueAt`, the Workload reconciler clears it
-  (`ClearRequeueAt`), then sets `Requeued=True` (`BackoffFinished`), and
+  (`ClearRequeueAt`), then sets `Requeued=True` (`SetRequeuedActive`), and
   the event takes the Workload back to the heap. At the limit, the
   timeout sets `DeactivationTarget`. The deactivation clears
   `requeueState` (`EvictInactive`). The new properties are
   `BackoffBlocksReservation` (no reservation before the backoff ends),
   `RequeueCountBounded` (the loop of evictions and requeues ends),
-  `BackoffEndsIfFair` and `InadmissibleRetriedIfBackoffFair`.
+  `BackoffEndsIfFair` and `InadmissibleRetriedIfSchedulerFair` (with
+  `RequeueFairness`).
   `MCControllers.backoff.cfg`, `MCControllers.backoff-liveness.cfg`,
   `MCControllers.backoff-liveness-contract.cfg` and
   `MCControllers.inductive-backoff.cfg` check them with
@@ -433,9 +434,12 @@ a time, from the top:
    `InadmissibleRetried` with the tracked checks
    (`InadmissibleRetriedIfChecksFair`) assumes that a user eventually
    stops changing `spec.active` (`ActiveSettles`), and it uses one
-   Workload: with two, the run took more than 17 minutes. Still limits: the requeue backoff of
-   a `Retry` check (`requeueAfterSeconds`, `RequeueAt`) is not modeled, so
-   the model shows the immediate requeue only. The checks of a
+   Workload: with two, the run took more than 17 minutes. Still limits: the
+   duration of the requeue backoff of a `Retry` check
+   (`requeueAfterSeconds`, `RequeueAt`) is not modeled. The release after
+   a `Retry` eviction sets `Requeued=False`, and the Workload reconciler
+   sets `Requeued=True` after the checks are reset (`SetRequeuedActive`).
+   The checks of a
    ClusterQueue do not change (`reconcileSyncAdmissionChecks`), and the
    `onFlavors` filter is not modeled. The built-in check controllers
    (ProvisioningRequest, MultiKueue) and the admission gate annotation
@@ -483,9 +487,11 @@ a time, from the top:
    are `DrainEvicts` and `StopReleases` (liveness), and
    `QueueHoldsAdmissible` while the LocalQueue is not stopped. Still
    limits:
-   - The model does not track the `Requeued` condition. After the
-     restart, Kueue sets `Requeued=True` on a Workload that `HoldAndDrain`
-     evicted, and only then does the queue pop it.
+   - Since 2026-12-25, the model tracks the `Requeued` condition after a
+     `HoldAndDrain` eviction (`bo` is `"lq"` or `"cq"`). After the restart
+     of the queue, the Workload reconciler sets `Requeued=True`
+     (`SetRequeuedLQ`, `SetRequeuedCQ`), and only then does the queue pop
+     the Workload.
    - No deletion of the LocalQueue, and no stop of a deleted ClusterQueue.
    - The configurations with the stop policies do not track the check
      states, and the inductive check uses one Workload.
@@ -509,11 +515,12 @@ a time, from the top:
      (`ClearRequeueAt`). The backoff duration, the timestamp mode
      `Creation`, a null `backoffLimitCount` (no limit), `recoveryTimeout`
      and `maximumExecutionTimeSeconds` are not modeled.
-   - `Requeued=False` is tracked only after a PodsReady timeout. After the
-     other evictions that are not preemptions (for example for a check or
-     a stopped queue), Kueue also sets `Requeued=False`, and the model
-     requeues at once (errata draft
-     `2026-12-25-controllers-requeue-after-check-eviction`).
+   - Since 2026-12-25, the model tracks `Requeued=False` after each
+     eviction that is not a preemption (`EvictFor`; errata draft
+     `2026-12-25-controllers-requeue-after-check-eviction`). Only a
+     preemption requeues at once (`IsRequeuedOnEviction`). The reason
+     `NodeFailures` is not modeled. For a reserved Workload, `bo` holds
+     the value that the release will write, not the current condition.
    - The loose apply of the preemptor from an older copy does not remove
      `requeueState` in the model (see finding 10).
    - The backoff configurations have no AdmissionChecks, stop policies,
