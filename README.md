@@ -65,20 +65,25 @@ make check        # GitHub is not available: on this machine
 ```
 
 `make check-ci` needs `gh` with push access to the repository. It pushes a
-temporary branch `ci/...`, waits for the run (about 12 minutes), and
-deletes the branch. If a job fails, it downloads the TLC logs with the
+temporary branch `ci/...`, waits for the run, and deletes the branch.
+If a job fails, it downloads the TLC logs with the
 traces to `states/ci/<run>/`. `make check` runs the same checks on this
 machine (about 21 minutes from an empty cache). Without GitHub, also use
 `make check-quick SPEC=<Subsystem>` while you work and `make tlc` for one
 trace. The first local run downloads the pinned `tla2tools.jar` and
 verifies its SHA-256.
 
+In check mode, CI reuses successful TLC results when the configuration,
+its imported modules, and the check options match. The `configurations`
+job log shows how many configurations CI reused or selected to run. Use
+`CI_REUSE=cold make check-ci` to run every check configuration again.
+
 | Target | Action |
 |---|---|
 | `make check-quick` | Only if GitHub is not available: run the quick checks on this machine (about 13 minutes): the state search of each configuration without the liveness properties, all broken, witness and finding configurations, and a simulation of the long safety configurations. |
-| `make check-ci` | The default check when GitHub is available, while you work and before each commit and each push: the checks of `make check` in GitHub Actions, one job for each configuration (about 10 minutes). It pushes HEAD and the changes of the tracked files to a temporary branch `ci/...`, waits for the run, and deletes the branch. Untracked files are not in the check. `MODE=full` runs all configurations except the deep ones, as `make check-full` does. `MODE=deep` runs only the deep configurations (see "The time of a CI job"), for hours. |
+| `make check-ci` | Run the checks of `make check` in GitHub Actions. Use it while you work and before each commit and push. CI checks the contents of HEAD and the changes to tracked files. `MODE=full` runs all configurations except the deep ones, as `make check-full` does. `MODE=deep` runs only the deep configurations. |
 | `make check` | The checks of `make check-ci` on this machine: all checks except the long configurations (about 21 minutes from an empty cache). Use it if GitHub is not available. |
-| `make check-full` | Run all checks, also the long configurations, but not the deep configurations (not measured on this machine after the split of 2026-12-24; in CI, `make check-ci MODE=full` takes about 16 minutes). CI runs it each night. Run it also before a bump of the pinned Kueue ref. |
+| `make check-full` | Run all checks, including the long configurations. The deep configurations run separately. CI runs the full checks each night. Run them also before a bump of the pinned Kueue ref. |
 | `make tla` | Run all TLA+ checks, but not the deep configurations. |
 | `make tla-correct` | Run each correct configuration. TLC must find no error. |
 | `make tla-broken` | Run each broken, witness and finding configuration. TLC must find a violation of the property in its first line. |
@@ -170,8 +175,8 @@ successor. The liveness properties check that nothing waits for good.
 ### The time of a CI job
 
 The rule: **each CI job takes 15 minutes or less. Split a configuration
-that takes longer.** Then `make check-ci MODE=full` takes about 15 to 20
-minutes, and the nightly run does not wait for one long job. The `tlc`
+that takes longer.** The 20 available runners can require several rounds
+of jobs for one workflow run. The `tlc`
 jobs run on `ubuntu-24.04-arm` (4 CPUs, 16 GB). GitHub gives a runner
 with a Neoverse-V3 CPU or with a Neoverse-N2 CPU, which is about 1.8 times
 slower. Measure the time of a configuration on the slow runner (the CPU
@@ -696,6 +701,7 @@ the spec of that subsystem.
 tla-plus/                       TLA+ models.
   KueueUtils.tla                Shared modules: generic operators for all specs.
   PreemptionTargets.tla         The classical preemption target search (Preemption and Scheduler use it).
+  PreemptionSnapshot.tla        The preemption targets that affect the scheduler fit check.
   <Subsystem>/                  One folder for each subsystem, for example Lifecycle/ or ElasticJob/.
     <Spec>.tla                  The protocol and its properties, with @code and Origin: comments.
     MC<Spec>.tla                For TLC only: contract overrides, broken variants, witnesses, the inductive start.
