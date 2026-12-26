@@ -56,11 +56,12 @@ targets of an entry are a target map: each target with what it keeps
 
 | Variable | Fact |
 |---|---|
-| `count`, `reserved`, `admission`, `admitted`, `evicted`, `finished` | The Workload, as in `Lifecycle`. |
+| `count`, `reserved`, `admission`, `admitted`, `evicted`, `finished` | The Workload, as in `Lifecycle`. The count of the probe is 0 until the job reconciler creates it. |
 | `prio` | The effective priority of each Workload (`priority.EffectivePriority`): `spec.priority`, plus `spec.priorityBoost` with the gate `PriorityBoost`. |
 | `prioChanges` | The number of priority changes so far. It is a bound of the model, not a fact of Kueue. |
 | `retained` | `psa.partialPreemption.retainedCount` of the Workload: the count that a partial preemption asked for; 0 if unset. It goes with `status.admission`. |
-| `suspended`, `running`, `jobDone` | The Job and its Pods, as in `Lifecycle`. Each Workload has its own `batch/v1` Job. For the elastic Workload, `running` counts only the Pods without the scheduling gate. |
+| `suspended`, `running`, `jobDone` | The Job and its Pods, as in `Lifecycle`. Each Workload has its own `batch/v1` Job, and the probe has the Job of the elastic Workload. For the elastic Workload, `running` counts only the Pods without the scheduling gate. |
+| `parallelism` | `spec.parallelism` of each Job. It does not change, so it is the count of the Workload of the Job. The probe gets it as its count. |
 | `cycle` | The entries of the scheduling cycle that the scheduler did not process yet, in the entry order. An entry is a record: the Workload, the mode `Fit`, and the target map of the nomination. |
 | `booked` | The entries of the cycle that booked their usage in the snapshot without a reservation (`bookUsage`): a preemptor, or an entry that waits for the preemptions of an earlier entry. |
 | `cyclePreempted` | The target map of the entries of the cycle (`preemptedWorkloads`). |
@@ -68,7 +69,7 @@ targets of an entry are a target map: each target with what it keeps
 | `sticky` | For each ClusterQueue, the preemptor that the queue keeps at the head (`preemptorWorkload`, BestEffortFIFO). |
 | `arrived` | The number of Workloads that a user created, in the order of `Rank`. The queue has only these Workloads. |
 | `inadm` | The pending Workloads in the inadmissible list of their ClusterQueue (`inadmissibleWorkloads`, BestEffortFIFO). The heap of a ClusterQueue is not a variable: it is each other pending Workload that a user created (`Heap`). |
-| `bulkMoved` | The pairs of a ClusterQueue and a scheduling hash that the inadmissible list sends back to the heap at once (`hashToBulkMoveReason`): the count and the priority (`Hash`). |
+| `bulkMoved` | The pairs of a ClusterQueue and a scheduling hash that the inadmissible list sends back to the heap at once (`hashToBulkMoveReason`): the count, the priority, and the annotation `replacement-for` of the probe (`Hash`). |
 | `retryReq` | The requeue worker has a request to move the inadmissible Workloads back (`workqueueRequeuer`). |
 | `retried` | The requeue worker ran after the last pop of the heads (`queueInadmissibleCycle >= popCycle`), so a NoFit entry of this cycle goes back to the heap. |
 
@@ -83,15 +84,27 @@ each ClusterQueue (`Weight`, `fairSharing.weight`), and the strategies
 (`FsStrategies`, `fairSharing.preemptionStrategies`). Three
 constants are for partial preemption: the gate (`PartialPreemption`), the
 elastic Workload that opts in (`Elastic`, or `"none"`), and its floor
-(`MinRetained`, `minRetainedCount`). Three constants are for the
+(`MinRetained`, `minRetainedCount`). The configurations set `Probe` to
+the name of a second slot when they check the scale-up probe. Three constants are for the
 priority changes: the values that a change can set (`PrioValues`), the
 largest number of changes in a run (`PrioBudget`; 0 keeps the
 priorities fixed), and the gate `PriorityBoost`.
 
-The elastic Workload is the one slot of one elastic Job of the contract
-(`ElasticSlices <- <<<<Elastic>>>>`: one Job with one slot). Its Job
-does not scale, so the contract facts `count` and `parallelism` stay
-equal, as for the other Jobs.
+The elastic Workload and the probe are the slots of the elastic Job of
+the contract (`ElasticSlices <- <<<<Elastic, Probe>>>>`). The probe has the
+annotation `replacement-for` of the elastic Workload (`replFor`). The
+cache charges only the slot that covers the other one (`ChargeFn`,
+`sliceTracker`). The Job does not scale, so `parallelism` stays equal to
+the count of the Workload of the Job.
+
+After the release of a partial preemption, the elastic Workload is
+admitted with fewer Pods than its count. The job reconciler then creates
+the probe for the full count (`EnsureWorkloadSlices`). The scheduler
+admits the probe with the usage of the old slice as a credit (`Credit`,
+`replacedSliceRequest`). After the admission patch, the scheduler
+finishes the old slice (`replaceWorkloadSlice`). While both slots exist,
+the job reconciler selects one of them (`normalizeActiveSlices`), and
+finishes or deletes the other one.
 
 ## The steps
 
@@ -110,6 +123,8 @@ equal, as for the other Jobs.
 | `IssuePartial(t)` | One partial preemption write: the retained count (only lower) and `PartiallyPreempted=True`. The quota stays charged. | `Preemptor.partiallyPreempt`, `setRetainedCount` |
 | `ReclaimPod(w)` | The job reconciler evicts one Pod above the retained count (contract: `PodFail`). | `JobReconciler.reconcilePartialPreemption`, `PodsAboveTargets`, `evictPodForReclaim` |
 | `ReleaseReclaimedQuota(w)` | The ungater lowers the admitted count to the running Pods, not below the retained count (contract: `ShrinkAdmission`). The update of the Workload does not send a request to the requeue worker (`ShrinkRequeues`, open finding P3). | `elasticJobUngater.releaseReclaimedQuota`, `WorkloadReconciler.handleUpdate` |
+| `CreateProbe` | The job reconciler creates the probe: the elastic Workload is admitted with fewer Pods than its count, it is not evicted, and its partial preemption request is done. The probe has the full count and the priority of the elastic Workload. Its hash is new, so it goes to the heap (contract: `CreateSlice`). | `Manager.EnsureWorkloadSlices`, `isPartiallyAdmitted`, `prepareWorkloadSlice`, `handleCreate` |
+| `FinishSlice(w)` | The scheduler or the job reconciler finishes the slot that `normalizeActiveSlices` drops (`WorkloadSliceReplaced` or `OutOfSync`), or the job reconciler deletes the waiting probe after a new partial preemption of the old slice. The Workload event handler sends a request to the requeue worker (contract: `RetireSlice`). | `replaceWorkloadSlice`, `normalizeActiveSlices`, `workload.Finish`, `workload.Delete`, `handleDelete` |
 | `UpdatePriority(w)` | The job reconciler writes a new `spec.priority` from the priority class of the Job, or the WorkloadPriorityClass reconciler writes the new value of the class. One `Update` call writes the value. | `jobframework.updateWorkloadPriority`, `WorkloadPriorityClassReconciler.Reconcile` |
 | `BoostPriority(w)` | With the gate `PriorityBoost`, an external controller writes `spec.priorityBoost` (KEP-7990). | none (`@env`) |
 | The job steps | The contract steps of the job reconciler and the Job controller: start, stop, release after the eviction, Pods, completion, `Finished`. `PodStart` of the elastic Workload has the cap of the ungater: no Pod above the retained count (`UngateWithinRetained`). | `JobReconciler`, `elasticJobUngater.podsToUngate` |
@@ -249,14 +264,14 @@ The model has no step for these writers in `Controllers`:
 | Property | Kind | Rule | Origin |
 |---|---|---|---|
 | `PreemptsPerPolicy` | step property | Each eviction and each shrink request comes from a preemptor, and the policy of the ClusterQueue allows it. The property restates the API documentation, independent of `SatisfiesPolicy`. | upstream intent |
-| `PreemptionsStop` | liveness, without fairness | A run has a finite number of evictions and shrink requests: no preemption loop. With priority changes, a finite number of changes starts only a finite number of preemptions. | upstream intent (issue #2821; KEP-7990 for the priority changes) |
+| `PreemptionsStop` | liveness | A run has a finite number of evictions and shrink requests. With a probe, the rule assumes strong fairness for `FinishSlice`. | upstream intent (issue #2821; KEP-7990 for the priority changes) |
 | `ContractEvictionCompletesIfFair` | liveness | Under the fairness of the cleanup steps, an evicted Workload frees its quota. | upstream intent |
 | `ContractSpec` and the contract invariants | refinement | Every step is a step of `Lifecycle`. | the three-level plan |
 | `RetainedWithinFloor` | invariant | A retained count is never below `minRetainedCount`. | upstream intent (the Workload webhook, KEP-975) |
 | `PartialPreemptionCompletesIfFair` | liveness | Under the fairness of `ReclaimPod`, `ReleaseReclaimedQuota` and the cleanup steps, a pending shrink frees the quota above the retained count, or the Workload is evicted or finishes. | upstream intent (`partiallyPreempt`, the integration test of PR #14590) |
 | `FairTargetsJustified` | step property | With Fair Sharing, each target of another ClusterQueue of a new cycle has a reason: the preemptor stays in its nominal quota, or a configured strategy passes with all targets removed. The property restates KEP-1714 and does not use `FsTargets`. | upstream intent (KEP-1714 rules S2-a and S2-b, PR #16343) |
 | `StrictFIFOOrder` | step property | With StrictFIFO, each new cycle takes the head of each ClusterQueue: the pending Workload of the highest priority, then the oldest. A Workload that does not fit blocks the Workloads behind it. | upstream intent (the API documentation of `QueueingStrategy`) |
-| `InadmissibleRetriedIfFair` | liveness | Under the fairness of `RetryInadmissible`, an inadmissible Workload that fits in the free quota of the ClusterQueue leaves the inadmissible list, or the free quota becomes too small again. | upstream intent (`QueueAssociatedInadmissibleWorkloadsAfter`; the requeue after a scale-down, PR #6395) |
+| `InadmissibleRetriedIfFair` | liveness | Under the fairness of `RetryInadmissible` and the Kueue controller steps, an inadmissible Workload that fits in the free quota of the ClusterQueue leaves the inadmissible list, or the free quota becomes too small again. | upstream intent (`QueueAssociatedInadmissibleWorkloadsAfter`; the requeue after a scale-down, PR #6395) |
 | `IndInv` | inductive invariant | `TypeOK`, the lemmas of the contract, the lemmas of the scheduler (`BookedLemma`, `CycleLemma`, `IssuingLemma`, `StickyLemma`, `QueueLemma`, `BulkLemma`), `ArrivalLemma` (a Workload that a user did not create is pending and has no reservation), `ElasticLemma` (the Job of a pending elastic Workload is not done), and `RetainedWithinFloor`. | model |
 
 ## The configurations
@@ -283,11 +298,13 @@ a local run is about two times faster).
 | `MCPreemption.cohort-any.cfg` | the same, `reclaimWithinCohort: Any`, `borrowWithinCohort: Never` | 7,350 | 4 s | No error. |
 | `MCPreemption.three.cfg` | 3 ClusterQueues (nominal quota 2, 1, 1), 4 Workloads, counts 1..3 | 1,400,360 | 3 min 30 s | No error: the safety properties and `ContractSpec`. |
 | `MCPreemption.inductive.cfg` | 2 ClusterQueues, 2 Workloads, with AdmissionChecks | 440,760 | 50 s | No error: `IndInv` is inductive. The start states have each priority of `Priorities`. |
-| `MCPreemption.partial.cfg` | the bounds of `MCPreemption.cfg`, gate `PartialPreemption` on, "w1" is the elastic Workload with the floor 1 | 17,386 | 4 s | No error: the properties of `MCPreemption.cfg`, `RetainedWithinFloor`, `PartialPreemptionCompletesIfFair`. |
+| `MCPreemption.partial.cfg` | the bounds of `MCPreemption.cfg`, gate `PartialPreemption` on, "w1" is the elastic Workload with the floor 1 | | | No error: the properties of `MCPreemption.cfg`, `RetainedWithinFloor`, `PartialPreemptionCompletesIfFair`. |
 | `MCPreemption.partial-gate-off.cfg` | the same, gate off | 15,584 | 6 s | No error. The gate off gives the same states as `MCPreemption.cfg`. |
-| `MCPreemption.partial-three.cfg` | the same, nominal quota 3, counts 1..3 | 63,562 | 20 s | No error. |
-| `MCPreemption.partial-retry.cfg` | 1 ClusterQueue (nominal quota 3), 4 Workloads with the priorities 1, 2, 0, 4 (`PrioRetry`), "w1" (count 2) is elastic with the floor 1, gate on, `ShrinkRequeues <- ShrinkRequeuesAlways` | 7,384 | 6 s | No error: the properties of `MCPreemption.partial.cfg` and `InadmissibleRetriedIfFair`. |
-| `MCPreemption.partial-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, gate on, "w1" is elastic | 10,504 | 6 s | No error. |
+| `MCPreemption.partial-three.cfg` | the same, nominal quota 3, counts 1..3 | | | No error. |
+| `MCPreemption.partial-retry.cfg` | The P3 bounds, with `ShrinkRequeues <- ShrinkRequeuesAlways` | | | Checks the properties of `MCPreemption.partial.cfg` and `InadmissibleRetriedIfFair`. |
+| `MCPreemption.probe-restores-quota-use.cfg` | 1 ClusterQueue with 3 units, 4 Workloads and a probe | | | Checks the original P3 bounds with the probe. |
+| `MCPreemption.inductive-probe.cfg` | 1 ClusterQueue with 2 units, an elastic Workload and a probe | | | Checks `IndInv` for the two slots. |
+| `MCPreemption.partial-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, gate on, "w1" is elastic | | | No error. |
 | `MCPreemption.inductive-partial.cfg` | the bounds of `MCPreemption.inductive.cfg`, gate on, "w1" is elastic | 3,527,240 | 4 min 5 s | No error: `IndInv` is inductive. |
 | `MCPreemption.fair.cfg` | Fair Sharing, 2 ClusterQueues (nominal quota 1 each), "w1" and "w3" in "a", "w2" in "b", weights 1, the default strategies, `reclaimWithinCohort: Any` | 7,308 | 3 s | No error: the properties of `MCPreemption.cfg` without `PreemptionsStop`, and `FairTargetsJustified`. |
 | `MCPreemption.fair-weights.cfg` | the same, the weight of "a" is 2 | 7,246 | 3 s | No error. |
@@ -299,7 +316,7 @@ a local run is about two times faster).
 | `MCPreemption.priority.cfg` | the bounds of `MCPreemption.cfg`, at most 2 changes of a priority to 0 or 4, gate `PriorityBoost` on | 1,228,617 | 4 min 14 s | No error: the properties of `MCPreemption.cfg`. |
 | `MCPreemption.priority-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, the same changes | 634,177 | 1 min 11 s | No error: the properties of `MCPreemption.cohort.cfg`, also `PreemptionsStop`. |
 | `MCPreemption.priority-cohort-any.cfg` | the bounds of `MCPreemption.cohort-any.cfg`, the same changes | 411,531 | 1 min 19 s | No error, without `PreemptionsStop`: the changes reach the priorities of the open finding P2. |
-| `MCPreemption.priority-partial.cfg` | the bounds of `MCPreemption.partial.cfg`, at most 1 change | 226,291 | 40 s | No error: the properties of `MCPreemption.partial.cfg`. |
+| `MCPreemption.priority-partial.cfg` | the bounds of `MCPreemption.partial.cfg`, at most 1 change | | | No error: the properties of `MCPreemption.partial.cfg`. |
 | `MCPreemption.priority-fair.cfg` | the bounds of `MCPreemption.fair-lender-final.cfg`, at most 1 change | 361,182 | 1 min 25 s | No error: also `PreemptionsStop`. |
 | `MCPreemption.inductive-priority.cfg` | the bounds of `MCPreemption.inductive.cfg`, at most 1 change of a priority to 2 | 2,599,952 | 2 min 33 s | No error: `IndInv` is inductive. |
 | `MCPreemption.broken-fair-verify.cfg` | the bounds of `MCPreemption.fair-lender.cfg`, `FsVerify <- FsVerifyNone` | 2,614 | 4 s | Fails on `FairTargetsJustified`: without the final check, a target fails both strategies. |
@@ -309,18 +326,19 @@ a local run is about two times faster).
 | `MCPreemption.broken-inductive-lemma.cfg` | the same as the inductive check, `CycleLemma <- NoLemma` | 597,049 | 1 min 16 s | Fails on `IndInv`, as expected. |
 | `MCPreemption.broken-inductive-elastic-lemma.cfg` | the same as the partial inductive check, `ElasticLemma <- NoLemma` | 4,721,481 | 6 min 13 s | Fails on `IndInv`: `MarkFinished` finishes an entry of the cycle. |
 | `MCPreemption.broken-priority-flapping.cfg` | 1 ClusterQueue, 2 Workloads, priority changes without a bound (`PrioChangeAllowed <- PrioChangeAlways`) | 94,529 | 18 s | Fails on `PreemptionsStop`: the two Workloads preempt each other after each change (KEP-7990 accepts this). |
-| `MCPreemption.broken-floor.cfg` | 2 Workloads, gate on, floor 2, `PlanFloor <- FloorBelow` | 264 | 2 s | Fails on `RetainedWithinFloor`, as expected. |
-| `MCPreemption.broken-release.cfg` | 2 Workloads, gate on, `ReleasedCount <- ReleasedToTarget` | 306 | 3 s | Fails on `ContractRunOnlyWithinAdmission`: the ungater releases the quota of running Pods. |
+| `MCPreemption.broken-floor.cfg` | 2 Workloads, gate on, floor 2, `PlanFloor <- FloorBelow` | | | Fails on `RetainedWithinFloor`, as expected. |
+| `MCPreemption.broken-release.cfg` | 2 Workloads, gate on, `ReleasedCount <- ReleasedToTarget` | | | Fails on `ContractRunOnlyWithinAdmission`: the ungater releases the quota of running Pods. |
 | `MCPreemption.strict.cfg` | the bounds of `MCPreemption.cfg`, StrictFIFO | 12,068 | 5 s | No error: the properties of `MCPreemption.cfg` and `StrictFIFOOrder`. |
 | `MCPreemption.strict-cohort.cfg` | the bounds of `MCPreemption.cohort.cfg`, StrictFIFO | 8,000 | 2 s | No error: the properties of `MCPreemption.cohort.cfg` and `StrictFIFOOrder`. |
 | `MCPreemption.broken-strict-requeue.cfg` | 1 ClusterQueue, 2 Workloads, StrictFIFO, `NoFitToHeap <- NoFitToHeapNever` | 515 | 2 s | Fails on `StrictFIFOOrder`: a NoFit head goes to the inadmissible list, and the next Workload goes before it. |
 | `MCPreemption.broken-finish-no-requeue.cfg` | the bounds of `witness-inadmissible-skip`, `FinishRequeues <- FinishRequeuesNever` | 2,528 | 3 s | Fails on `InadmissibleRetriedIfFair`: a finished Workload frees the quota, and the inadmissible Workload stays in the list. |
-| `MCPreemption.broken-ungate-cap.cfg` | 2 Workloads, gate on, `UngateWithinRetained <- UngateAny` | 603 | 2 s | Fails on `PartialPreemptionCompletesIfFair`: the Job creates the evicted Pods again, and they start. |
+| `MCPreemption.broken-ungate-cap.cfg` | 2 Workloads, gate on, `UngateWithinRetained <- UngateAny` | | | Fails on `PartialPreemptionCompletesIfFair`: the Job creates the evicted Pods again, and they start. |
 | 19 witness configurations | 2 or 3 Workloads | 22 to 11,653 | 2 to 5 s | Each scenario is reachable: a preemptor gets its reservation, a reclaim in the Cohort, a target of `ReclaimWhileBorrowing`, a deferred entry, a target that finishes before its eviction, another ClusterQueue that borrows the freed quota, all Workloads finish, a partial preemption, a reservation next to a shrunk Workload. With Fair Sharing: a target in another ClusterQueue while the preemptor borrows (`witness-fair-preemption`), an entry before an entry of a higher priority (`witness-fair-order`), and a search whose targets the final check rejects (`witness-fair-rejected`). With priority changes: a preemption of a Workload that had a higher priority at the creation (`witness-priority-reversal`), and a sticky preemptor with a lower priority than a pending Workload (`witness-sticky-lower-priority`). The queue: a StrictFIFO head that blocks a newer Workload that fits (`witness-strict-blocks`), a reservation while an older Workload waits in the inadmissible list (`witness-inadmissible-skip`), a NoFit entry that goes back to the heap because the requeue worker ran after the pop (`witness-retry-after-pop`), a Workload of the heap that the bulk move takes to the inadmissible list (`witness-bulk-move`), and an inadmissible Workload that fits in the free quota (`witness-fit-inadmissible`). |
 | `MCPreemption.finding-fit-uses-preempted-quota.cfg` | the same as `MCPreemption.three.cfg`, without the override | 29,826 | 19 s | Fails on `ContractQuotaSafety`: open finding S1. |
 | `MCPreemption.finding-fair-share-loop.cfg` | the same as `MCPreemption.fair-lender.cfg` | 40,332 | 14 s | Fails on `PreemptionsStop`: open finding P1. |
 | `MCPreemption.finding-reclaim-any-loop.cfg` | the same as `MCPreemption.cohort-any.cfg`, the priorities 0, 4 and 3 (`PrioLoop`) | 7,852 | 11 s | Fails on `PreemptionsStop`: open finding P2. |
-| `MCPreemption.finding-shrink-stays-inadmissible.cfg` | the same as `MCPreemption.partial-retry.cfg`, without the override | 6,984 | 6 s | Fails on `InadmissibleRetriedIfFair`: open finding P3. |
+| `MCPreemption.witness-probe-takeover.cfg` | A probe can take over the running Pods while the old slice finishes | | | Checks that this state is reachable. |
+| `MCPreemption.finding-shrink-gap.cfg` | One ClusterQueue with 5 units, 5 Workloads and a probe | | | Checks open finding P3. |
 
 `MCPreemption.cfg`, `MCPreemption.cohort.cfg`,
 `MCPreemption.cohort-any.cfg`, `MCPreemption.fair-lender.cfg` and
@@ -412,47 +430,38 @@ priorities of P2.
 
 ## The open finding P3
 
-With partial preemption, a Workload can stay in the inadmissible list
-while it fits in the free quota. The release of the quota of a shrunk
-Workload does not send a request to the requeue worker. The trace of
-`MCPreemption.finding-shrink-stays-inadmissible.cfg` has one ClusterQueue
-with a nominal quota of 3, `withinClusterQueue: LowerPriority`, and four
-Workloads: "w1" (count 2, priority 1, elastic with the floor 1), "w2"
-(count 1, priority 2), "w3" (count 1, priority 0) and "w4" (count 1,
-priority 4).
+The release of a partial preemption does not send a request to the
+requeue worker. The ungater updates the admitted count.
+`shouldRequeueInadmissibleWorkloads` compares the counts in
+`spec.podSets` and does not detect this release.
 
-1. The scheduler admits "w1" and "w2". The ClusterQueue uses 3.
-2. "w3" does not fit and has no targets. It goes to the inadmissible
-   list.
-3. "w4" shrinks "w1" to 1 Pod (`IssuePartial`). The quota stays charged.
-4. "w2" finishes. The release sends a request to the requeue worker, and
-   the worker moves "w3" back to the heap.
-5. "w4" (the sticky preemptor) gets the free quota of "w2". "w3" does not
-   fit, and goes to the inadmissible list again.
-6. The job reconciler stops the second Pod of "w1", and the ungater
-   lowers the admitted count of "w1" to 1 (`ReleaseReclaimedQuota`). The
-   ClusterQueue uses 2 of 3, and "w3" fits.
-7. Nothing sends a request to the requeue worker. "w3" stays in the
-   inadmissible list until an unrelated event of the Cohort.
+The old 3-unit trace left out the scale-up probe. The probe uses the
+full unit that the release frees. The configuration
+`MCPreemption.probe-restores-quota-use.cfg` checks this case with the
+code behavior for the requeue.
 
-The code: `elasticJobUngater.releaseReclaimedQuota` lowers only
-`status.admission.podSetAssignments[].count`. `WorkloadReconciler.handleUpdate`
-calls `QueueAssociatedInadmissibleWorkloadsAfter` only if
-`shouldRequeueInadmissibleWorkloads` is true. That function compares the
-counts of `ExtractPodSetCountsFromWorkload`, which reads `spec.podSets`,
-not the admission. The other branch of `handleUpdate` only updates the
-cache. The draft report is
-`findings/2026-12-25-preemption-shrink-stays-inadmissible.md`. A Go
-integration test must confirm it.
+The finding configuration `MCPreemption.finding-shrink-gap.cfg` uses
+one ClusterQueue with 5 units. The count of the elastic Workload
+`w1` goes from 3 to 1. The preemptor `w4` takes the 2 units that
+`w2` frees when it finishes. The lower-priority Workload `w3` goes
+back to the inadmissible list. After the release of the shrink, `w5`
+takes 1 of the 2 free units. The probe needs both units. It cannot
+preempt `w5`, which has a higher priority. The unit that remains
+covers `w3`, but no request moves it back to the heap.
 
-The correct configurations with the gate on turn P3 off with
-`ShrinkRequeues <- ShrinkRequeuesAlways`, or do not check
-`InadmissibleRetriedIfFair`. `make findings` checks it.
+A Go integration test at the pin confirmed this case. The test delayed
+probe creation so that `w5` could reserve quota first. The test used two
+500m Pods for `w5`; the model uses one quota unit.
+
+`MCPreemption.partial-retry.cfg` uses the same bounds with
+`ShrinkRequeues <- ShrinkRequeuesAlways`.
 
 ## Model limits
 
 Each limit removes behaviors, so TLC can miss an issue. Limits 3 and 6
-also add behaviors: a release can count earlier than in Kueue.
+also add behaviors: a release can count earlier than in Kueue. Limit 10
+also adds behaviors: the job reconciler can finish each slot of a done
+Job in any order.
 
 1. One Cohort with one level, no borrowing limit, no lending limit, no
    Admission Fair Sharing, no configurable preemption
@@ -466,10 +475,15 @@ also add behaviors: a release can count earlier than in Kueue.
    in the next cycle.
 4. No second pass, no preemption gate. (The refill pass needs Fair
    Sharing.)
-5. Partial preemption: at most one Workload opts in (`Elastic`), the
-   one elastic Job of this spec. Its Job has one slot and does not
-   scale, so a shrunk Workload does not grow back (no scale-up slice).
-   The floor is at least 1: a floor of 0 needs a second PodSet. No
+5. Partial preemption: at most one Workload opts in, for the
+   one elastic Job in this spec. Its `spec.parallelism` does not change.
+   Its Job has at most one probe in a run: if the job reconciler deletes
+   the probe, it does not create a second one. Kueue copies the
+   annotation of partial preemption to the probe, but in the model the
+   probe does not opt in, so the scheduler evicts it whole. The probe is
+   newer than all other Workloads, and it gets the effective priority of
+   the elastic Workload (Kueue copies `spec.priority`, not
+   `spec.priorityBoost`). The floor is at least 1: a floor of 0 needs a second PodSet. No
    `WaitForPodsReady` (each Workload counts as ready), no MultiKueue, no
    PodDisruptionBudget (each Pod eviction succeeds).
 6. A Pod that Kueue evicts leaves `running` at once, as in the contract.
@@ -492,6 +506,15 @@ also add behaviors: a release can count earlier than in Kueue.
    requests before it, and its Namespace reads do not fail. No Admission
    Fair Sharing in the queue order. The informer delivers each Workload
    event at once (`Controllers` models the informer delay).
+10. The slots of the elastic Job: the model finishes the old slice for
+    the probe only after the probe is admitted. The job reconciler of
+    Kueue can finish it when the probe has only a reservation and waits
+    for its AdmissionChecks. A step that finishes a slot of a Job with
+    two slots waits until the scheduling cycle does not have the slot
+    (`NotInCycle`). For a done Job, the model lets the job reconciler
+    finish each slot; `ElasticJob` models the order of these finishes in
+    depth. If both slots are evicted, the job reconciler finishes both,
+    and the model does not create a third Workload.
 
 ## Admission Fair Sharing: design note
 

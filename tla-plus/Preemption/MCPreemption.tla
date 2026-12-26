@@ -17,6 +17,8 @@ EXTENDS Preemption
 -----------------------------------------------------------------------------
 (* Bounds *)
 
+ProbeSlot == "p1"
+
 \* The priority of a Workload: its number ("w1" has priority 1).
 PrioByName(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 3 [] w = "w4" -> 4
 
@@ -26,17 +28,35 @@ PrioLoop(w) == CASE w = "w1" -> 0 [] w = "w2" -> 4 [] w = "w3" -> 3 [] w = "w4" 
 \* All Workloads have the same priority.
 PrioSame(w) == 1
 
-\* The priorities of the open finding P3: "w3" has the lowest priority, so
+\* The priorities of the original P3 scenario: "w3" has the lowest priority, so
 \* it has no candidates; "w4" has the highest.
 PrioRetry(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 0 [] w = "w4" -> 4
 
-\* The start of the open finding P3: "w1" (the elastic Workload) has the
-\* count 2, the other Workloads have the count 1. A fixed count keeps the
-\* state space small; the steps do not change a count.
-InitRetry == Init /\ count = [w \in Workloads |-> IF w = "w1" THEN 2 ELSE 1]
+\* The start of MCPreemption.probe-restores-quota-use.cfg: "w1" (the elastic
+\* Workload) has the count 2, the other Workloads have the count 1, and
+\* the probe does not exist yet. A fixed count keeps the state space small;
+\* the steps do not change a count.
+InitRetry ==
+    Init /\ count = [w \in Workloads |-> IF w = Probe THEN 0 ELSE IF w = "w1" THEN 2 ELSE 1]
 
-\* The creation order: "w1" is the oldest.
-RankByName(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 3 [] w = "w4" -> 4
+\* The start and the priorities of the open finding P3 with the probe
+\* (the variant of the envtest of the verification): "w1" (the elastic
+\* Workload, priority 1) has the count 3, "w2" (priority 2) and "w4"
+\* (priority 4) the count 2, "w3" (priority 0) and "w5" (priority 1) the
+\* count 1. "w5" has a higher priority than the probe, so it goes first. No Workload of the count 1 can preempt "w1", so "w1"
+\* shrinks at most once.
+InitGap ==
+    Init /\ count = [w \in Workloads |->
+                         CASE w = Probe -> 0 [] w = "w1" -> 3 [] w = "w2" -> 2
+                           [] w = "w4" -> 2 [] OTHER -> 1]
+PrioGap(w) == CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 0 [] w = "w4" -> 4 [] w = "w5" -> 2
+NominalFive(c) == 5
+
+\* The creation order: "w1" is the oldest. The probe "p1" has the latest
+\* creation time of all Workloads (model limit 5).
+RankByName(w) ==
+    CASE w = "w1" -> 1 [] w = "w2" -> 2 [] w = "w3" -> 3 [] w = "w4" -> 4 [] w = "w5" -> 5
+      [] w = "p1" -> 9
 
 \* One ClusterQueue "a" for all Workloads.
 CQOfOne(w) == "a"
@@ -174,6 +194,13 @@ NoReservationNextToShrunk ==
           ~reserved[p] /\ reserved'[p] =>
               ~\E v \in Workloads :
                   admitted'[v] /\ ~evicted'[v] /\ admission'[v] < count'[v]]_vars
+
+\* The admitted probe takes over the running Pods and Kueue finishes
+\* the old slice.
+\* Origin: upstream behavior (replaceWorkloadSlice).
+NoProbeTakeover ==
+    ~(finished[Elastic] /\ admitted[Probe] /\ ~finished[Probe] /\
+      ~evicted[Probe] /\ running[Elastic] > 0)
 
 \* The nomination of an entry selects a target of the variant
 \* ReclaimWhileBorrowing (borrowWithinCohort).
@@ -313,13 +340,15 @@ IndInadm ==
 
 \* The bulk-move maps that BulkLemma allows: the hashes of the inadmissible
 \* Workloads, and, after the priority changes, at most one old hash of a
-\* Workload for each change.
+\* Workload for each change, and the hash of each finished slot.
 IndBulk ==
     LET base  == {<<CQOf(v), Hash(v)>> : v \in inadm}
-        extra == IF prioChanges = 0 THEN {}
-                 ELSE {<<CQOf(v), <<count[v], q>>>> : v \in Workloads, q \in Priorities}
+        bound == prioChanges + Cardinality(FinishedSlots)
+        extra == {<<CQOf(v), Hash(v)>> : v \in FinishedSlots} \cup
+                 IF prioChanges = 0 THEN {}
+                 ELSE {<<CQOf(v), HashWith(v, q)>> : v \in Workloads, q \in Priorities}
     IN  IF BestEffort
-        THEN {base \cup X : X \in {Y \in SUBSET extra : Cardinality(Y) <= prioChanges}}
+        THEN {base \cup X : X \in {Y \in SUBSET extra : Cardinality(Y) <= bound}}
         ELSE {{}}
 
 \* All states that satisfy IndInv. TLC enumerates the variables of the
@@ -327,14 +356,18 @@ IndBulk ==
 \* cycle and the writes come only from the values that the lemmas allow,
 \* so that TLC does not enumerate the states that a lemma excludes.
 IndInit ==
-    /\ Contract!TypeOK /\ Contract!IndBody /\ ElasticLemma
+    /\ Contract!TypeOK
+    /\ \A w \in Jobs : count[w] # 0
+    /\ SlotLemma
+    /\ Contract!IndBody /\ ElasticLemma
     /\ retained \in [Workloads -> 0..MaxCount]
     /\ \A w \in Workloads : retained[w] \in RetainedValues(w)
     /\ RetainedWithinFloor
     /\ prio \in [Workloads -> Priorities]
     /\ prioChanges \in 0..PrioBudget
-    /\ arrived \in 0..Cardinality(Workloads)
+    /\ arrived \in 0..Cardinality(Jobs)
     /\ ArrivalLemma
+    /\ ProbeLemma
     /\ booked \in SUBSET {w \in Workloads : Arrived(w) /\ Pending(w)}
     /\ cycle \in IndCycles
     /\ cyclePreempted \in MapsOn(Workloads)

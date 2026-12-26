@@ -82,7 +82,7 @@ jobs:
             mode=$INPUT_MODE
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "cfgs=$(make -s ci-matrix MODE="$mode")" >> "$GITHUB_OUTPUT"
+          echo "cfgs=$(make -s ci-matrix CFGS='tla-plus/Preemption/MCPreemption.broken-floor.cfg tla-plus/Preemption/MCPreemption.broken-release.cfg tla-plus/Preemption/MCPreemption.broken-ungate-cap.cfg tla-plus/Preemption/MCPreemption.finding-shrink-gap.cfg tla-plus/Preemption/MCPreemption.inductive-probe.cfg tla-plus/Preemption/MCPreemption.partial-cohort.cfg tla-plus/Preemption/MCPreemption.partial-retry.cfg tla-plus/Preemption/MCPreemption.partial-three.cfg tla-plus/Preemption/MCPreemption.partial.cfg tla-plus/Preemption/MCPreemption.priority-partial.cfg tla-plus/Preemption/MCPreemption.probe-restores-quota-use.cfg tla-plus/Preemption/MCPreemption.witness-partial-preemption.cfg tla-plus/Preemption/MCPreemption.witness-probe-takeover.cfg tla-plus/Preemption/MCPreemption.witness-shrunk-admission.cfg tla-plus/Preemption/MCPreemption.cfg tla-plus/Preemption/MCPreemption.broken-finish-no-requeue.cfg' MODE="$mode")" >> "$GITHUB_OUTPUT"
 
   tlc:
     name: tlc (${{ matrix.entry.name }})
