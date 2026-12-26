@@ -430,10 +430,10 @@ NoDeactivationByTarget == ~\E w \in Workloads : dt[w] /\ ~active[w]
 NoPodsStopBeforeRestore == ~\E w \in Workloads : stopping[w] /\ running[w] = 0
 
 \* The admission patch sets Admitted together with the reservation,
-\* because all checks of the copy of the scheduler are Ready (the
-\* Workload reconciler removed an earlier reservation for a stopped queue
-\* and kept the check states). It is an action property, because the
-\* state after the step does not show which step set Admitted.
+\* because all checks of the copy of the scheduler are Ready (a check
+\* controller set Ready during an eviction, and the release kept the check
+\* states). It is an action property, because the state after the step
+\* does not show which step set Admitted.
 NoAdmitAtReservation ==
     [][\A w \in Workloads : ~(~reserved[w] /\ reserved'[w] /\ admitted'[w])]_vars
 

@@ -126,10 +126,11 @@
 (*  16. PatchChecks: with the tracked check states, the admission patch    *)
 (*      writes the check states of the copy that the scheduler popped.     *)
 (*      After a deactivation and a reactivation set the checks to Pending, *)
-(*      a late patch writes the Ready checks of the copy again and sets    *)
-(*      Admitted. It breaks ContractSpec (the reservation write admits     *)
-(*      only if the current checks are Ready). Override: PatchKeepsChecks. *)
-(*      Configuration: finding-patch-restores-ready.                       *)
+(*      a late patch writes a Ready check of the copy again. It breaks     *)
+(*      ContractSpec (the reservation write keeps the current checks). If  *)
+(*      all checks of the copy are Ready, the patch also sets Admitted.    *)
+(*      Override: PatchKeepsChecks. Configuration:                         *)
+(*      finding-patch-restores-ready.                                      *)
 (*  17. InadmissibleStays: with the tracked check states, the reset of a   *)
 (*      Retry check does not move the Workload out of the inadmissible     *)
 (*      list, where the scheduler put it because of the Retry check. It    *)
@@ -1598,13 +1599,14 @@ RejectFailedChecks(w) ==
 \* The check states that the admission patch writes: the states of the
 \* copy that the scheduler popped (admissionChecksStatusPatch, with
 \* ForceOwnership). The scheduler sets Admitted from the same states.
-\* Open finding 16: a Workload with Ready checks loses its reservation
-\* for a stopped queue (the checks stay Ready). The scheduler pops the
-\* copy with the Ready checks. The user deactivates the Workload, and the
-\* Workload reconciler evicts it and sets the checks to Pending. The user
-\* reactivates it. The admission patch then writes the Ready checks again
-\* and sets Admitted, although no check controller approved the checks
-\* after the reset. Override: PatchKeepsChecks.
+\* Open finding 16: a Workload with one Ready check and one Pending check
+\* loses its reservation for a stopped queue (the checks stay). The
+\* scheduler pops the copy with the Ready check. The user deactivates the
+\* Workload, and the Workload reconciler evicts it and sets the checks to
+\* Pending. The user reactivates it. The admission patch then writes the
+\* Ready check again, although no check controller approved it after the
+\* reset. When the other check becomes Ready, the Workload is admitted.
+\* Override: PatchKeepsChecks.
 \* @code: pkg/workload/patching.prepareWorkloadPatch
 \* @code: pkg/workload/patching.admissionChecksStatusPatch
 PatchChecks(w, pc) == pc.checks
@@ -2127,6 +2129,21 @@ QueueBlocks(w) ==
 \* quota of the running Pods. Override: UnreserveIfCovered.
 UnreserveAllowed(w) == TRUE
 
+\* The guard of AdmitAfterChecks holds for w: the Workload reconciler
+\* sets Admitted before the queue checks. Reconcile calls
+\* syncAdmittedCondition before reconcileQuotaReserved, with the same
+\* copy. Then markUnadmitted does not run, because the Workload is
+\* admitted. So a queue stop does not remove the reservation of a Workload
+\* with all checks Ready. Without the tracked check states
+\* (~TracksChecks), the checks are abstract, and the queue stop can come
+\* first.
+\* @code: pkg/controller/core.WorkloadReconciler.Reconcile
+\* @code: pkg/controller/core.WorkloadReconciler.syncAdmittedCondition
+SyncAdmits(w) ==
+    /\ TracksChecks /\ AdmissionChecks
+    /\ AdmitsOnlyActive(w) /\ ~evicted[w]
+    /\ AdmitChecksReady(w)
+
 \* The Workload reconciler removes the reservation of a Workload that is
 \* not admitted, because its LocalQueue or ClusterQueue is stopped,
 \* terminating or missing. It reads seen[w] and writes with a strict
@@ -2146,6 +2163,7 @@ UnreserveOnQueueStop(w) ==
     /\ reserved[w] /\ ~admitted[w] /\ ~finished[w]
     /\ QueueBlocks(w)
     /\ NoCheckEviction(w)
+    /\ ~SyncAdmits(w)
     /\ UnreserveAllowed(w)
     /\ StrictWrite(w)
     /\ Contract!ClearReservation(w)
