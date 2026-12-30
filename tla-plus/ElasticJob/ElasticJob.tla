@@ -34,14 +34,21 @@ VARIABLES
     \* Eviction and quota release of A, and the Job that ran before scale-up.
     \* @writes: api kueue.x-k8s.io/Workload
     \* @writes: api batch/Job
-    drain
+    drain,
+    \* The finalizer, probe writes, and the reconciler's withdrawal request.
+    \* @writes: api kueue.x-k8s.io/Workload
+    withdrawal
 
 interactionVars == <<originalActive, replacementActive, observedInactive,
-                     snapshot, cancelRead, startedOnReplacement, drain>>
+                     snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 vars == <<scaleRequested, replacement, originalFinished, extraPod, queueHeld,
           originalActive, replacementActive, observedInactive, snapshot,
-          cancelRead, startedOnReplacement, drain>>
+          cancelRead, startedOnReplacement, drain, withdrawal>>
+
+WithdrawalInit ==
+    [finalizer |-> TRUE, statusChanged |-> FALSE, recreated |-> FALSE,
+     phase |-> "idle", read |-> <<>>, hadConflict |-> FALSE, staleDelete |-> FALSE]
 
 InteractionStateInit(jobRunning) ==
     /\ originalActive = TRUE
@@ -51,6 +58,7 @@ InteractionStateInit(jobRunning) ==
     /\ cancelRead = FALSE
     /\ startedOnReplacement = FALSE
     /\ drain = [originalQuota |-> "held", originalJobRunning |-> jobRunning]
+    /\ withdrawal = WithdrawalInit
 
 Init ==
     /\ scaleRequested = FALSE
@@ -197,7 +205,7 @@ DeactivateOriginal ==
     /\ Lifecycle!Deactivate(originalActive)
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalFinished, replacementActive, replacement,
-                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
+                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 \* @env: kubernetes: Deliver the original slice's deactivation.
 ObserveDeactivation ==
@@ -205,7 +213,7 @@ ObserveDeactivation ==
     /\ observedInactive' = TRUE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   snapshot, cancelRead, startedOnReplacement, drain>>
+                   snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 KeepInactiveInCache == FALSE
 
@@ -219,7 +227,7 @@ SelectProbe ==
                    ELSE IF KeepInactiveInCache THEN "inactive" ELSE "absent"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   observedInactive, cancelRead, startedOnReplacement, drain>>
+                   observedInactive, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
 ReadPendingProbeForCancellation ==
@@ -227,7 +235,7 @@ ReadPendingProbeForCancellation ==
     /\ cancelRead' = TRUE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   observedInactive, snapshot, startedOnReplacement, drain>>
+                   observedInactive, snapshot, startedOnReplacement, drain, withdrawal>>
 
 \* The conditional delete succeeds only while B is still pending.
 \* Keep the finalizer until Kueue observes the deletion.
@@ -238,7 +246,7 @@ RequestProbeDeletion ==
     /\ replacement' = "deleting"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive,
-                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
+                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
 FinishProbeDeletion ==
@@ -246,7 +254,7 @@ FinishProbeDeletion ==
     /\ replacement' = "deleted"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive,
-                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
+                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 \* A failed copy can leave this step pending. Model its successful write.
 \* https://github.com/kubernetes-sigs/kueue/pull/20391
@@ -258,7 +266,7 @@ CopyDeactivation ==
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacement,
                    observedInactive,
-                   snapshot, cancelRead, startedOnReplacement, drain>>
+                   snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 CanReconcilerFinishOriginal == replacement \in {"reserved", "admitted"}
 
@@ -272,7 +280,7 @@ ReconcilerFinishOriginal ==
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, replacementActive, replacement,
                    observedInactive,
-                   snapshot, cancelRead, startedOnReplacement, drain>>
+                   snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
 
 \* https://github.com/kubernetes-sigs/kueue/pull/20391
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileSuspendedJob
@@ -282,7 +290,7 @@ StartOnProbe ==
     /\ startedOnReplacement' = TRUE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   observedInactive, snapshot, cancelRead, drain>>
+                   observedInactive, snapshot, cancelRead, drain, withdrawal>>
 
 \* @env: model: Wait for another reconcile or keep the final state.
 Wait == UNCHANGED vars
@@ -315,7 +323,7 @@ EvictOriginal ==
     /\ drain' = [drain EXCEPT !.originalQuota = "evicted"]
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
                    originalActive, replacementActive, replacement, observedInactive,
-                   snapshot, cancelRead, startedOnReplacement>>
+                   snapshot, cancelRead, startedOnReplacement, withdrawal>>
 
 \* @code: pkg/controller/core.WorkloadReconciler.reconcileInactive
 EvictReplacement ==
@@ -323,7 +331,7 @@ EvictReplacement ==
     /\ replacement' = "evicted"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
                    originalActive, replacementActive, observedInactive, snapshot,
-                   cancelRead, startedOnReplacement, drain>>
+                   cancelRead, startedOnReplacement, drain, withdrawal>>
 
 \* Model the completion of Job suspension and Pod drain in one step.
 \* @code: pkg/controller/jobframework.JobReconciler.stopJob
@@ -336,7 +344,7 @@ StopDeactivatedJob ==
     /\ startedOnReplacement' = FALSE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
                    originalActive, replacementActive, replacement, observedInactive,
-                   snapshot, cancelRead>>
+                   snapshot, cancelRead, withdrawal>>
 
 \* @code: pkg/controller/jobframework.JobReconciler.clearAdmissionAfterEviction
 ReleaseOriginalQuota ==
@@ -344,7 +352,7 @@ ReleaseOriginalQuota ==
     /\ drain' = [drain EXCEPT !.originalQuota = "released"]
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
                    originalActive, replacementActive, replacement, observedInactive,
-                   snapshot, cancelRead, startedOnReplacement>>
+                   snapshot, cancelRead, startedOnReplacement, withdrawal>>
 
 \* The Job reconciler clears admission for the current slice. The
 \* normalizer can finish an evicted replacement that lost the handoff.
@@ -355,7 +363,7 @@ ReleaseReplacementQuota ==
     /\ replacement' = "released"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
                    originalActive, replacementActive, observedInactive, snapshot,
-                   cancelRead, startedOnReplacement, drain>>
+                   cancelRead, startedOnReplacement, drain, withdrawal>>
 
 DeactivationNext ==
     \/ InteractionNext
@@ -371,5 +379,103 @@ DeactivationComplete ==
 
 \* Origin: after deactivation, the Job stops and its slices release quota.
 DeactivationDrainsQuota == (~originalActive) ~> DeactivationComplete
+
+\* Start with a partial-preemption request on A that withdraws pending B.
+\* Use the finalizer-first path in https://github.com/kubernetes-sigs/kueue/pull/19709.
+
+WithdrawalUID == IF withdrawal.recreated THEN "second" ELSE "first"
+
+\* These facts record all writes to B in this scenario.
+WithdrawalVersion ==
+    [recreated |-> withdrawal.recreated, finalizer |-> withdrawal.finalizer,
+     statusChanged |-> withdrawal.statusChanged, replacement |-> replacement]
+
+WithdrawalSnapshot == [uid |-> WithdrawalUID, version |-> WithdrawalVersion]
+WithdrawalSnapshotCurrent == withdrawal.read = WithdrawalSnapshot
+CanDeleteWithdrawnProbe == WithdrawalSnapshotCurrent
+
+withdrawalContext ==
+    <<scaleRequested, originalFinished, extraPod, queueHeld, originalActive,
+      replacementActive, observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
+
+\* @code: pkg/workloadslicing.normalizeActiveSlices
+ReadWithdrawalProbe ==
+    /\ withdrawal.phase = "idle" /\ replacement = "pending"
+    /\ withdrawal' = [withdrawal EXCEPT !.phase = "remove-finalizer",
+                      !.read = WithdrawalSnapshot]
+    /\ UNCHANGED <<withdrawalContext, replacement>>
+
+\* Update the version with the result of the finalizer write.
+\* @code: pkg/workload.RemoveFinalizer
+RemoveWithdrawalFinalizer ==
+    /\ withdrawal.phase = "remove-finalizer"
+    /\ LET hadFinalizer == withdrawal.read.version.finalizer
+       IN IF hadFinalizer
+          THEN /\ WithdrawalSnapshotCurrent
+               /\ withdrawal' = [withdrawal EXCEPT !.finalizer = FALSE,
+                                 !.phase = "delete",
+                                 !.read = [WithdrawalSnapshot EXCEPT !.version.finalizer = FALSE]]
+          ELSE withdrawal' = [withdrawal EXCEPT !.phase = "delete"]
+    /\ UNCHANGED <<withdrawalContext, replacement>>
+
+\* @env: model: Change the probe status without a quota reservation.
+WritePendingProbeStatus ==
+    /\ withdrawal.phase = "delete" /\ replacement = "pending"
+    /\ ~withdrawal.statusChanged
+    /\ withdrawal' = [withdrawal EXCEPT !.statusChanged = TRUE]
+    /\ UNCHANGED <<withdrawalContext, replacement>>
+
+\* @env: user: Delete the pending probe after the finalizer is gone.
+DeletePendingProbeExternally ==
+    /\ withdrawal.phase = "delete" /\ replacement = "pending"
+    /\ ~withdrawal.finalizer /\ ~withdrawal.recreated
+    /\ replacement' = "absent"
+    /\ UNCHANGED <<scaleRequested, originalFinished, extraPod, queueHeld, interactionVars>>
+
+\* @env: user: Create a pending probe with the same name and a different UID.
+RecreateWithdrawalProbe ==
+    /\ withdrawal.phase = "delete" /\ replacement = "absent"
+    /\ ~withdrawal.recreated
+    /\ replacement' = "pending"
+    /\ withdrawal' = [withdrawal EXCEPT !.recreated = TRUE, !.finalizer = TRUE]
+    /\ UNCHANGED withdrawalContext
+
+\* @code: pkg/workloadslicing.normalizeActiveSlices
+RetryWithdrawal ==
+    /\ \/ /\ withdrawal.phase = "remove-finalizer"
+          /\ withdrawal.read.version.finalizer
+          /\ ~WithdrawalSnapshotCurrent
+       \/ /\ withdrawal.phase = "delete"
+          /\ ~CanDeleteWithdrawnProbe
+    /\ withdrawal' = [withdrawal EXCEPT !.phase = "idle",
+                      !.hadConflict = replacement # "absent"]
+    /\ UNCHANGED <<withdrawalContext, replacement>>
+
+\* The preconditions apply to the API write. Use its saved object version.
+\* @code: pkg/workloadslicing.normalizeActiveSlices
+DeleteWithdrawnProbe ==
+    /\ withdrawal.phase = "delete" /\ replacement # "absent"
+    /\ CanDeleteWithdrawnProbe
+    /\ replacement' = IF withdrawal.finalizer THEN "deleting" ELSE "deleted"
+    /\ withdrawal' = [withdrawal EXCEPT !.phase = "done",
+                      !.staleDelete = ~WithdrawalSnapshotCurrent]
+    /\ UNCHANGED withdrawalContext
+
+WithdrawalNext ==
+    \/ SelectProbe
+    \/ (snapshot # "none" /\ ReserveReplacement)
+    \/ AdmitReplacement
+    \/ FinishOriginal \/ ReconcilerFinishOriginal
+    \/ ReadWithdrawalProbe \/ RemoveWithdrawalFinalizer
+    \/ WritePendingProbeStatus \/ DeletePendingProbeExternally \/ RecreateWithdrawalProbe
+    \/ RetryWithdrawal \/ DeleteWithdrawnProbe \/ Wait
+
+\* Origin: the delete request uses the saved UID and resource version.
+WithdrawalDeleteUsesCurrentSnapshot == ~withdrawal.staleDelete
+
+\* Origin: the reconciler removes a withdrawn pending probe or keeps a probe with quota.
+WithdrawalSettles ==
+    (replacement = "pending")
+      ~> (replacement \in {"deleted", "absent"} \/ (replacement = "admitted" /\ originalFinished))
 
 ====

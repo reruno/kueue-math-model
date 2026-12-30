@@ -70,4 +70,31 @@ NoFreshReservation ==
 NoCancellationDrain == ~(replacement = "deleted" /\ DeactivationComplete)
 NoReservationDrain == ~(replacement = "released" /\ DeactivationComplete)
 
+
+\* Schedule and retry an enabled write when its inputs stay the same.
+\* An admission check eventually succeeds when the probe keeps its reservation.
+WithdrawalSpec ==
+    /\ InitInteraction
+    /\ [][WithdrawalNext]_vars
+    /\ WF_vars(ReadWithdrawalProbe)
+    /\ WF_vars(RemoveWithdrawalFinalizer)
+    /\ WF_vars(RetryWithdrawal)
+    /\ WF_vars(DeleteWithdrawnProbe)
+    /\ WF_vars(AdmitReplacement)
+    /\ WF_vars(ReconcilerFinishOriginal)
+
+IgnoreWithdrawalPreconditions == TRUE
+NoWithdrawalDelete == FALSE
+
+NoWithdrawalRetryAfterStatusWrite ==
+    ~(withdrawal.hadConflict /\ withdrawal.statusChanged /\ replacement = "deleted")
+
+NoWithdrawalRetryAfterRecreation ==
+    ~(withdrawal.hadConflict /\ withdrawal.recreated /\ replacement = "deleted")
+
+NoWithdrawalSurvivor ==
+    ~(withdrawal.hadConflict /\ ~withdrawal.finalizer
+      /\ ~withdrawal.statusChanged /\ ~withdrawal.recreated
+      /\ replacement = "admitted" /\ originalFinished)
+
 ====

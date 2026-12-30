@@ -60,6 +60,27 @@ The check assumes that a controller step can eventually succeed if it
 stays enabled. It also assumes that the Job's Pods eventually drain
 after suspension and that the user leaves the slice inactive.
 
+## Withdraw a pending scale-up probe
+
+The [withdrawal PR at `fae33ae`](https://github.com/kubernetes-sigs/kueue/pull/19709/commits/fae33aeb9526a6482d134302561784908b327db4)
+starts cancellation when a partial-preemption request on A withdraws
+pending B. The Job reconciler reads B and removes its finalizer. It
+then requests deletion with the UID and resource version from that
+write. If the finalizer is already absent, the reconciler uses the
+version from its read.
+
+A quota reservation or another status write can make that request stale.
+The model also lets a client delete and recreate B once under the same name.
+On a conflict, the reconciler tries again with a fresh read. It can delete
+a pending probe. If B has a reservation, the normal handoff can finish A
+and admit B with its finalizer still absent.
+
+The check assumes the withdrawal request persists. It assumes that
+enabled controller steps and AdmissionChecks eventually succeed. The
+survivor check stops at admission and handoff. It uses the finalizer-first
+PR in isolation because the cancellation PR changes the same deletion
+path to delete first.
+
 ## Reuse the handoff actions
 
 The scale-up and integration checks use the same `ReserveReplacement`,
@@ -90,6 +111,11 @@ reserve B with or without immediate admission.
 | Configuration suffix | Expected result |
 | --- | --- |
 | `.scheduler.cfg` | With the current cache behavior, the checked traces preserve deactivation. |
+| `.withdrawal.cfg` | Conditional deletion protects changed probes. Withdrawal eventually deletes the pending probe or completes the admitted handoff. |
+| `.broken-withdrawal-stale-delete.cfg` | Without the preconditions, a stale delete can succeed. |
+| `.broken-withdrawal-no-delete.cfg` | If the reconciler cannot delete a pending probe, the progress property fails. |
+| `.witness-withdrawal-status-write-retry.cfg` and `.witness-withdrawal-recreated-probe-retry.cfg` | The reconciler can retry after a stale delete and use a fresh read. |
+| `.witness-withdrawal-reservation-survives.cfg` | The probe can reserve quota before deletion and complete handoff without the finalizer. |
 | `.deactivation-drains-quota.cfg` | After deactivation, the Job stops and both slices stop consuming quota. |
 | `.broken-deactivation-retain-quota.cfg` | With replacement quota release disabled, TLC finds a violation of the eventual release property. |
 | `.witness-deactivation-cancellation-drains.cfg` and `.witness-deactivation-reservation-drains.cfg` | Both race outcomes can reach a stopped Job with its quota released. |
