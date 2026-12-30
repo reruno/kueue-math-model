@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -97,24 +98,27 @@ var textFields = map[string]bool{fEnv: true, fWrites: true, fNotModeled: true}
 // ReadModules parses the specs in dir/tla-plus. It skips the MC*.tla files,
 // because they hold only TLC configuration.
 func ReadModules(dir string) ([]*Module, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "tla-plus", "*", "*.tla"))
-	if err != nil {
-		return nil, err
-	}
-	shared, _ := filepath.Glob(filepath.Join(dir, "tla-plus", "*.tla"))
 	var out []*Module
-	for _, f := range append(shared, files...) {
-		if strings.HasPrefix(filepath.Base(f), "MC") {
-			continue
-		}
-		rel, _ := filepath.Rel(dir, f)
-		m, err := ParseModule(f, filepath.ToSlash(rel))
+	err := filepath.WalkDir(filepath.Join(dir, "tla-plus"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, m)
-	}
-	return out, nil
+		if entry.IsDir() || filepath.Ext(path) != ".tla" || strings.HasPrefix(entry.Name(), "MC") ||
+			strings.Contains(entry.Name(), "_TTrace_") {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		module, err := ParseModule(path, filepath.ToSlash(rel))
+		if err != nil {
+			return err
+		}
+		out = append(out, module)
+		return nil
+	})
+	return out, err
 }
 
 // line is one source line, split into code and comment.

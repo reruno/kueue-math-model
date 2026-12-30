@@ -9,17 +9,14 @@ TLA_URL     := https://github.com/reruno/kueue-math-model/releases/download/tool
 TLA_SHA256  := b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
 TLA_JAR     := $(CURDIR)/tools/tla2tools-$(TLA_VERSION).jar
 
-# Each folder tla-plus/<Subsystem>/ holds one or more specs: <Spec>.tla,
-# MC<Spec>.tla and the configurations MC<Spec>*.cfg.
-TLA_SPECS := $(notdir $(patsubst %/,%,$(wildcard tla-plus/*/)))
+# A subsystem folder can contain models and nested subsystem folders.
+TLA_CONFIGS := $(sort $(shell find tla-plus -type f -name 'MC*.cfg'))
+TLA_DIRS    := $(sort $(dir $(shell find tla-plus -type f -name '*.tla')))
 
-# TLC runs in the folder of each configuration, so that it finds the spec
-# modules.
-# TLA-Library lets it also find the shared modules in tla-plus/ and the
-# modules of the other specs (a lower level instantiates a higher level).
+# TLC runs next to the configuration and searches every module directory.
 empty :=
 space := $(empty) $(empty)
-TLA_LIBRARY := $(subst $(space),:,$(CURDIR)/tla-plus $(addprefix $(CURDIR)/tla-plus/,$(TLA_SPECS)))
+TLA_LIBRARY := $(subst $(space),:,$(sort $(CURDIR)/tla-plus $(addprefix $(CURDIR)/,$(patsubst %/,%,$(TLA_DIRS)))))
 # "make tlc" runs one configuration. TLC_HEAP limits the Java heap, and
 # TLC_WORKERS sets the threads. More threads do not use more heap. flock
 # lets only one TLC run or pool at a time. "-lncheck final" checks the
@@ -52,7 +49,7 @@ LIVE_HEAP   ?= 2800m
 JOB_WORKERS ?= 6
 TLC_MEM     ?= 7G
 SIM_SECONDS ?= 120
-# SPEC=<Subsystem> runs only the configurations of tla-plus/<Subsystem>/,
+# SPEC=<Subsystem> runs the configurations under tla-plus/<Subsystem>/,
 # for example "make check-quick SPEC=ElasticJob". CFGS=<files> runs only
 # these configurations. CACHE=0 runs each configuration again, also if a
 # run with the same inputs passed before (see "The cache of results" in
@@ -60,7 +57,8 @@ SIM_SECONDS ?= 120
 SPEC        ?=
 CFGS        ?=
 CACHE       ?= 1
-TLC_CFGS    := $(or $(CFGS),$(wildcard $(addprefix tla-plus/,$(addsuffix /MC*.cfg,$(or $(SPEC),$(TLA_SPECS))))))
+TLC_SELECTED := $(if $(SPEC),$(filter $(addsuffix /%,$(addprefix tla-plus/,$(SPEC))),$(TLA_CONFIGS)),$(TLA_CONFIGS))
+TLC_CFGS    := $(or $(CFGS),$(TLC_SELECTED))
 # A make pattern has only one %, so filter cannot match "%.broken-%".
 TLC_EXPECT  := $(foreach c,$(TLC_CFGS),$(if $(or $(findstring .broken-,$(c)),$(findstring .witness-,$(c)),$(findstring .finding-,$(c))),$(c)))
 TLC_CORRECT := $(filter-out $(TLC_EXPECT),$(TLC_CFGS))
@@ -194,7 +192,8 @@ $(TLA_JAR):
 
 # Delete the TLC output.
 clean:
-	rm -rf states tla-plus/*/*_TTrace_*
+	rm -rf states
+	find tla-plus -type f -name '*_TTrace_*' -delete
 
 # The drift tool (docs/drift-detection.md). It compares the Kueue code at
 # BASE and HEAD, and writes drift-report.md. make fails if the
@@ -384,7 +383,7 @@ trace-check: $(TRACE) $(TLA_JAR)
 # coverage on, then checks their traces (layer 3).
 TESTGEN_CFG   ?= tla-plus/Lifecycle/TestgenLifecycle.cfg
 TESTGEN_FILE  ?= $(TRACE_DIR)/$(TRACE_PKG)/zz_conformance_generated_test.go
-TESTGEN_QUOTA := $(shell sed -n 's/^ *Quota = \([0-9]*\).*/\1/p' $(TESTGEN_CFG))
+TESTGEN_QUOTA = $(shell sed -n 's/^ *Quota = \([0-9]*\).*/\1/p' $(TESTGEN_CFG))
 
 testgen: $(TRACE) $(TLA_JAR)
 	@mkdir -p $(TRACE_OUT)/testgen
