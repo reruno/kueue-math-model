@@ -3,6 +3,8 @@
 \* Controller findings 1, 2, 3, 5, 6, 9, 20 and 21.
 \* Two Workloads compete for one unit of quota. The API server and the
 \* current manager can disagree on whether the first claim uses it.
+Lifecycle == INSTANCE WorkloadDeactivation
+
 CONSTANT Scenario
 VARIABLES
     \* The first Workload is active and may own an API reservation.
@@ -60,9 +62,9 @@ Assume ==
 \* @env: user: Deactivate the first Workload.
 Deactivate ==
     /\ Scenario \in {"inactive", "reactivation", "deactivation"}
-    /\ active /\ ~deactivated
+    /\ ~deactivated
     /\ IF Scenario = "deactivation" THEN firstReserved ELSE request = "sent"
-    /\ active' = FALSE
+    /\ Lifecycle!Deactivate(active)
     /\ deactivated' = TRUE
     /\ UNCHANGED <<firstReserved, secondReserved, queueLive,
                    charged, request, restarted>>

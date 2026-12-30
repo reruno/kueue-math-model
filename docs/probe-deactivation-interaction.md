@@ -59,6 +59,11 @@ snapshot conditions for reservation and completion:
 (snapshot = (IF originalActive THEN "active" ELSE "inactive") /\ FinishOriginal)
 ```
 
+Both the reservation lifecycle check and the handoff use
+[WorkloadDeactivation.tla](../tla-plus/WorkloadLifecycle/WorkloadDeactivation.tla).
+It defines the change from an active Workload to an inactive Workload.
+The callers keep their own guards.
+
 The admission-check case uses this same interaction model. Its
 configuration disables deactivation and makes the reservation leave B
 unadmitted. TLC can then check whether the scheduler finishes A before

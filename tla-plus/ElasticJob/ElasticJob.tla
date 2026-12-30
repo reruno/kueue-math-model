@@ -3,6 +3,8 @@
 \* KEP-77, Story 2: one admitted batch Job grows from one Pod to two.
 \* https://github.com/kubernetes-sigs/kueue/tree/e79c27d20973ccf21853e6f220e5789a8e42dab4/keps/77-dynamically-sized-jobs
 
+Lifecycle == INSTANCE WorkloadDeactivation
+
 VARIABLES
     \* One request raises Job parallelism from one to two.
     \* @writes: api batch/Job
@@ -187,8 +189,8 @@ AllowDeactivation == TRUE
 
 \* @env: user: Deactivate the original WorkloadSlice.
 DeactivateOriginal ==
-    /\ AllowDeactivation /\ originalActive /\ ~originalFinished
-    /\ originalActive' = FALSE
+    /\ AllowDeactivation /\ ~originalFinished
+    /\ Lifecycle!Deactivate(originalActive)
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalFinished, replacementActive, replacement,
                    observedInactive, snapshot, cancelRead, startedOnReplacement>>
@@ -246,8 +248,8 @@ FinishProbeDeletion ==
 \* @code: pkg/workloadslicing.normalizeActiveSlices
 CopyDeactivation ==
     /\ ~originalActive /\ ~originalFinished
-    /\ replacement = "admitted" /\ replacementActive
-    /\ replacementActive' = FALSE
+    /\ replacement = "admitted"
+    /\ Lifecycle!Deactivate(replacementActive)
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacement,
                    observedInactive,
