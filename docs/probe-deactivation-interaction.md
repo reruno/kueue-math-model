@@ -25,7 +25,7 @@ Reconciler check:  pending -> deleting -> deleted
 With those local states, the scheduler can admit its B and the reconciler
 can delete its B. Neither action can affect the other check.
 
-The [interaction model](../tla-plus/ElasticJob/ElasticJobScheduler.tla)
+The [interaction model](../tla-plus/ElasticJob/ElasticJob.tla)
 uses the same B in both actions. It also tracks A and the observations
 that the scheduler and reconciler use.
 
@@ -49,21 +49,15 @@ snapshot if the cache retains inactive A.
 
 ## Reuse the handoff actions
 
-[ElasticJobHandoff.tla](../tla-plus/ElasticJob/ElasticJobHandoff.tla)
-defines three shared actions: reserve the replacement, admit a reserved
-replacement, and finish the original. The existing scale-up check and
-the interaction model both instantiate this module. The interaction
-model maps the shared replacement state to its probe:
+The scale-up and integration checks use the same `ReserveReplacement`,
+`AdmitReplacement`, and `FinishOriginal` actions in `ElasticJob.tla`.
+The integration configurations select `InteractionNext`. It adds the
+snapshot conditions for reservation and completion:
 
 ```tla
-Handoff == INSTANCE ElasticJobHandoff WITH
-    replacement <- probe,
-    ReservationResults <- ReservationResults
+(snapshot # "none" /\ ReserveReplacement)
+(snapshot = (IF originalActive THEN "active" ELSE "inactive") /\ FinishOriginal)
 ```
-
-The interaction model adds the snapshot guard and leaves its other
-variables unchanged when it uses a shared action. The existing
-scale-up model uses the same actions with its own local conditions.
 
 The admission-check case uses this same interaction model. Its
 configuration disables deactivation and makes the reservation leave B
@@ -76,21 +70,21 @@ admission to match the original probe experiment.
 
 | Configuration suffix | Expected result |
 | --- | --- |
-| `.cfg` | With the current cache behavior, the checked traces preserve deactivation. |
-| `.finding-lost-deactivation.cfg` | When the cache retains inactive A, TLC can find a scheduler finish that loses the deactivation. |
-| `.finding-restarts-deactivated-job.cfg` | The replacement can then start the Job. |
-| `.control-finish-only-active.cfg` | With the scheduler finish guard, the checked traces preserve deactivation even if the cache retains A. |
-| `.witness-copied-handoff.cfg` | The reconciler can still copy deactivation and finish the handoff under that guard. |
-| `.witness-cancellation-wins.cfg` and `.witness-admission-wins.cfg` | Each side can win the conflict on B. |
-| `.finding-finish-before-checks.cfg` | The scheduler can finish A before B is admitted. |
-| `.control-finish-after-checks.cfg` | A guard that waits for admission prevents the early finish. |
-| `.witness-admitted-handoff.cfg` | The guarded path still reserves B, admits it, and finishes A. |
+| `.scheduler.cfg` | With the current cache behavior, the checked traces preserve deactivation. |
+| `.finding-scheduler-lost-deactivation.cfg` | When the cache retains inactive A, TLC can find a scheduler finish that loses the deactivation. |
+| `.finding-scheduler-restarts-deactivated-job.cfg` | The replacement can then start the Job. |
+| `.control-scheduler-finish-only-active.cfg` | With the scheduler finish guard, the checked traces preserve deactivation even if the cache retains A. |
+| `.witness-scheduler-copied-handoff.cfg` | The reconciler can still copy deactivation and finish the handoff under that guard. |
+| `.witness-scheduler-cancellation-wins.cfg` and `.witness-scheduler-admission-wins.cfg` | Each side can win the conflict on B. |
+| `.finding-scheduler-finish-before-checks.cfg` | The scheduler can finish A before B is admitted. |
+| `.control-scheduler-finish-after-checks.cfg` | A guard that waits for admission prevents the early finish. |
+| `.witness-scheduler-admitted-handoff.cfg` | The guarded path still reserves B, admits it, and finishes A. |
 
 Run the suite with `make check-ci`. To read the loss trace with TLC
 when GitHub is unavailable, use:
 
 ```sh
-make tlc CFG=tla-plus/ElasticJob/MCElasticJobScheduler.finding-lost-deactivation.cfg
+make tlc CFG=tla-plus/ElasticJob/MCElasticJob.finding-scheduler-lost-deactivation.cfg
 ```
 
 The check omits extra slices, reactivation, quota contention, and Pod
