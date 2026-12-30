@@ -52,31 +52,30 @@ CreateExtraPod ==
 
 ReservationResults == {"reserved", "admitted"}
 
+Handoff == INSTANCE ElasticJobHandoff WITH ReservationResults <- ReservationResults
+
 \* The scheduler reserves quota for the replacement. The same patch can
 \* admit it when its AdmissionChecks are ready.
 \* @code: pkg/scheduler.Scheduler.admit
 ReserveReplacement ==
-    /\ replacement = "pending"
-    /\ replacement' \in ReservationResults
-    /\ UNCHANGED <<scaleRequested, originalFinished, extraPod, queueHeld>>
+    /\ Handoff!ReserveReplacement
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld>>
 
-CanFinishOriginal == replacement \in {"reserved", "admitted"}
+CanFinishOriginal == TRUE
 
 \* The scheduler finishes the original WorkloadSlice in a separate write.
 \* @code: pkg/scheduler.Scheduler.replaceWorkloadSlice
 FinishOriginal ==
     /\ CanFinishOriginal
-    /\ ~originalFinished
-    /\ originalFinished' = TRUE
-    /\ UNCHANGED <<scaleRequested, replacement, extraPod, queueHeld>>
+    /\ Handoff!FinishOriginal
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld>>
 
 \* The Workload reconciler admits the replacement after its checks pass.
 \* @code: pkg/workload.SyncAdmittedCondition
 AdmitReplacement ==
-    /\ replacement = "reserved"
     /\ ~queueHeld
-    /\ replacement' = "admitted"
-    /\ UNCHANGED <<scaleRequested, originalFinished, extraPod, queueHeld>>
+    /\ Handoff!AdmitReplacement
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld>>
 
 \* @env: user: Hold the LocalQueue while the replacement waits for admission.
 HoldQueue ==

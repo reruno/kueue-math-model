@@ -21,8 +21,9 @@ check_finding OriginalPodHasAdmission ElasticJob/MCElasticJob.finding-finish-bef
 check_finding OriginalPodHasQuota ElasticJob/MCElasticJob.finding-unreserve-new-slot.cfg
 check_finding ContractJobCompletionFreesQuota ElasticJob/MCElasticJobCompletion.finding-done-job-keeps-slot.cfg
 check_finding RunningPodsWithinReplacementGrant ElasticJob/MCElasticJobPartial.finding-partial-floor-capped.cfg
-check_finding DeactivationPreserved ElasticJob/MCElasticJobProbeInteraction.finding-lost-deactivation.cfg
-check_finding NoStartAfterDeactivation ElasticJob/MCElasticJobProbeInteraction.finding-restarts-deactivated-job.cfg
+check_finding OriginalPodHasAdmission ElasticJob/MCElasticJobScheduler.finding-finish-before-checks.cfg
+check_finding DeactivationPreserved ElasticJob/MCElasticJobScheduler.finding-lost-deactivation.cfg
+check_finding NoStartAfterDeactivation ElasticJob/MCElasticJobScheduler.finding-restarts-deactivated-job.cfg
 check_finding RestartKeepsAdmission ElasticJob/MCElasticJobRetirement.finding-late-finish.cfg
 check_finding FinishedStaysFinished ElasticJob/MCElasticJobStatusWrites.finding-stale-admission.cfg
 check_finding FinishedStaysFinished ElasticJob/MCElasticJobStatusWrites.finding-stale-no-fit.cfg

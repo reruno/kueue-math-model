@@ -1,7 +1,7 @@
----- MODULE ElasticJobProbeInteraction ----
+---- MODULE ElasticJobScheduler ----
 
-\* The proposed KEP starts here with an admitted original slice A and a
-\* pending replacement B. B has no AdmissionChecks in this scenario.
+\* Scheduler and controller writes during a WorkloadSlice handoff.
+\* Start with an admitted original A and a pending replacement B.
 \* https://github.com/kubernetes-sigs/kueue/pull/20249
 
 VARIABLES
@@ -21,6 +21,13 @@ VARIABLES
 vars == <<originalActive, originalFinished, probeActive, probe,
           observedInactive, snapshot, cancelRead, startedOnProbe>>
 
+ReservationResults == {"reserved", "admitted"}
+AllowDeactivation == TRUE
+
+Handoff == INSTANCE ElasticJobHandoff WITH
+    replacement <- probe,
+    ReservationResults <- ReservationResults
+
 Init ==
     /\ originalActive = TRUE
     /\ originalFinished = FALSE
@@ -33,7 +40,7 @@ Init ==
 
 \* @env: user: Deactivate the original WorkloadSlice.
 DeactivateOriginal ==
-    /\ originalActive /\ ~originalFinished
+    /\ AllowDeactivation /\ originalActive /\ ~originalFinished
     /\ originalActive' = FALSE
     /\ UNCHANGED <<originalFinished, probeActive, probe,
                    observedInactive, snapshot, cancelRead, startedOnProbe>>
@@ -61,11 +68,17 @@ SelectProbe ==
 \* scenario models deletion as the only competing write to pending B.
 \* https://github.com/kubernetes-sigs/kueue/pull/19708
 \* @code: pkg/scheduler.Scheduler.patchWorkloadAdmission
-ReserveAndAdmitProbe ==
-    /\ snapshot # "none" /\ probe = "pending"
-    /\ probe' = "admitted"
-    /\ UNCHANGED <<originalActive, originalFinished, probeActive,
-                   observedInactive, snapshot, cancelRead, startedOnProbe>>
+ReserveProbe ==
+    /\ snapshot # "none"
+    /\ Handoff!ReserveReplacement
+    /\ UNCHANGED <<originalActive, probeActive, observedInactive,
+                   snapshot, cancelRead, startedOnProbe>>
+
+\* @code: pkg/workload.SyncAdmittedCondition
+AdmitProbe ==
+    /\ Handoff!AdmitReplacement
+    /\ UNCHANGED <<originalActive, probeActive, observedInactive,
+                   snapshot, cancelRead, startedOnProbe>>
 
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
 ReadPendingProbeForCancellation ==
@@ -108,11 +121,10 @@ SchedulerMayFinish == TRUE
 \* @code: pkg/scheduler.Scheduler.replaceWorkloadSlice
 \* @code: pkg/workload.Finish
 SchedulerFinishOriginal ==
-    /\ probe = "admitted" /\ ~originalFinished
     /\ snapshot = (IF originalActive THEN "active" ELSE "inactive")
     /\ SchedulerMayFinish
-    /\ originalFinished' = TRUE
-    /\ UNCHANGED <<originalActive, probeActive, probe, observedInactive,
+    /\ Handoff!FinishOriginal
+    /\ UNCHANGED <<originalActive, probeActive, observedInactive,
                    snapshot, cancelRead, startedOnProbe>>
 
 \* https://github.com/kubernetes-sigs/kueue/pull/20391
@@ -138,7 +150,7 @@ Wait == UNCHANGED vars
 
 Next ==
     \/ DeactivateOriginal \/ ObserveDeactivation \/ SelectProbe
-    \/ ReserveAndAdmitProbe \/ ReadPendingProbeForCancellation
+    \/ ReserveProbe \/ AdmitProbe \/ ReadPendingProbeForCancellation
     \/ RequestProbeDeletion \/ FinishProbeDeletion \/ CopyDeactivation
     \/ SchedulerFinishOriginal \/ ReconcilerFinishOriginal \/ StartOnProbe \/ Wait
 
@@ -147,5 +159,9 @@ DeactivationPreserved == (~originalActive /\ originalFinished) => ~probeActive
 
 \* Origin: proposed KEP-77. The replacement cannot restart a deactivated Job.
 NoStartAfterDeactivation == startedOnProbe => originalActive
+
+\* Origin: the Workload lifecycle admission contract. Use this check when
+\* the old Pod continues to run throughout the slice handoff.
+OriginalPodHasAdmission == originalFinished => probe = "admitted"
 
 ====
