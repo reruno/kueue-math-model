@@ -81,6 +81,25 @@ survivor check stops at admission and handoff. It uses the finalizer-first
 PR in isolation because the cancellation PR changes the same deletion
 path to delete first.
 
+## Combine deactivation and partial preemption
+
+[The cancellation change](https://github.com/kubernetes-sigs/kueue/pull/19708)
+uses the same delete-first order for withdrawal and deactivation.
+The [transfer change](https://github.com/kubernetes-sigs/kueue/pull/20391)
+lets a reservation that wins the race inherit deactivation.
+
+`CombinedNext` lets TLC interleave both cancellation triggers with
+scheduler nomination, quota reservation, admission, handoff, eviction,
+and quota release. A partial-preemption request on A can arrive or
+complete while a reconcile still holds a pending copy of B. A scheduler
+finish based on an older partial-preemption state fails its version check.
+
+The check assumes one partial-preemption request and one probe. It models
+the request and its completion. Pod counts and delays in the scheduler
+seeing partial-preemption updates are outside this check's bounds.
+TLC checks whether B leaves pending while withdrawal stays active and
+whether deactivation still stops the Job and releases quota.
+
 ## Reuse the handoff actions
 
 The scale-up and integration checks use the same `ReserveReplacement`,
@@ -90,7 +109,9 @@ snapshot conditions for reservation and completion:
 
 ```tla
 (snapshot # "none" /\ ReserveReplacement)
-(snapshot = (IF originalActive THEN "active" ELSE "inactive") /\ FinishOriginal)
+/\ snapshot = (IF originalActive THEN "active" ELSE "inactive")
+/\ drain.selectedReclaim = drain.reclaim
+/\ FinishOriginal
 ```
 
 Both the reservation lifecycle check and the handoff use
@@ -111,6 +132,10 @@ reserve B with or without immediate admission.
 | Configuration suffix | Expected result |
 | --- | --- |
 | `.scheduler.cfg` | With the current cache behavior, the checked traces preserve deactivation. |
+| `.combined.cfg` | A pending withdrawal resolves. Deactivation still stops the Job and releases quota across the combined actions. |
+| `.broken-combined-no-cancellation.cfg` | A pending withdrawal can stall if the controller cannot request deletion. |
+| `.witness-combined-withdrawal-clears.cfg` | The partial-preemption request can clear while deletion is in progress. |
+| `.witness-combined-deactivation-after-withdrawal.cfg` | After the controller reads a withdrawal, deactivation and reservation can race and still drain the Job. |
 | `.withdrawal.cfg` | Conditional deletion protects changed probes. Withdrawal eventually deletes the pending probe or completes the admitted handoff. |
 | `.broken-withdrawal-stale-delete.cfg` | Without the preconditions, a stale delete can succeed. |
 | `.broken-withdrawal-no-delete.cfg` | If the reconciler cannot delete a pending probe, the progress property fails. |

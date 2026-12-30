@@ -43,16 +43,14 @@ NoCancellationWins ==
     ~(snapshot # "none" /\ replacement = "deleted")
 
 NoAdmissionWins ==
-    ~(cancelRead /\ replacement = "admitted")
+    ~(cancelRead # "none" /\ replacement = "admitted")
 
 
 \* Start the drain check with a Job that is still active on the original.
 InitDeactivation == InitHandoff(TRUE)
 
 \* Assume that enabled controller steps and Pod drain eventually succeed.
-DeactivationSpec ==
-    /\ InitDeactivation
-    /\ [][DeactivationNext]_vars
+DeactivationFairness ==
     /\ WF_vars(ReadPendingProbeForCancellation)
     /\ WF_vars(RequestProbeDeletion)
     /\ WF_vars(FinishProbeDeletion)
@@ -63,6 +61,11 @@ DeactivationSpec ==
     /\ WF_vars(StopDeactivatedJob)
     /\ WF_vars(ReleaseOriginalQuota)
     /\ WF_vars(ReleaseReplacementQuota)
+
+DeactivationSpec ==
+    /\ InitDeactivation
+    /\ [][DeactivationNext]_vars
+    /\ DeactivationFairness
 
 NoFreshReservation ==
     ~(snapshot = "absent" /\ replacement \in {"reserved", "admitted"})
@@ -96,5 +99,20 @@ NoWithdrawalSurvivor ==
     ~(withdrawal.hadConflict /\ ~withdrawal.finalizer
       /\ ~withdrawal.statusChanged /\ ~withdrawal.recreated
       /\ replacement = "admitted" /\ originalFinished)
+
+
+CombinedSpec ==
+    /\ InitDeactivation
+    /\ [][CombinedNext]_vars
+    /\ DeactivationFairness
+
+NoCancellationDelete == FALSE
+
+NoClearedWithdrawalWithDeletion ==
+    ~(originalActive /\ drain.reclaim = "complete" /\ replacement = "deleting")
+
+NoDeactivationAfterWithdrawalRead ==
+    ~(~originalActive /\ drain.reclaim = "pending" /\ cancelRead = "withdrawal"
+      /\ replacement = "released" /\ DeactivationComplete)
 
 ====

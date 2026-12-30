@@ -25,13 +25,14 @@ VARIABLES
     \* The scheduler's view of A and the status it saw when it picked B.
     \* @writes: none: Represent the informer and the scheduler snapshot.
     observedInactive, snapshot,
-    \* The reconciler has read B as pending and can request cancellation.
+    \* The reason for cancellation when the reconciler read B as pending.
     \* @writes: none: Represent the reconciler's copy for conditional deletion.
     cancelRead,
     \* Whether the suspended Job has started on the replacement.
     \* @writes: api batch/Job
     startedOnReplacement,
-    \* Eviction and quota release of A, and the Job that ran before scale-up.
+    \* Eviction, quota release, and partial preemption of A.
+    \* Also track the Job that ran before scale-up.
     \* @writes: api kueue.x-k8s.io/Workload
     \* @writes: api batch/Job
     drain,
@@ -55,9 +56,10 @@ InteractionStateInit(jobRunning) ==
     /\ replacementActive = TRUE
     /\ observedInactive = FALSE
     /\ snapshot = "none"
-    /\ cancelRead = FALSE
+    /\ cancelRead = "none"
     /\ startedOnReplacement = FALSE
-    /\ drain = [originalQuota |-> "held", originalJobRunning |-> jobRunning]
+    /\ drain = [originalQuota |-> "held", originalJobRunning |-> jobRunning,
+                reclaim |-> "none", selectedReclaim |-> "none"]
     /\ withdrawal = WithdrawalInit
 
 Init ==
@@ -225,14 +227,20 @@ SelectProbe ==
     /\ replacement = "pending" /\ snapshot = "none"
     /\ snapshot' = IF ~observedInactive THEN "active"
                    ELSE IF KeepInactiveInCache THEN "inactive" ELSE "absent"
+    /\ drain' = [drain EXCEPT !.selectedReclaim = drain.reclaim]
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   observedInactive, cancelRead, startedOnReplacement, drain, withdrawal>>
+                   observedInactive, cancelRead, startedOnReplacement, withdrawal>>
 
+\* A pending partial-preemption request withdraws the probe of the
+\* slice that still holds quota. Deactivation can cancel it after release.
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
+\* @code: pkg/workloadslicing.normalizeActiveSlices
 ReadPendingProbeForCancellation ==
-    /\ ~originalActive /\ replacement = "pending" /\ ~cancelRead
-    /\ cancelRead' = TRUE
+    /\ replacement = "pending" /\ cancelRead = "none"
+    /\ ~originalActive
+        \/ (drain.originalQuota = "held" /\ drain.reclaim = "pending")
+    /\ cancelRead' = IF originalActive THEN "withdrawal" ELSE "deactivation"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
                    observedInactive, snapshot, startedOnReplacement, drain, withdrawal>>
@@ -242,7 +250,7 @@ ReadPendingProbeForCancellation ==
 \* https://github.com/kubernetes-sigs/kueue/pull/19708
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
 RequestProbeDeletion ==
-    /\ cancelRead /\ replacement = "pending"
+    /\ cancelRead # "none" /\ replacement = "pending"
     /\ replacement' = "deleting"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive,
@@ -252,9 +260,10 @@ RequestProbeDeletion ==
 FinishProbeDeletion ==
     /\ replacement = "deleting"
     /\ replacement' = "deleted"
+    /\ withdrawal' = [withdrawal EXCEPT !.finalizer = FALSE]
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive,
-                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain, withdrawal>>
+                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
 
 \* A failed copy can leave this step pending. Model its successful write.
 \* https://github.com/kubernetes-sigs/kueue/pull/20391
@@ -303,7 +312,9 @@ InteractionNext ==
     \/ AdmitReplacement
     \/ ReadPendingProbeForCancellation \/ RequestProbeDeletion \/ FinishProbeDeletion
     \/ CopyDeactivation
-    \/ (snapshot = (IF originalActive THEN "active" ELSE "inactive") /\ FinishOriginal)
+    \/ /\ snapshot = (IF originalActive THEN "active" ELSE "inactive")
+       /\ drain.selectedReclaim = drain.reclaim
+       /\ FinishOriginal
     \/ ReconcilerFinishOriginal \/ StartOnProbe \/ Wait
 
 \* Origin: deactivation transfer in the Job reconciler.
@@ -477,5 +488,38 @@ WithdrawalDeleteUsesCurrentSnapshot == ~withdrawal.staleDelete
 WithdrawalSettles ==
     (replacement = "pending")
       ~> (replacement \in {"deleted", "absent"} \/ (replacement = "admitted" /\ originalFinished))
+
+
+\* A partial preemption can request reclaim after a scale-up probe exists.
+\* @code: pkg/scheduler/preemption.Preemptor.partiallyPreempt
+RequestPartialPreemption ==
+    /\ originalActive /\ ~originalFinished /\ drain.originalQuota = "held"
+    /\ drain.reclaim = "none"
+    /\ drain' = [drain EXCEPT !.reclaim = "pending"]
+    /\ UNCHANGED <<scaleRequested, replacement, originalFinished, extraPod, queueHeld,
+                   originalActive, replacementActive, observedInactive, snapshot,
+                   cancelRead, startedOnReplacement, withdrawal>>
+
+\* The Workload reconciler records quota release after the excess Pods drain.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileScaleDown
+CompletePartialPreemption ==
+    /\ originalActive /\ ~originalFinished /\ drain.originalQuota = "held"
+    /\ drain.reclaim = "pending"
+    /\ drain' = [drain EXCEPT !.reclaim = "complete"]
+    /\ UNCHANGED <<scaleRequested, replacement, originalFinished, extraPod, queueHeld,
+                   originalActive, replacementActive, observedInactive, snapshot,
+                   cancelRead, startedOnReplacement, withdrawal>>
+
+CombinedNext ==
+    \/ DeactivationNext
+    \/ RequestPartialPreemption
+    \/ CompletePartialPreemption
+
+\* Origin: the Job reconciler withdraws a probe after partial preemption.
+\* A reservation can win the conflict. A completed reclaim can end withdrawal.
+PartialPreemptionResolvesProbe ==
+    (originalActive /\ drain.reclaim = "pending" /\ replacement = "pending")
+      ~> (~originalActive \/ drain.reclaim = "complete" \/ replacement = "deleted"
+           \/ replacement \in {"reserved", "admitted"})
 
 ====
