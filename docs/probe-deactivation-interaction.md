@@ -1,16 +1,14 @@
 # Elastic Job and Scheduler interaction
 
 This design check starts with two WorkloadSlices. A is the admitted
-original. B is its pending scale-up probe. The job starts this slice
-of the scenario suspended. The check asks if B can start it after the
-user deactivates A.
+original. B is its pending scale-up probe. The restart check starts
+with a suspended Job. The quota check starts with a running Job.
 
-The design comes from the [KEP change](https://github.com/kubernetes-sigs/kueue/pull/20249),
-the [cancellation implementation](https://github.com/kubernetes-sigs/kueue/pull/19708),
+The interaction follows the [cancellation implementation](https://github.com/kubernetes-sigs/kueue/pull/19708)
 and the [deactivation transfer](https://github.com/kubernetes-sigs/kueue/pull/20391).
-The related [withdrawal race PR](https://github.com/kubernetes-sigs/kueue/pull/19709)
-covers cancellation when the scale-up is withdrawn. The PR behavior here
-is a design under review.
+The [withdrawal race PR](https://github.com/kubernetes-sigs/kueue/pull/19709)
+changes the same deletion code. The deactivation check uses the
+delete-first path from the cancellation implementation.
 
 ## Separate actions and a shared state
 
@@ -45,7 +43,22 @@ The same model lets the informer deliver A's deactivation, the
 scheduler finish A from its snapshot, and the reconciler copy the
 deactivation to B. The scheduler's strict finish can fail if A changed
 after it took the snapshot. It can succeed with an already inactive
-snapshot if the cache retains inactive A.
+snapshot if the cache retains inactive A. If the cache removes A, a
+fresh cycle can reserve quota for B through ordinary quota fit. In that
+case the scheduler has no A in its snapshot to finish.
+
+## Stop the Job and release quota
+
+After deactivation, the check requires the Job to stop and both slices
+to stop consuming quota. In the cancellation path, the Job reconciler
+finishes deleting B and releases A's quota after the Job stops. If B
+reserves quota first, the handoff transfers deactivation. The model
+lets the controller evict B and release its quota. A finished slice
+no longer consumes quota.
+
+The check assumes that a controller step can eventually succeed if it
+stays enabled. It also assumes that the Job's Pods eventually drain
+after suspension and that the user leaves the slice inactive.
 
 ## Reuse the handoff actions
 
@@ -69,13 +82,18 @@ configuration disables deactivation and makes the reservation leave B
 unadmitted. TLC can then check whether the scheduler finishes A before
 the Workload reconciler admits B. It treats the old Pod as running
 throughout this handoff. The deactivation configurations use immediate
-admission to match the original probe experiment.
+admission in the older race checks. The quota check lets the scheduler
+reserve B with or without immediate admission.
 
 ## Configurations
 
 | Configuration suffix | Expected result |
 | --- | --- |
 | `.scheduler.cfg` | With the current cache behavior, the checked traces preserve deactivation. |
+| `.deactivation-drains-quota.cfg` | After deactivation, the Job stops and both slices stop consuming quota. |
+| `.broken-deactivation-retain-quota.cfg` | With replacement quota release disabled, TLC finds a violation of the eventual release property. |
+| `.witness-deactivation-cancellation-drains.cfg` and `.witness-deactivation-reservation-drains.cfg` | Both race outcomes can reach a stopped Job with its quota released. |
+| `.witness-scheduler-fresh-reservation.cfg` | A fresh cycle can reserve B after the cache removes inactive A. |
 | `.finding-scheduler-lost-deactivation.cfg` | When the cache retains inactive A, TLC can find a scheduler finish that loses the deactivation. |
 | `.finding-scheduler-restarts-deactivated-job.cfg` | The replacement can then start the Job. |
 | `.control-scheduler-finish-only-active.cfg` | With the scheduler finish guard, the checked traces preserve deactivation even if the cache retains A. |
@@ -93,5 +111,5 @@ make tlc CFG=tla-plus/ElasticJob/MCElasticJob.finding-scheduler-lost-deactivatio
 ```
 
 The check omits extra slices, reactivation, quota contention, and Pod
-ungating. It stops at the Job start. It checks the proposed transitions
-and the modeled cache policies within those bounds.
+ungating. It checks the PR transitions and the cache policies within
+those bounds.

@@ -30,22 +30,27 @@ VARIABLES
     cancelRead,
     \* Whether the suspended Job has started on the replacement.
     \* @writes: api batch/Job
-    startedOnReplacement
+    startedOnReplacement,
+    \* Eviction and quota release of A, and the Job that ran before scale-up.
+    \* @writes: api kueue.x-k8s.io/Workload
+    \* @writes: api batch/Job
+    drain
 
 interactionVars == <<originalActive, replacementActive, observedInactive,
-                     snapshot, cancelRead, startedOnReplacement>>
+                     snapshot, cancelRead, startedOnReplacement, drain>>
 
 vars == <<scaleRequested, replacement, originalFinished, extraPod, queueHeld,
           originalActive, replacementActive, observedInactive, snapshot,
-          cancelRead, startedOnReplacement>>
+          cancelRead, startedOnReplacement, drain>>
 
-InteractionStateInit ==
+InteractionStateInit(jobRunning) ==
     /\ originalActive = TRUE
     /\ replacementActive = TRUE
     /\ observedInactive = FALSE
     /\ snapshot = "none"
     /\ cancelRead = FALSE
     /\ startedOnReplacement = FALSE
+    /\ drain = [originalQuota |-> "held", originalJobRunning |-> jobRunning]
 
 Init ==
     /\ scaleRequested = FALSE
@@ -53,7 +58,7 @@ Init ==
     /\ originalFinished = FALSE
     /\ extraPod = "absent"
     /\ queueHeld = FALSE
-    /\ InteractionStateInit
+    /\ InteractionStateInit(FALSE)
 
 \* The user requests one additional Pod.
 \* @env: user: Increase the Job parallelism to two.
@@ -173,7 +178,7 @@ UngateAfterAdmission == extraPod = "ungated" => replacement = "admitted"
 \* Origin: model assumptions for one scale-up and no eviction.
 IndInv ==
     /\ queueHeld = FALSE
-    /\ InteractionStateInit
+    /\ InteractionStateInit(FALSE)
     /\ scaleRequested \in BOOLEAN
     /\ replacement \in {"absent", "pending", "reserved", "admitted"}
     /\ originalFinished \in BOOLEAN
@@ -182,8 +187,7 @@ IndInv ==
     /\ originalFinished => replacement \in {"reserved", "admitted"}
     /\ UngateAfterAdmission
 
-\* Check the proposed deactivation rules during the scheduler handoff.
-\* https://github.com/kubernetes-sigs/kueue/pull/20249
+\* Check deactivation during the scheduler handoff.
 
 AllowDeactivation == TRUE
 
@@ -193,7 +197,7 @@ DeactivateOriginal ==
     /\ Lifecycle!Deactivate(originalActive)
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalFinished, replacementActive, replacement,
-                   observedInactive, snapshot, cancelRead, startedOnReplacement>>
+                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
 
 \* @env: kubernetes: Deliver the original slice's deactivation.
 ObserveDeactivation ==
@@ -201,20 +205,21 @@ ObserveDeactivation ==
     /\ observedInactive' = TRUE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   snapshot, cancelRead, startedOnReplacement>>
+                   snapshot, cancelRead, startedOnReplacement, drain>>
 
 KeepInactiveInCache == FALSE
 
-\* This is the scheduling snapshot used both to pick B and to finish A.
+\* If the cache removed A, the scheduler can use ordinary quota fit for B.
+\* This scenario gives B enough quota to fit without A.
 \* @code: pkg/scheduler.Scheduler.schedule
 \* @code: pkg/workloadslicing.ReplacedWorkloadSlice
 SelectProbe ==
     /\ replacement = "pending" /\ snapshot = "none"
-    /\ ~observedInactive \/ KeepInactiveInCache
-    /\ snapshot' = IF observedInactive THEN "inactive" ELSE "active"
+    /\ snapshot' = IF ~observedInactive THEN "active"
+                   ELSE IF KeepInactiveInCache THEN "inactive" ELSE "absent"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   observedInactive, cancelRead, startedOnReplacement>>
+                   observedInactive, cancelRead, startedOnReplacement, drain>>
 
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
 ReadPendingProbeForCancellation ==
@@ -222,7 +227,7 @@ ReadPendingProbeForCancellation ==
     /\ cancelRead' = TRUE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   observedInactive, snapshot, startedOnReplacement>>
+                   observedInactive, snapshot, startedOnReplacement, drain>>
 
 \* The conditional delete succeeds only while B is still pending.
 \* Keep the finalizer until Kueue observes the deletion.
@@ -233,7 +238,7 @@ RequestProbeDeletion ==
     /\ replacement' = "deleting"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive,
-                   observedInactive, snapshot, cancelRead, startedOnReplacement>>
+                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
 
 \* @code: pkg/workloadslicing.Manager.EnsureWorkloadSlices
 FinishProbeDeletion ==
@@ -241,40 +246,43 @@ FinishProbeDeletion ==
     /\ replacement' = "deleted"
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive,
-                   observedInactive, snapshot, cancelRead, startedOnReplacement>>
+                   observedInactive, snapshot, cancelRead, startedOnReplacement, drain>>
 
 \* A failed copy can leave this step pending. Model its successful write.
 \* https://github.com/kubernetes-sigs/kueue/pull/20391
 \* @code: pkg/workloadslicing.normalizeActiveSlices
 CopyDeactivation ==
     /\ ~originalActive /\ ~originalFinished
-    /\ replacement = "admitted"
+    /\ replacement \in {"reserved", "admitted"}
     /\ Lifecycle!Deactivate(replacementActive)
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacement,
                    observedInactive,
-                   snapshot, cancelRead, startedOnReplacement>>
+                   snapshot, cancelRead, startedOnReplacement, drain>>
+
+CanReconcilerFinishOriginal == replacement \in {"reserved", "admitted"}
 
 \* https://github.com/kubernetes-sigs/kueue/pull/20391
 \* @code: pkg/workloadslicing.normalizeActiveSlices
+\* @code: pkg/workloadslicing.FinishReplacedWorkloadSlices
 ReconcilerFinishOriginal ==
-    /\ replacement = "admitted" /\ ~originalFinished
+    /\ CanReconcilerFinishOriginal /\ ~originalFinished
     /\ originalActive \/ ~replacementActive
     /\ originalFinished' = TRUE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, replacementActive, replacement,
                    observedInactive,
-                   snapshot, cancelRead, startedOnReplacement>>
+                   snapshot, cancelRead, startedOnReplacement, drain>>
 
 \* https://github.com/kubernetes-sigs/kueue/pull/20391
 \* @code: pkg/controller/jobframework.JobReconciler.reconcileSuspendedJob
 StartOnProbe ==
     /\ replacement = "admitted" /\ originalFinished /\ replacementActive
-    /\ ~startedOnReplacement
+    /\ ~drain.originalJobRunning /\ ~startedOnReplacement
     /\ startedOnReplacement' = TRUE
     /\ UNCHANGED <<scaleRequested, extraPod, queueHeld,
                    originalActive, originalFinished, replacementActive, replacement,
-                   observedInactive, snapshot, cancelRead>>
+                   observedInactive, snapshot, cancelRead, drain>>
 
 \* @env: model: Wait for another reconcile or keep the final state.
 Wait == UNCHANGED vars
@@ -290,10 +298,78 @@ InteractionNext ==
     \/ (snapshot = (IF originalActive THEN "active" ELSE "inactive") /\ FinishOriginal)
     \/ ReconcilerFinishOriginal \/ StartOnProbe \/ Wait
 
-\* Origin: proposed KEP-77 deactivation handoff.
+\* Origin: deactivation transfer in the Job reconciler.
 DeactivationPreserved == (~originalActive /\ originalFinished) => ~replacementActive
 
-\* Origin: proposed KEP-77. The replacement cannot restart a deactivated Job.
+\* Origin: the inactive slice check in reconcileSuspendedJob.
 NoStartAfterDeactivation == startedOnReplacement => originalActive
+
+
+JobStopped == ~drain.originalJobRunning /\ ~startedOnReplacement
+
+\* The Workload reconciler sets Evicted before quota release.
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileInactive
+EvictOriginal ==
+    /\ ~originalActive /\ ~originalFinished
+    /\ drain.originalQuota = "held"
+    /\ drain' = [drain EXCEPT !.originalQuota = "evicted"]
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
+                   originalActive, replacementActive, replacement, observedInactive,
+                   snapshot, cancelRead, startedOnReplacement>>
+
+\* @code: pkg/controller/core.WorkloadReconciler.reconcileInactive
+EvictReplacement ==
+    /\ ~replacementActive /\ replacement \in {"reserved", "admitted"}
+    /\ replacement' = "evicted"
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
+                   originalActive, replacementActive, observedInactive, snapshot,
+                   cancelRead, startedOnReplacement, drain>>
+
+\* Model the completion of Job suspension and Pod drain in one step.
+\* @code: pkg/controller/jobframework.JobReconciler.stopJob
+\* @code: pkg/controller/jobframework.JobReconciler.reconcileEvicted
+StopDeactivatedJob ==
+    /\ ~JobStopped
+    /\ IF originalFinished THEN replacement = "evicted"
+       ELSE drain.originalQuota = "evicted"
+    /\ drain' = [drain EXCEPT !.originalJobRunning = FALSE]
+    /\ startedOnReplacement' = FALSE
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
+                   originalActive, replacementActive, replacement, observedInactive,
+                   snapshot, cancelRead>>
+
+\* @code: pkg/controller/jobframework.JobReconciler.clearAdmissionAfterEviction
+ReleaseOriginalQuota ==
+    /\ JobStopped /\ ~originalFinished /\ drain.originalQuota = "evicted"
+    /\ drain' = [drain EXCEPT !.originalQuota = "released"]
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
+                   originalActive, replacementActive, replacement, observedInactive,
+                   snapshot, cancelRead, startedOnReplacement>>
+
+\* The Job reconciler clears admission for the current slice. The
+\* normalizer can finish an evicted replacement that lost the handoff.
+\* @code: pkg/controller/jobframework.JobReconciler.clearAdmissionAfterEviction
+\* @code: pkg/workloadslicing.normalizeActiveSlices
+ReleaseReplacementQuota ==
+    /\ JobStopped /\ replacement = "evicted"
+    /\ replacement' = "released"
+    /\ UNCHANGED <<scaleRequested, extraPod, queueHeld, originalFinished,
+                   originalActive, replacementActive, observedInactive, snapshot,
+                   cancelRead, startedOnReplacement, drain>>
+
+DeactivationNext ==
+    \/ InteractionNext
+    \/ EvictOriginal \/ EvictReplacement \/ StopDeactivatedJob
+    \/ ReleaseOriginalQuota \/ ReleaseReplacementQuota
+
+\* A finished original no longer consumes quota in the scheduler.
+\* A pending probe can still gain quota. Wait for deletion or release.
+DeactivationComplete ==
+    /\ JobStopped
+    /\ originalFinished \/ drain.originalQuota = "released"
+    /\ replacement \in {"deleted", "released"}
+
+\* Origin: after deactivation, the Job stops and its slices release quota.
+DeactivationDrainsQuota == (~originalActive) ~> DeactivationComplete
 
 ====
