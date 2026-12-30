@@ -1,0 +1,297 @@
+--- a/pkg/scheduler/scheduler_test.go
++++ b/pkg/scheduler/scheduler_test.go
+@@ -12911 +12911,62 @@
+ }
++
++func TestPilotFinishBeforeAdmission(t *testing.T) {
++	ctx, log := utiltesting.ContextWithLog(t)
++	now := time.Now()
++	admission := utiltestingapi.MakeAdmission("cq").Obj()
++	old := utiltestingapi.MakeWorkload("original", "ns").ReserveQuotaAt(admission, now).Obj()
++	if !workload.SyncAdmittedCondition(old, now) || !workload.IsAdmitted(old) {
++		t.Fatal("original must be admitted")
++	}
++	replacement := utiltestingapi.MakeWorkload("replacement", "ns").
++		AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending}).Obj()
++	cl := utiltesting.NewClientBuilder().WithObjects(old).WithStatusSubresource(old).Build()
++	cache := schdcache.New(cl)
++	scheduler := New(qcache.NewManagerForUnitTests(cl, cache), cache, cl, &utiltesting.EventRecorder{})
++	scheduler.prepareWorkload(log, replacement, &schdcache.ClusterQueueSnapshot{
++		AdmissionChecks: map[kueue.AdmissionCheckReference]sets.Set[kueue.ResourceFlavorReference]{"check": {}},
++	}, admission)
++	if !workload.HasQuotaReservation(replacement) || workload.IsAdmitted(replacement) {
++		t.Fatal("replacement must hold quota with its check pending")
++	}
++	if err := scheduler.replaceWorkloadSlice(ctx, "cq", replacement, old); err != nil {
++		t.Fatal(err)
++	}
++	var got kueue.Workload
++	if err := cl.Get(ctx, client.ObjectKeyFromObject(old), &got); err != nil {
++		t.Fatal(err)
++	}
++	if !workload.IsFinished(&got) {
++		t.Fatal("original was not finished before replacement admission")
++	}
++}
++
++func TestPilotDelayedFinishAfterReplacementLosesQuota(t *testing.T) {
++	ctx, _ := utiltesting.ContextWithLog(t)
++	now := time.Now()
++	admission := utiltestingapi.MakeAdmission("cq").Obj()
++	original := utiltestingapi.MakeWorkload("original", "ns").ReserveQuotaAt(admission, now).Obj()
++	if !workload.SyncAdmittedCondition(original, now) || !workload.IsAdmitted(original) {
++		t.Fatal("original must be admitted")
++	}
++	replacement := utiltestingapi.MakeWorkload("replacement", "ns").ReserveQuotaAt(admission, now).Obj()
++	queuedFinish := replacement.DeepCopy()
++	workload.UnsetQuotaReservationWithCondition(replacement, "Released", "Released replacement quota", now)
++	if workload.HasQuotaReservation(replacement) {
++		t.Fatal("replacement must have lost its reservation")
++	}
++	cl := utiltesting.NewClientBuilder().WithObjects(original, replacement).
++		WithStatusSubresource(original, replacement).Build()
++	cache := schdcache.New(cl)
++	scheduler := New(qcache.NewManagerForUnitTests(cl, cache), cache, cl, &utiltesting.EventRecorder{})
++	if err := scheduler.replaceWorkloadSlice(ctx, "cq", queuedFinish, original); err != nil {
++		t.Fatal(err)
++	}
++	var got kueue.Workload
++	if err := cl.Get(ctx, client.ObjectKeyFromObject(original), &got); err != nil {
++		t.Fatal(err)
++	}
++	if !workload.IsFinished(&got) {
++		t.Fatal("the delayed finish did not finish the original")
++	}
++}
+--- a/pkg/controller/core/workload_controller_test.go
++++ b/pkg/controller/core/workload_controller_test.go
+@@ -4680 +4680,23 @@
+ }
++
++func TestPilotQueueHoldReleasesReservedReplacement(t *testing.T) {
++	ctx, _ := utiltesting.ContextWithLog(t)
++	now := time.Now()
++	wl := utiltestingapi.MakeWorkload("replacement", "ns").Queue("queue").
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).
++		AdmissionCheck(kueue.AdmissionCheckState{Name: "check", State: kueue.CheckStatePending}).Obj()
++	queue := utiltestingapi.MakeLocalQueue("queue", "ns").StopPolicy(kueue.Hold).Obj()
++	cl := utiltesting.NewClientBuilder().WithObjects(wl).WithStatusSubresource(wl).Build()
++	r := &WorkloadReconciler{client: cl, clock: testingclock.NewFakeClock(now)}
++	updated, err := r.reconcileOnLocalQueueActiveState(ctx, wl, true, queue)
++	if err != nil || !updated {
++		t.Fatalf("reconcile: updated=%v, err=%v", updated, err)
++	}
++	var got kueue.Workload
++	if err := cl.Get(ctx, client.ObjectKeyFromObject(wl), &got); err != nil {
++		t.Fatal(err)
++	}
++	if workload.HasQuotaReservation(&got) {
++		t.Fatal("replacement still holds quota after LocalQueue hold")
++	}
++}
+--- /dev/null
++++ b/pkg/controller/jobframework/pilot_completion_test.go
+@@ -0,0 +1,83 @@
++package jobframework_test
++
++import (
++	"testing"
++	"time"
++
++	batchv1 "k8s.io/api/batch/v1"
++	corev1 "k8s.io/api/core/v1"
++	ctrl "sigs.k8s.io/controller-runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++
++	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++	"sigs.k8s.io/kueue/pkg/controller/core/indexer"
++	"sigs.k8s.io/kueue/pkg/controller/jobframework"
++	"sigs.k8s.io/kueue/pkg/controller/jobs/job"
++	"sigs.k8s.io/kueue/pkg/features"
++	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
++	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
++	testingjob "sigs.k8s.io/kueue/pkg/util/testingjobs/job"
++	"sigs.k8s.io/kueue/pkg/workload"
++	"sigs.k8s.io/kueue/pkg/workloadslicing"
++)
++
++func TestPilotCompletionLeavesOriginalReserved(t *testing.T) {
++	ctx, _ := utiltesting.ContextWithLog(t)
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
++	now := time.Now()
++	ns := "pilot"
++	const name = "completed-job"
++	gvk := batchv1.SchemeGroupVersion.WithKind("Job")
++	jobObject := testingjob.MakeJob(name, ns).UID(name).Queue("queue").
++		Parallelism(2).Suspend(false).
++		SetAnnotation(workloadslicing.EnabledAnnotationKey, workloadslicing.EnabledAnnotationValue).
++		Condition(batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}).
++		Obj()
++
++	podSets, err := (*job.Job)(jobObject).PodSets(ctx, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	originalPodSets := []kueue.PodSet{*podSets[0].DeepCopy()}
++	originalPodSets[0].Count = 1
++
++	makeSlice := func(sliceName string) *utiltestingapi.WorkloadWrapper {
++		return utiltestingapi.MakeWorkload(sliceName, ns).Queue("queue").Priority(0).
++			ControllerReference(gvk, name, name).
++			Annotation(kueue.WorkloadSliceNameAnnotation, "original")
++	}
++	original := makeSlice("original").Creation(now.Add(-time.Minute)).
++		PodSets(originalPodSets...).
++		ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").PodSets(
++			utiltestingapi.MakePodSetAssignment(podSets[0].Name).Count(1).Obj(),
++		).Obj(), now).AdmittedAt(true, now).Obj()
++	replacement := makeSlice("replacement").Creation(now).
++		Annotation(workloadslicing.WorkloadSliceReplacementFor, ns+"/original").
++		PodSets(podSets...).Obj()
++
++	cl := utiltesting.NewClientBuilder(batchv1.AddToScheme, kueue.AddToScheme).
++		WithObjects(utiltesting.MakeNamespace(ns), jobObject, original, replacement).
++		WithStatusSubresource(&kueue.Workload{}).
++		WithIndex(&kueue.Workload{}, indexer.OwnerReferenceIndexKey(gvk), indexer.WorkloadOwnerIndexFunc(gvk)).
++		Build()
++	reconciler := jobframework.NewReconciler(cl, &utiltesting.EventRecorder{})
++	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(jobObject)}
++	for round := 1; round <= 2; round++ {
++		if _, err := reconciler.ReconcileGenericJob(ctx, req, (*job.Job)(jobObject.DeepCopy())); err != nil {
++			t.Fatalf("reconcile %d: %v", round, err)
++		}
++	}
++
++	var gotOriginal, gotReplacement kueue.Workload
++	if err := cl.Get(ctx, client.ObjectKeyFromObject(original), &gotOriginal); err != nil {
++		t.Fatal(err)
++	}
++	if err := cl.Get(ctx, client.ObjectKeyFromObject(replacement), &gotReplacement); err != nil {
++		t.Fatal(err)
++	}
++	if !workload.IsFinished(&gotReplacement) || workload.IsFinished(&gotOriginal) ||
++		!workload.HasQuotaReservation(&gotOriginal) {
++		t.Fatalf("expected the replacement to finish and the original to keep quota: original=%+v, replacement=%+v",
++			gotOriginal.Status, gotReplacement.Status)
++	}
++}
+--- /dev/null
++++ b/pkg/scheduler/pilot_e9_test.go
+@@ -0,0 +1,32 @@
++package scheduler
++
++import (
++    "testing"
++
++    "k8s.io/utils/ptr"
++
++    kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
++    "sigs.k8s.io/kueue/pkg/scheduler/flavorassigner"
++    "sigs.k8s.io/kueue/pkg/workload"
++)
++
++func TestPilotPartialScaleUpCappedFloor(t *testing.T) {
++    old := &workload.Info{Obj: &kueue.Workload{
++        Spec: kueue.WorkloadSpec{PodSets: []kueue.PodSet{{Name: "main", Count: 1}}},
++        Status: kueue.WorkloadStatus{Admission: &kueue.Admission{
++            PodSetAssignments: []kueue.PodSetAssignment{{Name: "main", Count: ptr.To[int32](3)}},
++        }},
++    }}
++    next := []kueue.PodSet{{Name: "main", Count: 3, MinCount: ptr.To[int32](3)}}
++    effective := effectiveReducerPodSets(next, old, true)
++    if got := *effective[0].MinCount; got != 1 {
++        t.Fatalf("reducer floor = %d, want 1", got)
++    }
++    reduced, found := flavorassigner.NewOrderedPodSetReducer(effective, func(counts workload.PodSetsCounts) bool {
++        return counts["main"] <= 2
++    }).Reduce(true)
++    if !found || reduced["main"] != 2 {
++        t.Fatalf("partial assignment = %v, found = %t, want count 2", reduced, found)
++    }
++    t.Log("The old slice grants 3 Pods in status. After the resize, the reducer uses floor 1 and finds capacity for 2.")
++}
+--- a/pkg/controller/elasticjobs/elastic_job_ungater_test.go
++++ b/pkg/controller/elasticjobs/elastic_job_ungater_test.go
+@@ -1904 +1904,82 @@
+ }
++
++func TestPilotUngating(t *testing.T) {
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
++	now := time.Now()
++	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "ns", UID: "job-uid"}}
++	suspended := true
++	job.Spec.Suspend = &suspended
++
++	original := makeAdmittedTwoPodSetWorkload(now.Add(-time.Minute))
++	original.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(job, batchJobGVK)}
++	original.CreationTimestamp = metav1.NewTime(now.Add(-time.Minute))
++	evicted := original.DeepCopy()
++	workload.SetEvictedCondition(evicted, now, kueue.WorkloadEvictedByPreemption, "Preempted")
++	replacement := original.DeepCopy()
++	replacement.Name = "replacement"
++	replacement.CreationTimestamp = metav1.NewTime(now)
++	replacement.Annotations[kueue.WorkloadSliceNameAnnotation] = original.Name
++	replacement.Annotations[workloadslicing.WorkloadSliceReplacementFor] = "ns/" + original.Name
++
++	for _, tc := range []struct {
++		name            string
++		withReplacement bool
++		stale           bool
++		wantUngated     bool
++	}{
++		{name: "suspended job with admitted replacement", withReplacement: true, wantUngated: true},
++		{name: "eviction hidden by cache", stale: true, wantUngated: true},
++		{name: "eviction visible"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, _ := utiltesting.ContextWithLog(t)
++			pod := makeElasticPodForPodSet("pod", headPodSet).Gate(kueue.ElasticJobSchedulingGate).Obj()
++			builder := utiltesting.NewClientBuilder().
++				WithIndex(&corev1.Pod{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexPodWorkloadSliceName).
++				WithIndex(&kueue.Workload{}, coreindexer.WorkloadSliceNameKey, coreindexer.IndexWorkloadSliceName).
++				WithObjects(job.DeepCopy(), evicted.DeepCopy(), pod).
++				WithInterceptorFuncs(interceptor.Funcs{
++					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, object client.Object, opts ...client.GetOption) error {
++						if tc.stale && key == client.ObjectKeyFromObject(original) {
++							if wl, ok := object.(*kueue.Workload); ok {
++								original.DeepCopyInto(wl)
++								return nil
++							}
++						}
++						return c.Get(ctx, key, object, opts...)
++					},
++					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
++						if err := c.List(ctx, list, opts...); err != nil {
++							return err
++						}
++						if wl, ok := list.(*kueue.WorkloadList); ok && tc.stale {
++							for i := range wl.Items {
++								if wl.Items[i].Name == original.Name {
++									original.DeepCopyInto(&wl.Items[i])
++								}
++							}
++						}
++						return nil
++					},
++					Patch: func(ctx context.Context, c client.WithWatch, object client.Object, _ client.Patch, _ ...client.PatchOption) error {
++						return c.Update(ctx, object)
++					},
++				})
++			if tc.withReplacement {
++				builder.WithObjects(replacement.DeepCopy())
++			}
++			c := builder.Build()
++			ungater := &elasticJobUngater{client: c, clock: testingclock.NewFakeClock(now), expectationsStore: expectations.NewStore(ControllerName)}
++			if _, err := ungater.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(original)}); err != nil {
++				t.Fatal(err)
++			}
++			var got corev1.Pod
++			if err := c.Get(ctx, client.ObjectKeyFromObject(pod), &got); err != nil {
++				t.Fatal(err)
++			}
++			if (len(got.Spec.SchedulingGates) == 0) != tc.wantUngated {
++				t.Errorf("Scheduling gates = %v, want ungated %t", got.Spec.SchedulingGates, tc.wantUngated)
++			}
++		})
++	}
++}

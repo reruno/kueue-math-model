@@ -210,6 +210,7 @@ jobs:
   deep:
     name: deep (${{ matrix.entry.name }})
     needs: deep-configurations
+    if: needs.deep-configurations.outputs.cfgs != '[]'
     # The runner of the job tlc. A deep configuration takes hours: 350
     # minutes is the limit of the mode deep in check.yml (the limit of
     # GitHub for one job is 360 minutes).

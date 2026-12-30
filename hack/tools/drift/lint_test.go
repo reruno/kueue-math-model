@@ -204,3 +204,25 @@ func TestParseScope(t *testing.T) {
 		t.Errorf("ParseScope missing names (-want +got):\n%s", diff)
 	}
 }
+
+func TestReadModulesFindsNestedSpecs(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join("tla-plus", "Scheduler", "TAS", "Spreading.tla")
+	full := filepath.Join(dir, path)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Spreading", "MCSpreading", "Spreading_TTrace_1"} {
+		sibling := filepath.Join(filepath.Dir(full), name+".tla")
+		if err := os.WriteFile(sibling, []byte("---- MODULE "+name+" ----\n====\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modules, err := ReadModules(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(modules) != 1 || modules[0].Path != filepath.ToSlash(path) {
+		t.Fatalf("ReadModules returned %v, want only %s", modules, path)
+	}
+}
