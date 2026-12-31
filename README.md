@@ -1,5 +1,7 @@
 # Kueue math model
 
+**[Read the full demo — Can a scale-up undo deactivation?](DEMO.md)**
+
 [Elastic Job demo after review and Go revisions](results.md) · `design/ikhun-after`
 
 The focused TLA+ models check Kueue rules and orders of events within
