@@ -1,5 +1,7 @@
 # Kueue math model
 
+[Elastic Job demo before review and Go revisions](races.md) · `design/ikhun-before`
+
 The focused TLA+ models check Kueue rules and orders of events within
 small scenarios. The suite covers Scheduler, Preemption, TAS,
 Concurrent Admission, Workload lifecycle, and Elastic Job handoffs.

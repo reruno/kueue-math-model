@@ -1,0 +1,81 @@
+diff --git a/pkg/workloadslicing/workloadslicing_test.go b/pkg/workloadslicing/workloadslicing_test.go
+index 77628ffe5..cc3ea491d 100644
+--- a/pkg/workloadslicing/workloadslicing_test.go
++++ b/pkg/workloadslicing/workloadslicing_test.go
+@@ -2595,3 +2595,76 @@ func TestFindLatestActiveWorkload(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestFirstProposalRace(t *testing.T) {
++	ctx := t.Context()
++	features.SetFeatureGateDuringTest(t, features.ElasticJobsViaWorkloadSlices, true)
++	now := time.Now()
++	a := utiltestingapi.MakeWorkload("a", "ns").Active(true).ReserveQuotaAt(utiltestingapi.MakeAdmission("cq").Obj(), now).AdmittedAt(true, now).Obj()
++	b := utiltestingapi.MakeWorkload("b", "ns").Active(true).Finalizers(kueue.ResourceInUseFinalizerName).Annotation(WorkloadSliceReplacementFor, "ns/a").Obj()
++	for _, late := range []bool{false, true} {
++		t.Run(map[bool]string{false: "before-list", true: "before-delete"}[late], func(t *testing.T) {
++			reserve := func(c client.Client) {
++				cur := &kueue.Workload{}
++				if err := c.Get(ctx, client.ObjectKeyFromObject(b), cur); err != nil {
++					t.Fatal(err)
++				}
++				cur.Status = a.Status
++				if err := c.Status().Update(ctx, cur); err != nil {
++					t.Fatal(err)
++				}
++				t.Log("reservation persisted", workload.HasQuotaReservation(cur), workload.IsAdmitted(cur))
++			}
++			c := utiltesting.NewClientBuilder().WithObjects(a.DeepCopy(), b.DeepCopy()).WithStatusSubresource(&kueue.Workload{}).WithInterceptorFuncs(interceptor.Funcs{
++				SubResourceApply: utiltesting.TreatSSAAsStrategicMergeForApplyConfiguration,
++				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
++					if late {
++						reserve(c)
++					}
++					return c.Delete(ctx, obj, opts...)
++				},
++			}).Build()
++			if blocked, err := ReplacedSliceDeactivated(ctx, c, b); err != nil || blocked {
++				t.Fatal(blocked, err)
++			}
++			old := &kueue.Workload{}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(a), old); err != nil {
++				t.Fatal(err)
++			}
++			old.Spec.Active = new(false)
++			if err := c.Update(ctx, old); err != nil {
++				t.Fatal(err)
++			}
++			if !late {
++				reserve(c)
++			}
++			probe := &kueue.Workload{}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(b), probe); err != nil {
++				t.Fatal(err)
++			}
++			kept, err := deleteProbesOfDeactivatedSlices(ctx, c, []kueue.Workload{*old, *probe})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if late {
++				err = c.Get(ctx, client.ObjectKeyFromObject(b), probe)
++				if !apierrors.IsNotFound(err) {
++					t.Fatalf("expected deletion, got %v", err)
++				}
++				t.Log("deleted reserved probe")
++				return
++			}
++			survivor, err := normalizeActiveSlices(ctx, c, testingclock.NewFakeClock(now), kept)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if err := c.Get(ctx, client.ObjectKeyFromObject(a), old); err != nil {
++				t.Fatal(err)
++			}
++			if !workloadfinish.IsFinished(old) || survivor.Name != "b" || !workload.IsActive(survivor) || !workload.IsAdmitted(survivor) {
++				t.Fatal("handoff did not lose deactivation")
++			}
++			t.Log("inactive original finished, active admitted replacement")
++		})
++	}
++}

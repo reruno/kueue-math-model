@@ -57,4 +57,10 @@ check_finding QuotaSafety WorkloadLifecycle/MCWorkloadLifecycleReservation.findi
 check_finding InadmissibleRetried WorkloadLifecycle/MCWorkloadLifecycleRetry.finding-requeue-after-lq-stop.cfg
 check_finding InadmissibleRetried WorkloadLifecycle/MCWorkloadLifecycleRetry.finding-retry-stays-inadmissible.cfg
 
+check_finding WithdrawalDeleteUsesCurrentSnapshot ElasticJob/MCElasticJob.finding-first-delete.cfg
+
+check_finding DeactivationDrainsQuota ElasticJob/MCElasticJob.finding-first-drain.cfg
+
+check_finding NoStartAfterDeactivation ElasticJob/MCElasticJob.finding-first-restart.cfg
+
 echo "findings: all migrated findings check the expected properties"
